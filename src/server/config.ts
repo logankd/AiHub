@@ -1,0 +1,131 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { readFile, rename, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join, win32 } from 'node:path';
+import * as diagnostics from './diagnostics.ts';
+
+export interface ModelPrice {
+  input: number;
+  output: number;
+  cacheWrite5m: number;
+  cacheWrite1h: number;
+  cacheRead: number;
+}
+
+export interface AiHubConfig {
+  storyRoots: string[];
+  prices: Record<string, ModelPrice>;
+}
+
+export interface ConfigReadResult {
+  config: AiHubConfig;
+  isInvalid: boolean;
+}
+
+const priceFields: (keyof ModelPrice)[] = ['input', 'output', 'cacheWrite5m', 'cacheWrite1h', 'cacheRead'];
+
+const reservedModelIds = ['__proto__', 'constructor', 'prototype'];
+
+export const configPath = process.env.AIHUB_CONFIG ?? join(import.meta.dirname, '..', '..', 'aihub.config.json');
+
+function modelPrice(input: number, output: number, cacheRead: number): ModelPrice {
+  return { input, output, cacheWrite5m: input * 1.25, cacheWrite1h: input * 2, cacheRead };
+}
+
+function geminiPrice(input: number, output: number, cacheRead: number): ModelPrice {
+  return { input, output, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead };
+}
+
+const defaultConfig: AiHubConfig = {
+  storyRoots: [join(homedir(), 'Repos', 'Mcg.Ai', '.scratch')],
+  prices: {
+    'claude-fable-5-2': modelPrice(8, 40, 0.2),
+    'claude-mythos-5-2': modelPrice(8, 40, 0.2),
+    'claude-fable-5-1': modelPrice(10, 50, 0.25),
+    'claude-mythos-5-1': modelPrice(10, 50, 0.25),
+    'claude-fable-5': modelPrice(10, 50, 1),
+    'claude-opus-5-5': modelPrice(4, 20, 0.2),
+    'claude-opus-5': modelPrice(5, 25, 0.5),
+    'claude-opus-4-8': modelPrice(5, 25, 0.5),
+    'claude-opus-4-7': modelPrice(5, 25, 0.5),
+    'claude-opus-4-6': modelPrice(5, 25, 0.5),
+    'claude-sonnet-5-5': modelPrice(2, 10, 0.1),
+    'claude-sonnet-5': modelPrice(2, 10, 0.2),
+    'claude-sonnet-4-6': modelPrice(3, 15, 0.3),
+    'claude-haiku-5-5': modelPrice(0.1, 0.5, 0.01),
+    'claude-haiku-4-5': modelPrice(1, 5, 0.1),
+    // agy (Gemini) models, standard API rates per million tokens, looked up 2026-12-07 on third-party price
+    // lists (licenseware.io, maximem.ai, apidog.com); Google's own page was not reachable, so check
+    // ai.google.dev/pricing when a story's agy cost matters. -high and -low are thinking levels of one model
+    // and share its price; output includes thinking tokens. Gemini caches implicitly, so there is no cache
+    // write charge. gemini-3.8-flash is on an introductory rate until 2026-12-31 and doubles to 1.5/7.5 after.
+    'gemini-4-hydrogen-high': geminiPrice(1.5, 7.5, 0.075),
+    'gemini-4-hydrogen-low': geminiPrice(1.5, 7.5, 0.075),
+    'gemini-3.8-flash-low': geminiPrice(0.75, 3.75, 0.075),
+    'gemini-3.8-flash-high': geminiPrice(0.75, 3.75, 0.075),
+  },
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isStoryRoot(value: unknown): boolean {
+  return (
+    typeof value === 'string' &&
+    win32.isAbsolute(value) &&
+    !value.startsWith('\\') &&
+    win32.resolve(value) === value &&
+    win32.dirname(value) !== win32.parse(value).root
+  );
+}
+
+export function isConfig(value: unknown): value is AiHubConfig {
+  if (!isRecord(value) || !Array.isArray(value.storyRoots) || !isRecord(value.prices)) {
+    return false;
+  }
+
+  if (!value.storyRoots.every(isStoryRoot)) {
+    return false;
+  }
+
+  if (Object.keys(value.prices).some(modelId => reservedModelIds.includes(modelId))) {
+    return false;
+  }
+
+  return Object.values(value.prices).every(
+    price => isRecord(price) && priceFields.every(field => typeof price[field] === 'number' && Number.isFinite(price[field]) && price[field] >= 0),
+  );
+}
+
+export async function readConfig(): Promise<ConfigReadResult> {
+  if (!existsSync(configPath)) {
+    diagnostics.log('config_read', { configPath, result: 'missing file, using defaults' });
+    return { config: defaultConfig, isInvalid: false };
+  }
+
+  const text = await readFile(configPath, 'utf8');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    diagnostics.warn('config_read', { configPath, result: 'invalid JSON, using defaults', error: String(error), bytes: text.length });
+    return { config: defaultConfig, isInvalid: true };
+  }
+
+  if (!isConfig(parsed)) {
+    diagnostics.warn('config_read', { configPath, result: 'schema mismatch, using defaults', bytes: text.length });
+    return { config: defaultConfig, isInvalid: true };
+  }
+
+  diagnostics.log('config_read', { configPath, result: 'loaded', storyRoots: parsed.storyRoots, priceModels: Object.keys(parsed.prices) });
+  return { config: parsed, isInvalid: false };
+}
+
+export async function writeConfig(config: AiHubConfig): Promise<void> {
+  const temporaryPath = `${configPath}.${randomUUID()}.tmp`;
+  await writeFile(temporaryPath, JSON.stringify({ storyRoots: config.storyRoots, prices: config.prices }, null, 2));
+  await rename(temporaryPath, configPath);
+  diagnostics.log('config_write', { configPath, temporaryPath, storyRoots: config.storyRoots, priceModels: Object.keys(config.prices) });
+}

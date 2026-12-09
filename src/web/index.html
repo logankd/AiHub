@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>AiHub</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#161a22">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="32x32" href="/icons/aihub-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/aihub-192.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@500;600&display=swap">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="topbar">
+    <div id="tabs"></div>
+    <button id="install-app" type="button" hidden>Install app</button>
+    <button id="stories-toggle" type="button" aria-pressed="false">Stories</button>
+    <button id="shell-toggle" type="button" aria-pressed="false">Terminal</button>
+  </div>
+  <div id="story-strip" hidden></div>
+  <div id="stories-view" hidden>
+    <div id="config-banner" hidden>aihub.config.json is invalid, so AiHub is running on defaults. Saving the config below overwrites the file.</div>
+    <label><input id="hide-done" type="checkbox"> hide done</label>
+    <div id="stories-list"></div>
+    <form id="config-editor">
+      <label>Story roots, one per line<textarea id="story-roots" rows="3"></textarea></label>
+      <label>Prices as JSON, USD per Mtok<textarea id="prices" rows="14"></textarea></label>
+      <div><button type="submit">Save config</button> <span id="config-status"></span></div>
+    </form>
+  </div>
+  <div id="workspace">
+    <div id="agents"></div>
+    <div id="agents-resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the agent column" tabindex="0"></div>
+    <div id="centre"></div>
+    <div id="shell-resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the terminal column" tabindex="0" hidden></div>
+    <div id="shell" hidden></div>
+  </div>
+  <script type="module" src="/main.ts"></script>
+</body>
+</html>

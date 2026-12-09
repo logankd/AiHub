@@ -1,0 +1,757 @@
+import { execFileSync } from 'node:child_process';
+import express from 'express';
+import { homedir } from 'node:os';
+import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { IncomingMessage } from 'node:http';
+import { basename, join } from 'node:path';
+import { createServer as createViteServer } from 'vite';
+import { WebSocketServer } from 'ws';
+import { agySource, agyTranscriptPath, isConversationId, readConversationTranscript } from './sources/agySource.ts';
+import { claudeSource, findTranscriptPath, isPidAlive, listSessionsShared } from './sources/claudeSource.ts';
+import { CommsRefusedError, mapProgressByRowId, orchestratorName, panelName } from './agentComms.ts';
+import { registerAgent } from './agentIdentity.ts';
+import { assertRealPathUnder } from './agentProfiles.ts';
+import { getAgentStatus, getRecord, isAgentId, killAgent, killRunningHeadless, LaunchRefusedError, listAgentStatuses, listRecords, listRunningHeadless, recordToStatus, rerunAgent, setRunnerRegistrar, startReconciler } from './agents.ts';
+import type { AgentRecord, AgentStatus } from './agents.ts';
+import * as config from './config.ts';
+import { readCost } from './cost.ts';
+import { readStoryCost } from './storyCost.ts';
+import type { TokenTotals } from './cost.ts';
+import * as diagnostics from './diagnostics.ts';
+import * as mcp from './mcp.ts';
+import { logRunEvent, readRunEvents } from './runLog.ts';
+import * as stories from './stories.ts';
+import * as terminals from './terminals.ts';
+import * as watcher from './watcher.ts';
+import type { SessionSource, SessionSummary, ToolName, TranscriptView } from './sources/sessionSource.ts';
+
+type SessionView = SessionSummary & { isHosted: boolean };
+type RunCard = AgentStatus & { terminalPid?: number; tokens?: TokenTotals; costUsd?: number };
+
+interface RunDetail {
+  transcript: TranscriptView;
+  tokens?: TokenTotals;
+  costUsd?: number;
+}
+
+const port = Number(process.env.AIHUB_PORT ?? 4317);
+const repoFolder = join(import.meta.dirname, '..', '..');
+const notDirectoryError = 'cwd is not a directory';
+const missingFolderError = 'folder does not exist';
+const agentIdError = 'Agent id must match ^[A-Za-z0-9-]{1,64}$';
+const missingAgentError = 'No agent with that id in the registry';
+const missingStoryError = 'No story with a Session: line under a configured root';
+const storyIdError = 'Story id must match ^[a-z0-9][a-z0-9-]{0,63}$';
+const emptyTranscript: TranscriptView = { version: 0, entries: [], isTailTooLarge: false };
+const loggedKeys = new Set<string>();
+const allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
+const allowedOrigins = [`http://127.0.0.1:${port}`, `http://localhost:${port}`];
+
+const sources: SessionSource[] = [claudeSource, agySource];
+
+// Each tool name becomes a PowerShell function in the AiHub shell. Running it opens the chat as an AiHub tab instead of inside the shell.
+const shellShim = sources
+  .map(source => `function ${source.tool} {
+  $body = ConvertTo-Json -Compress @{ tool = '${source.tool}'; cwd = $PWD.ProviderPath; args = @($args) }
+  Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:${port}/api/launch' -ContentType 'application/json' -Body $body | Out-Null
+  Write-Host 'Opened ${source.tool} in the AiHub centre panel.'
+}`)
+  .join('\n');
+
+const cwdReportShim = `$AiHubOriginalPrompt = $function:prompt
+function prompt {
+  $location = $executionContext.SessionState.Path.CurrentLocation
+  $cwdReport = ''
+  if ($location.Provider.Name -eq 'FileSystem') {
+    $cwdReport = "$([char]27)]7;$(([System.Uri]$location.ProviderPath).AbsoluteUri)$([char]7)"
+  }
+  $cwdReport + (& $AiHubOriginalPrompt)
+}`;
+
+const app = express();
+const httpServer = createServer(app);
+const ptyServer = new WebSocketServer({ noServer: true });
+
+function isLocalRequest(request: IncomingMessage): boolean {
+  const origin = request.headers.origin;
+  return allowedHosts.includes(request.headers.host ?? '') && (origin === undefined || allowedOrigins.includes(origin));
+}
+
+function logOnce(key: string, event: string, details: Record<string, unknown>): void {
+  if (loggedKeys.has(key)) {
+    return;
+  }
+
+  loggedKeys.add(key);
+  diagnostics.log(event, details);
+}
+
+function warnOnce(key: string, event: string, details: Record<string, unknown>): void {
+  if (loggedKeys.has(key)) {
+    return;
+  }
+
+  loggedKeys.add(key);
+  diagnostics.warn(event, details);
+}
+
+async function findAgentFolder(record: AgentRecord, storyList: stories.StoryState[]): Promise<string | undefined> {
+  const story = storyList.find(candidate => candidate.id === record.story);
+  if (story === undefined) {
+    warnOnce(`no-story:${record.agentId}`, 'agent_record_story_missing', { agentId: record.agentId, story: record.story, state: record.state, kind: record.kind, tool: record.tool, reason: 'no story with this id has a Session: line in state.md under a configured story root (state.md may be mid-rewrite, or the story folder is gone)', action: 'this record is skipped; the rest of the response is unaffected' });
+    return undefined;
+  }
+
+  const agentFolder = join(story.root, story.id, 'agents', record.agentId);
+  if (!existsSync(agentFolder)) {
+    return agentFolder;
+  }
+
+  try {
+    await assertRealPathUnder(agentFolder, story.root, 'The agent folder');
+  } catch (error) {
+    warnOnce(`folder-outside:${record.agentId}`, 'agent_folder_outside_story', { agentId: record.agentId, story: record.story, agentFolder, storyRoot: story.root, reason: String(error), action: 'this record is skipped for pid.json and stdout.txt reads; the rest of the response is unaffected' });
+    return undefined;
+  }
+
+  return agentFolder;
+}
+
+async function readRunnerChildPid(record: AgentRecord, agentFolder: string): Promise<number | undefined> {
+  const pidPath = join(agentFolder, 'pid.json');
+  if (!existsSync(pidPath)) {
+    return undefined;
+  }
+
+  const pidText = await readFile(pidPath, 'utf8');
+  try {
+    return JSON.parse(pidText).childPid;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) {
+      throw error;
+    }
+
+    warnOnce(`bad-pid-json:${record.agentId}`, 'agent_pid_file_unreadable', { agentId: record.agentId, pidPath, bytes: pidText.length, reason: String(error), action: 'this record is skipped for the child pid; the rest of the response is unaffected' });
+    return undefined;
+  }
+}
+
+async function readClaudeRunDetail(sessionId: string): Promise<RunDetail> {
+  const transcript = await claudeSource.readTranscript(sessionId);
+  const transcriptPath = await findTranscriptPath(sessionId);
+  const cost = transcriptPath === undefined ? undefined : await readCost(transcriptPath, 'claude', (await config.readConfig()).config.prices);
+  return { transcript, tokens: cost?.tokens, costUsd: cost?.costUsd };
+}
+
+async function findClaudeRunSessionId(record: AgentRecord): Promise<string | undefined> {
+  const agentFolder = await findAgentFolder(record, await stories.listStories());
+  if (agentFolder === undefined) {
+    return undefined;
+  }
+
+  if (record.state === 'running') {
+    const childPid = await readRunnerChildPid(record, agentFolder);
+    const session = (await listSessionsShared()).find(candidate => candidate.pid === childPid);
+    return session?.sessionId;
+  }
+
+  const stdoutPath = join(agentFolder, 'stdout.txt');
+  if (!existsSync(stdoutPath)) {
+    return undefined;
+  }
+
+  const stdoutText = await readFile(stdoutPath, 'utf8');
+  try {
+    return JSON.parse(stdoutText).session_id;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) {
+      throw error;
+    }
+
+    warnOnce(`bad-stdout-json:${record.agentId}`, 'agent_stdout_unreadable', { agentId: record.agentId, story: record.story, stdoutPath, bytes: stdoutText.length, reason: String(error), action: 'this record shows no session detail; the rest of the response is unaffected' });
+    return undefined;
+  }
+}
+
+function isChatTerminal(terminal: terminals.HostedTerminal): terminal is terminals.HostedTerminal & { kind: ToolName } {
+  return terminal.kind !== 'shell';
+}
+
+const stopWatchdogMilliseconds = 30_000;
+let isStopping = false;
+
+async function stopAll(reason: string, isStoppingHeadless = false): Promise<void> {
+  if (isStopping) {
+    diagnostics.log('server_stop_already_running', { reason, meaning: 'a second stop request while one is running is ignored' });
+    return;
+  }
+
+  isStopping = true;
+  // A backstop for an await that never settles. It cannot fire if a native call blocks the event loop; the
+  // launcher's port wait covers that case.
+  setTimeout(() => {
+    diagnostics.warn('server_stop_watchdog', { reason, waitedMilliseconds: stopWatchdogMilliseconds, action: 'exiting with code 1 without waiting further' });
+    process.exit(1);
+  }, stopWatchdogMilliseconds).unref();
+  diagnostics.log('server_stopping', { reason, isStoppingHeadless, runningHeadlessCount: listRunningHeadless().length, hostedTerminalPids: terminals.list().map(terminal => terminal.pid) });
+  if (isStoppingHeadless) {
+    try {
+      await killRunningHeadless(`AiHub stopping (${reason})`);
+    } catch (error) {
+      diagnostics.warn('server_stop_kill_failed', { reason, failure: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'the hosted terminals are still killed and the server still exits' });
+    }
+  }
+
+  await terminals.killAll(`AiHub stopping (${reason})`);
+  process.exit(0);
+}
+
+app.use((request, response, next) => {
+  if (!isLocalRequest(request)) {
+    response.status(403).json({ error: 'Forbidden' });
+    return;
+  }
+
+  next();
+});
+
+app.use(express.json());
+
+setRunnerRegistrar(async record => {
+  const registered = await registerAgent(mcp.agentCommsStore, { story: record.story, sessionId: record.sessionId, kind: record.kind, role: record.role, label: `${record.role}-${record.agentId.slice(0, 8)}`, agentId: record.agentId }, storyId => listAgentStatuses(storyId));
+  return registered.token;
+});
+
+app.post('/mcp', mcp.handlePost);
+app.get('/mcp', mcp.rejectMethod);
+app.delete('/mcp', mcp.rejectMethod);
+app.post('/mcp/agent', mcp.handleAgentPost);
+app.get('/mcp/agent', mcp.rejectMethod);
+app.delete('/mcp/agent', mcp.rejectMethod);
+
+app.get('/api/agents', async (request, response) => {
+  const storyId = request.query.story;
+  if (typeof storyId !== 'string' || !stories.isStoryId(storyId)) {
+    response.status(400).json({ error: 'Query story must match ^[a-z0-9][a-z0-9-]{0,63}$' });
+    return;
+  }
+
+  if (!(await stories.listStories()).some(candidate => candidate.id === storyId)) {
+    response.status(404).json({ error: missingStoryError });
+    return;
+  }
+
+  response.json({ agents: await mcp.withProgressSummaries(await listAgentStatuses(storyId)) });
+});
+
+app.get('/api/agents/:id', async (request, response) => {
+  if (!isAgentId(request.params.id)) {
+    response.status(400).json({ error: agentIdError });
+    return;
+  }
+
+  const status = await getAgentStatus(request.params.id);
+  if (status === undefined) {
+    response.status(404).json({ error: missingAgentError });
+    return;
+  }
+
+  response.json({ ...status, isFinal: status.state !== 'running' });
+});
+
+app.get('/api/config', async (_request, response) => {
+  const { config: currentConfig, isInvalid } = await config.readConfig();
+  response.json({ ...currentConfig, isInvalid });
+});
+
+app.put('/api/config', async (request, response) => {
+  if (!config.isConfig(request.body)) {
+    response.status(400).json({ error: 'Config must be { storyRoots: string[], prices: { <modelId>: { input, output, cacheWrite5m, cacheWrite1h, cacheRead } } } with non-negative numbers' });
+    return;
+  }
+
+  if ((await config.readConfig()).isInvalid) {
+    response.status(409).json({ error: 'The config file on disk is invalid; fix or delete it by hand before saving' });
+    return;
+  }
+
+  await config.writeConfig(request.body);
+  const { config: currentConfig, isInvalid } = await config.readConfig();
+  response.json({ ...currentConfig, isInvalid });
+});
+
+app.get('/api/stories', async (_request, response) => {
+  response.json(await stories.listStories());
+});
+
+app.get('/api/stories/:story/findings', async (request, response) => {
+  if (!stories.isStoryId(request.params.story)) {
+    response.status(400).json({ error: storyIdError });
+    return;
+  }
+
+  const findings = await stories.readFindings(request.params.story);
+  if (findings === undefined) {
+    response.status(404).json({ error: 'No findings.md for that story under a configured root' });
+    return;
+  }
+
+  response.set('X-Content-Type-Options', 'nosniff').type('text/plain').send(findings);
+});
+
+app.get('/api/stories/:story/inbox', async (request, response) => {
+  if (!stories.isStoryId(request.params.story)) {
+    response.status(400).json({ error: storyIdError });
+    return;
+  }
+
+  const story = (await stories.listStories()).find(candidate => candidate.id === request.params.story);
+  if (story === undefined) {
+    response.status(404).json({ error: missingStoryError });
+    return;
+  }
+
+  const items = await mcp.agentCommsStore.peekUnread({ story: story.id, folder: join(story.root, story.id) }, orchestratorName);
+  response.json({ items });
+});
+
+app.get('/api/stories/:story/messages', async (request, response) => {
+  if (!stories.isStoryId(request.params.story)) {
+    response.status(400).json({ error: storyIdError });
+    return;
+  }
+
+  const story = (await stories.listStories()).find(candidate => candidate.id === request.params.story);
+  if (story === undefined) {
+    response.status(404).json({ error: missingStoryError });
+    return;
+  }
+
+  const storyRef = { story: story.id, folder: join(story.root, story.id) };
+  const progressByAgentId = Object.fromEntries(mapProgressByRowId(await mcp.agentCommsStore.listAgents(story.id), await mcp.agentCommsStore.readProgress(story.id)));
+  response.json({ items: await mcp.agentCommsStore.readItems(storyRef), requests: await mcp.agentCommsStore.listRequests(storyRef), progressByAgentId });
+});
+
+app.post('/api/stories/:story/requests/:id/answer', async (request, response) => {
+  if (!stories.isStoryId(request.params.story)) {
+    response.status(400).json({ error: storyIdError });
+    return;
+  }
+
+  const story = (await stories.listStories()).find(candidate => candidate.id === request.params.story);
+  if (story === undefined) {
+    response.status(404).json({ error: missingStoryError });
+    return;
+  }
+
+  diagnostics.log('request_answer_received', { story: story.id, requestId: request.params.id, body: request.body });
+  const { decision, reason } = request.body ?? {};
+  if ((decision !== 'approve' && decision !== 'refuse') || (reason !== undefined && typeof reason !== 'string')) {
+    response.status(400).json({ error: "Body must be { decision: 'approve' | 'refuse', reason?: string }" });
+    return;
+  }
+
+  const storyRef = { story: story.id, folder: join(story.root, story.id) };
+  if (!(await mcp.agentCommsStore.listRequests(storyRef)).some(candidate => candidate.requestId === request.params.id)) {
+    response.status(404).json({ error: `Story "${story.id}" has no access request "${request.params.id}"` });
+    return;
+  }
+
+  try {
+    const outcome = decision === 'approve' ? 'approved' : 'refused';
+    const answer = await mcp.agentCommsStore.decideRequest(storyRef, { requestId: request.params.id, decider: 'panel', outcome, text: reason ?? '' });
+    try {
+      await logRunEvent(storyRef.folder, story.id, 'aihub', 'access_answer', { itemId: answer.id, requestId: request.params.id, from: panelName, to: answer.to, outcome, text: reason ?? '' });
+    } catch (logError) {
+      diagnostics.warn('access_answer_log_failed', { story: story.id, requestId: request.params.id, itemId: answer.id, reason: String(logError), action: 'the answer is stored; the run log has no access_answer event, and the log error is in the response' });
+      response.json({ id: answer.id, logError: String(logError) });
+      return;
+    }
+
+    response.json({ id: answer.id });
+  } catch (error) {
+    if (error instanceof CommsRefusedError) {
+      response.status(409).json({ error: error.message });
+      return;
+    }
+
+    throw error;
+  }
+});
+
+app.get('/api/stories/:story/runs', async (request, response) => {
+  if (!stories.isStoryId(request.params.story)) {
+    response.status(400).json({ error: storyIdError });
+    return;
+  }
+
+  const story = (await stories.listStories()).find(candidate => candidate.id === request.params.story);
+  if (story === undefined) {
+    response.status(404).json({ error: missingStoryError });
+    return;
+  }
+
+  const runs = await readRunEvents(join(story.root, story.id));
+  const cost = await readStoryCost(runs.flatMap(run => run.events), story.session, (await config.readConfig()).config.prices);
+  response.json({ runs, cost });
+});
+
+app.get('/api/sessions', async (_request, response) => {
+  const sessionLists = await Promise.all(sources.map(source => (source === claudeSource ? listSessionsShared() : source.listSessions())));
+  const allSessions = sessionLists.flat();
+  const storyList = await stories.listStories();
+  const registryRecords = listRecords();
+
+  const runnerChildPids = new Map<number, string>();
+  for (const record of registryRecords.filter(candidate => candidate.state === 'running' && candidate.kind === 'headless' && candidate.tool === 'claude')) {
+    const agentFolder = await findAgentFolder(record, storyList);
+    if (agentFolder === undefined) {
+      continue;
+    }
+
+    const childPid = await readRunnerChildPid(record, agentFolder);
+    if (childPid !== undefined) {
+      runnerChildPids.set(childPid, record.agentId);
+    }
+  }
+
+  const sessions: SessionSummary[] = [];
+  const headlessSessions: SessionSummary[] = [];
+  for (const session of allSessions) {
+    if (session.entrypoint !== 'sdk-cli') {
+      sessions.push(session);
+      continue;
+    }
+
+    const launchingAgentId = runnerChildPids.get(session.pid);
+    if (launchingAgentId === undefined) {
+      headlessSessions.push(session);
+      logOnce(`headless-group:${session.sessionId}`, 'session_placed_in_headless_group', { sessionPid: session.pid, sessionId: session.sessionId, entrypoint: session.entrypoint, cwd: session.cwd, reason: 'no running registry record has this pid as its tool pid' });
+    } else {
+      logOnce(`headless-run:${session.sessionId}`, 'session_matched_registry_run', { sessionPid: session.pid, sessionId: session.sessionId, entrypoint: session.entrypoint, matchedAgentId: launchingAgentId, reason: 'the pid is the tool pid of a running registry record, so it shows as that run card' });
+    }
+  }
+
+  const hostedTerminals = new Map(
+    terminals
+      .list()
+      .filter(isChatTerminal)
+      .map(terminal => [terminal.pid, terminal]),
+  );
+  const sessionViews: SessionView[] = sessions.map(session => ({ ...session, isHosted: hostedTerminals.has(session.pid) }));
+  const sessionPids = new Set(sessions.map(session => session.pid));
+  for (const terminal of hostedTerminals.values()) {
+    if (!sessionPids.has(terminal.pid) && terminal.parentSessionId === undefined) {
+      sessionViews.push({
+        tool: terminal.kind,
+        pid: terminal.pid,
+        sessionId: '',
+        name: `${terminal.kind} · ${basename(terminal.cwd)}`,
+        cwd: terminal.cwd,
+        startedAt: terminal.startedAt,
+        status: 'idle',
+        agents: [],
+        isHosted: true,
+      });
+    }
+  }
+
+  const terminalPidsByAgentId = new Map(
+    terminals
+      .list()
+      .filter(terminal => terminal.agentId !== undefined)
+      .map(terminal => [terminal.agentId, terminal.pid]),
+  );
+  const runs: RunCard[] = (
+    await mcp.withProgressSummaries(
+      registryRecords.map(record => ({
+        ...recordToStatus(record),
+        terminalPid: record.state === 'running' ? terminalPidsByAgentId.get(record.agentId) : undefined,
+        tokens: record.tokens,
+        costUsd: record.costUsd,
+      })),
+    )
+  ).sort((leftRun, rightRun) => Date.parse(rightRun.startedAt) - Date.parse(leftRun.startedAt));
+
+  response.json({ sessions: sessionViews, runs, headless: headlessSessions });
+});
+
+app.get('/api/sessions/:sessionId/run', async (request, response) => {
+  if (!isAgentId(request.params.sessionId)) {
+    response.status(400).json({ error: 'Session id must match ^[A-Za-z0-9-]{1,64}$' });
+    return;
+  }
+
+  response.json(await readClaudeRunDetail(request.params.sessionId));
+});
+
+app.get('/api/agents/:id/run', async (request, response) => {
+  if (!isAgentId(request.params.id)) {
+    response.status(400).json({ error: agentIdError });
+    return;
+  }
+
+  const record = getRecord(request.params.id);
+  if (record === undefined) {
+    response.status(404).json({ error: missingAgentError });
+    return;
+  }
+
+  let detail: RunDetail = { transcript: emptyTranscript, tokens: record.tokens, costUsd: record.costUsd };
+  if (record.tool === 'agy' && record.conversationId !== undefined && !isConversationId(record.conversationId)) {
+    warnOnce(`bad-conversation-id:${record.agentId}`, 'agent_conversation_id_invalid', { agentId: record.agentId, conversationId: String(record.conversationId), reason: 'the registry record has a conversationId that is not a UUID', action: 'the run detail for this card is empty; the rest of the response is unaffected' });
+  } else if (record.tool === 'agy' && record.conversationId !== undefined) {
+    detail = { transcript: await readConversationTranscript(record.conversationId), tokens: record.tokens, costUsd: record.costUsd };
+    logOnce(`run-detail:${record.agentId}:${record.conversationId}`, 'run_detail_resolved', { agentId: record.agentId, tool: record.tool, state: record.state, conversationId: record.conversationId, transcriptPath: agyTranscriptPath(record.conversationId), entryCount: detail.transcript.entries.length });
+  } else if (record.tool === 'claude' && record.kind === 'headless') {
+    const sessionId = await findClaudeRunSessionId(record);
+    if (sessionId !== undefined) {
+      const claudeDetail = await readClaudeRunDetail(sessionId);
+      detail = { transcript: claudeDetail.transcript, tokens: record.tokens ?? claudeDetail.tokens, costUsd: record.costUsd ?? claudeDetail.costUsd };
+      logOnce(`run-detail:${record.agentId}:${sessionId}`, 'run_detail_resolved', { agentId: record.agentId, tool: record.tool, state: record.state, claudeSessionId: sessionId, entryCount: detail.transcript.entries.length });
+    }
+  }
+
+  response.json(detail);
+});
+
+app.post('/api/terminals', async (request, response) => {
+  const cwd = request.body.cwd;
+  if (typeof cwd !== 'string') {
+    response.status(400).json({ error: notDirectoryError });
+    return;
+  }
+
+  if (!existsSync(cwd)) {
+    if (request.body.shouldCreate !== true) {
+      response.status(404).json({ error: missingFolderError });
+      return;
+    }
+
+    mkdirSync(cwd, { recursive: true });
+  }
+
+  if (!statSync(cwd).isDirectory()) {
+    response.status(400).json({ error: notDirectoryError });
+    return;
+  }
+
+  const terminal = await terminals.launch(claudeSource.newChatCommand([]), cwd, claudeSource.tool);
+  response.json({ pid: terminal.pid });
+});
+
+app.get('/api/shell', (_request, response) => {
+  const runningShell = terminals
+    .list()
+    .find(terminal => terminal.kind === 'shell');
+  if (runningShell === undefined) {
+    diagnostics.log('shell_cwd_read', { isShellRunning: false, meaning: 'no AiHub shell is open, so New chat falls back to the last folder used' });
+    response.json({});
+    return;
+  }
+
+  diagnostics.log('shell_cwd_read', { isShellRunning: true, ptyPid: runningShell.pid, cwd: runningShell.cwd, cwdSource: 'the last OSC 7 report from the shell prompt, or the launch folder before the first prompt' });
+  response.json({ pid: runningShell.pid, cwd: runningShell.cwd });
+});
+
+app.post('/api/shell', async (request, response) => {
+  const runningShell = terminals
+    .list()
+    .find(terminal => terminal.kind === 'shell');
+  if (runningShell !== undefined) {
+    response.json({ pid: runningShell.pid });
+    return;
+  }
+
+  const requestedCwd = request.body.cwd;
+  const cwd = typeof requestedCwd === 'string' && existsSync(requestedCwd) ? requestedCwd : homedir();
+  const shellPath = execFileSync('where.exe', ['pwsh'], { encoding: 'utf8' })
+    .split(/\r?\n/)[0];
+  const encodedShim = Buffer.from(`${shellShim}\n${cwdReportShim}`, 'utf16le').toString('base64');
+  const terminal = await terminals.launch({ file: shellPath, args: ['-NoLogo', '-NoExit', '-EncodedCommand', encodedShim] }, cwd, 'shell');
+  response.json({ pid: terminal.pid });
+});
+
+app.post('/api/launch', async (request, response) => {
+  const source = sources.find(candidate => candidate.tool === request.body.tool);
+  if (source === undefined) {
+    response.status(400).json({ error: 'unknown tool' });
+    return;
+  }
+
+  const cwd = request.body.cwd;
+  if (typeof cwd !== 'string' || !existsSync(cwd) || !statSync(cwd).isDirectory()) {
+    response.status(400).json({ error: notDirectoryError });
+    return;
+  }
+
+  const args = Array.isArray(request.body.args) ? request.body.args.map(String) : [];
+  const terminal = await terminals.launch(source.newChatCommand(args), cwd, source.tool);
+  terminals.requestFocus(terminal.pid);
+  response.json({ pid: terminal.pid });
+});
+
+app.get('/api/focus', (_request, response) => {
+  response.json(terminals.readFocusRequest());
+});
+
+// The UI reports its focus decision here so it lands in the server log next to session_focus_requested.
+app.post('/api/focus/decision', (request, response) => {
+  const { sequence, newPid, origin, creatorSessionId, creatorPids, viewedPid, isShowingStories, isFocused, reason } = request.body;
+  diagnostics.log('session_focus_decided', { sequence, newPid, origin, creatorSessionId, creatorPids, viewedPid, isShowingStories, isFocused, reason });
+  response.json({ ok: true });
+});
+
+app.post('/api/terminals/resume', async (request, response) => {
+  if (isPidAlive(request.body.pid)) {
+    response.status(409).json({ error: 'The original chat is still running. Close it first.' });
+    return;
+  }
+
+  const cwd = request.body.cwd;
+  if (typeof cwd !== 'string' || !existsSync(cwd) || !statSync(cwd).isDirectory()) {
+    response.status(400).json({ error: notDirectoryError });
+    return;
+  }
+
+  const terminal = await terminals.launch(claudeSource.resumeCommand(request.body.sessionId), request.body.cwd, claudeSource.tool);
+  response.json({ pid: terminal.pid });
+});
+
+app.delete('/api/terminals/:pid', (request, response) => {
+  const pid = Number(request.params.pid);
+  if (!terminals.list().some(terminal => terminal.pid === pid)) {
+    response.status(404).json({ error: 'No hosted terminal with that pid' });
+    return;
+  }
+
+  void terminals.kill(pid, 'DELETE /api/terminals');
+  response.json({ isClosing: true });
+});
+
+app.get('/api/sessions/:sessionId/transcript', async (request, response) => {
+  response.json(await claudeSource.readTranscript(request.params.sessionId));
+});
+
+app.get('/api/sessions/:sessionId/agents/:agentId/transcript', async (request, response) => {
+  response.json(await claudeSource.readAgentTranscript(request.params.sessionId, request.params.agentId));
+});
+
+app.get('/api/status', (_request, response) => {
+  response.json(mcp.readAiHubStatus());
+});
+
+app.get('/api/headless/running', (_request, response) => {
+  const agents = listRunningHeadless().map(recordToStatus);
+  response.json({ count: agents.length, agents });
+});
+
+app.delete('/api/agents/:id', async (request, response) => {
+  if (!isAgentId(request.params.id)) {
+    response.status(400).json({ error: agentIdError });
+    return;
+  }
+
+  const record = getRecord(request.params.id);
+  if (record === undefined) {
+    response.status(404).json({ error: missingAgentError });
+    return;
+  }
+
+  if (record.state !== 'running') {
+    response.status(409).json({ error: `Agent is ${record.state}, not running` });
+    return;
+  }
+
+  response.json(await killAgent(record.agentId, 'killed from the AiHub UI'));
+});
+
+app.post('/api/agents/:id/rerun', async (request, response) => {
+  if (!isAgentId(request.params.id)) {
+    response.status(400).json({ error: agentIdError });
+    return;
+  }
+
+  const record = getRecord(request.params.id);
+  if (record === undefined) {
+    response.status(404).json({ error: missingAgentError });
+    return;
+  }
+
+  if (record.state === 'running') {
+    response.status(409).json({ error: 'Agent is still running' });
+    return;
+  }
+
+  try {
+    response.json(await rerunAgent(record.agentId));
+  } catch (error) {
+    const isRefused = error instanceof LaunchRefusedError;
+    const message = error instanceof Error ? error.message : String(error);
+    diagnostics.warn('agent_rerun_failed', { agentId: record.agentId, story: record.story, outputPath: record.outputPath, isRefused, reason: message, stack: error instanceof Error ? error.stack : undefined, action: 'the web page gets a JSON error instead of a 500 page' });
+    response.status(isRefused ? 409 : 500).json({ error: message });
+  }
+});
+
+app.post('/api/shutdown', (request, response) => {
+  const isStoppingHeadless = request.query.stopHeadless === 'true';
+  response.json({ isStopping: true, isStoppingHeadless });
+  response.on('finish', () => void stopAll('POST /api/shutdown', isStoppingHeadless));
+});
+
+httpServer.on('upgrade', (request, socket, head) => {
+  const url = new URL(request.url ?? '', `http://${request.headers.host}`);
+  if (url.pathname !== '/pty') {
+    return;
+  }
+
+  const pid = Number(url.searchParams.get('pid'));
+  if (!isLocalRequest(request) || !terminals.list().some(terminal => terminal.pid === pid)) {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
+  ptyServer.handleUpgrade(request, socket, head, webSocket => terminals.attach(pid, webSocket));
+});
+
+process.on('SIGINT', () => void stopAll('SIGINT'));
+process.on('SIGTERM', () => void stopAll('SIGTERM'));
+process.on('SIGHUP', () => void stopAll('SIGHUP'));
+process.on('exit', exitCode => {
+  terminals.killAllSync(`process exit ${exitCode}`);
+  diagnostics.stop(exitCode);
+});
+
+// Listen before Vite starts (it takes a few seconds), so an MCP client reconnecting after a restart reaches
+// the port sooner: /mcp and /api answer at once, and only the web page waits for Vite. Claude Code retries a
+// dropped HTTP server about 5 times over about 31 s, so a fast restart reconnects without /mcp reconnect.
+let isViteReady = false;
+app.use((_request, response, next) => {
+  if (isViteReady) {
+    next();
+    return;
+  }
+
+  response.status(503).set('Retry-After', '1').type('html').send('<!doctype html><meta http-equiv="refresh" content="1"><title>AiHub</title><p>AiHub is starting&hellip;</p>');
+});
+
+diagnostics.start(port, config.configPath);
+httpServer.listen(port, '127.0.0.1', () => {
+  diagnostics.log('server_listening', { port, millisecondsSinceProcessStart: Math.round(performance.now()), meaning: 'the port accepts connections; Vite may still be starting' });
+});
+
+const viteServer = await createViteServer({
+  root: join(import.meta.dirname, '..', 'web'),
+  appType: 'spa',
+  cacheDir: join(repoFolder, 'node_modules', `.vite-${port}`),
+  server: { middlewareMode: true, hmr: { server: httpServer } },
+});
+app.use(viteServer.middlewares);
+isViteReady = true;
+diagnostics.log('vite_ready', { millisecondsSinceProcessStart: Math.round(performance.now()) });
+
+watcher.start();
+await startReconciler();

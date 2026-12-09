@@ -1,0 +1,197 @@
+import { existsSync } from 'node:fs';
+import { appendFile, lstat, mkdir, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { dirname, join, sep } from 'node:path';
+import * as diagnostics from './diagnostics.ts';
+import { parseState } from './stories.ts';
+
+export type RunEventSource = 'aihub' | 'orchestrator' | 'logger';
+
+export interface RunEvent {
+  ts: string;
+  runId: string;
+  story: string;
+  sessionId: string;
+  source: RunEventSource;
+  kind: string;
+  [field: string]: unknown;
+}
+
+export interface RunView {
+  runId: string;
+  events: RunEvent[];
+}
+
+export interface LoggedRunEvent {
+  runId: string;
+  path: string;
+}
+
+export const eventKinds = [
+  'run_started',
+  'phase',
+  'gate_asked',
+  'gate_answered',
+  'step_skipped',
+  'fallback',
+  'error',
+  'verdict',
+  'agent_started',
+  'agent_finished',
+  'agent_resumed',
+  'run_ended',
+  'run_resumed',
+  'slice_done',
+  'fix_applied',
+  'access_granted',
+  'restarted',
+  'adopted',
+  'handoff',
+  'handoff_retried',
+  'handoff_retry_failed',
+  'aihub_restarted',
+  'paused',
+  'agent_registered',
+  'agent_linked',
+  'progress',
+  'agent_message',
+  'agent_message_duplicate',
+  'access_request',
+  'access_answer',
+  'agent_call_refused',
+] as const;
+
+const runsFolderName = 'runs';
+const stateFileName = 'state.md';
+const runLineSuffix = '.jsonl';
+const runLinePattern = /^Run:[ \t]*(\S.*)$/m;
+const runIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const runsByPath = new Map<string, { mtimeMs: number; size: number; events: RunEvent[] }>();
+const agentLifecycleKinds = new Set(['agent_started', 'agent_resumed', 'agent_finished']);
+export const agentResumeSlackMilliseconds = 5000;
+
+export function runLogPath(storyFolder: string, runId: string): string {
+  return join(storyFolder, runsFolderName, `${runId}${runLineSuffix}`);
+}
+
+export async function readRunId(storyFolder: string): Promise<string> {
+  const statePath = join(storyFolder, stateFileName);
+  const runMatch = runLinePattern.exec(await readFile(statePath, 'utf8'));
+  if (runMatch === null) {
+    throw new Error(`${statePath} has no "Run:" line, so there is no run to log to. The orchestrator writes "Run: <runId>" at step 0 before its first log.`);
+  }
+
+  const runId = runMatch[1].trim();
+  if (!runIdPattern.test(runId) || runId.includes('..')) {
+    throw new Error(`${statePath} has "Run: ${runId}", which is not a run id. Use letters, digits, ".", "_" and "-" only (1-64 characters, no ".."), for example "Run: 20261202-1".`);
+  }
+
+  return runId;
+}
+
+export async function readSessionId(storyFolder: string): Promise<string> {
+  return parseState(await readFile(join(storyFolder, stateFileName), 'utf8')).session;
+}
+
+export async function appendRunEvent(storyFolder: string, event: RunEvent): Promise<LoggedRunEvent> {
+  const path = runLogPath(storyFolder, event.runId);
+  const line = `${JSON.stringify(event)}\n`;
+  const runsFolder = join(storyFolder, runsFolderName);
+  await mkdir(runsFolder, { recursive: true });
+  const storyRoot = await realpath(dirname(storyFolder));
+  const realRunsFolder = await realpath(runsFolder);
+  if (!realRunsFolder.startsWith(`${storyRoot}${sep}`)) {
+    throw new Error(`${runsFolder} resolves to ${realRunsFolder}, outside the story root ${storyRoot}. Remove the junction or symlink at ${runsFolder} so run events stay inside the story root.`);
+  }
+
+  if (existsSync(path)) {
+    const runLogStats = await lstat(path);
+    if (runLogStats.isSymbolicLink() || runLogStats.nlink > 1) {
+      throw new Error(`${path} is a link (symbolic link: ${runLogStats.isSymbolicLink()}, hard links: ${runLogStats.nlink}), so appending would write through it to another file. Remove the link so the run log is a plain file.`);
+    }
+  }
+
+  await appendFile(path, line);
+  diagnostics.log('run_event_appended', { path, bytes: Buffer.byteLength(line), runId: event.runId, source: event.source, kind: event.kind, fieldNames: Object.keys(event) });
+  return { runId: event.runId, path };
+}
+
+const coreFieldNames = ['ts', 'runId', 'story', 'sessionId', 'source', 'kind'];
+
+// The core fields always come from AiHub: fields cannot replace ts, runId, story, source or kind. sessionId is
+// the Session: line of state.md, except that AiHub's own code (source 'aihub', or 'logger' for its agent runner)
+// may name another session, as a handoff does for the session it replaces and a runner does for its parent.
+// Orchestrator events can never choose their session id.
+export async function logRunEvent(storyFolder: string, story: string, source: RunEventSource, kind: string, fields: Record<string, unknown>): Promise<LoggedRunEvent> {
+  const runId = await readRunId(storyFolder);
+  const stateSessionId = await readSessionId(storyFolder);
+  const isSessionOverrideAllowed = source !== 'orchestrator' && typeof fields.sessionId === 'string';
+  const sessionId = isSessionOverrideAllowed ? (fields.sessionId as string) : stateSessionId;
+  const extraFields = Object.fromEntries(Object.entries(fields).filter(([name]) => !coreFieldNames.includes(name)));
+  const droppedFieldNames = Object.keys(fields).filter(name => coreFieldNames.includes(name) && !(name === 'sessionId' && isSessionOverrideAllowed));
+  if (droppedFieldNames.length > 0) {
+    diagnostics.warn('run_event_core_fields_dropped', { storyFolder, source, kind, droppedFieldNames, stateSessionId, action: 'the event is logged with the core fields AiHub sets' });
+  }
+
+  return await appendRunEvent(storyFolder, { ts: new Date().toISOString(), runId, story, sessionId, source, kind, ...extraFields });
+}
+
+export async function readRunEvents(storyFolder: string): Promise<RunView[]> {
+  const runsFolder = join(storyFolder, runsFolderName);
+  const runs: RunView[] = [];
+  if (!existsSync(runsFolder)) {
+    return runs;
+  }
+
+  const storyRoot = await realpath(dirname(storyFolder));
+  const realRunsFolder = await realpath(runsFolder);
+  if (!realRunsFolder.startsWith(`${storyRoot}${sep}`)) {
+    diagnostics.warn('run_log_folder_skipped', { runsFolder, realRunsFolder, storyRoot, reason: 'runs folder resolves outside the story root' });
+    return runs;
+  }
+
+  const runFileNames = await readdir(runsFolder);
+
+  for (const runFileName of runFileNames.filter(fileName => fileName.endsWith(runLineSuffix)).sort()) {
+    const path = join(runsFolder, runFileName);
+    const { mtimeMs, size } = await stat(path);
+    let cached = runsByPath.get(path);
+    if (cached === undefined || cached.mtimeMs !== mtimeMs || cached.size !== size) {
+      const text = await readFile(path, 'utf8');
+      const events: RunEvent[] = [];
+      for (const [lineIndex, line] of text.split('\n').entries()) {
+        if (line === '') {
+          continue;
+        }
+
+        try {
+          events.push(JSON.parse(line) as RunEvent);
+        } catch (error) {
+          diagnostics.warn('run_log_line_skipped', { path, lineNumber: lineIndex + 1, characters: line.length, reason: String(error), action: 'this line is skipped; the other lines of the run log are still read' });
+        }
+      }
+
+      cached = { mtimeMs, size, events };
+      runsByPath.set(path, cached);
+      diagnostics.log('run_log_read', { path, bytes: size, eventCount: events.length });
+    }
+
+    runs.push({ runId: runFileName.slice(0, -runLineSuffix.length), events: cached.events });
+  }
+
+  return runs;
+}
+
+export function findLastAgentEvents(events: RunEvent[]): Map<string, RunEvent> {
+  const lastEventByAgentId = new Map<string, RunEvent>();
+  for (const event of events) {
+    if (agentLifecycleKinds.has(event.kind)) {
+      lastEventByAgentId.set(String(event.agentId), event);
+    }
+  }
+
+  return lastEventByAgentId;
+}
+
+export function isResumedAfterFinish(lastEvent: RunEvent | undefined, isMetadataFinished: boolean, lastActivityMilliseconds: number): boolean {
+  return lastEvent?.kind === 'agent_finished' && !isMetadataFinished && lastActivityMilliseconds > Date.parse(lastEvent.ts) + agentResumeSlackMilliseconds;
+}

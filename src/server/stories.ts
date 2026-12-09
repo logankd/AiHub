@@ -1,0 +1,130 @@
+import { existsSync } from 'node:fs';
+import { readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { join, sep } from 'node:path';
+import * as config from './config.ts';
+
+export interface ParsedState {
+  session: string;
+  phase: string;
+  slice: string;
+  gate: string;
+  done: string;
+  skipped: string;
+  next: string;
+  openQuestions: string[];
+  unparsedLines: string[];
+}
+
+export interface StoryState extends ParsedState {
+  id: string;
+  root: string;
+  isDone: boolean;
+  hasFindings: boolean;
+}
+
+const storyIdPattern = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const parsedStateByPath = new Map<string, { mtimeMs: number; parsedState: ParsedState }>();
+
+export function isStoryId(value: string): boolean {
+  return storyIdPattern.test(value);
+}
+
+export function parseState(text: string): ParsedState {
+  const fields = new Map<string, string>();
+  const openQuestions: string[] = [];
+  const unparsedLines: string[] = [];
+  let isInOpenQuestions = false;
+
+  for (const line of text.split(/\r?\n/)) {
+    if (isInOpenQuestions && line.startsWith('- ')) {
+      openQuestions.push(line.slice(2));
+      continue;
+    }
+
+    isInOpenQuestions = false;
+    const fieldMatch = /^([A-Za-z][A-Za-z ]*):\s*(.*)$/.exec(line);
+    if (fieldMatch === null) {
+      if (line.trim() !== '') {
+        unparsedLines.push(line);
+      }
+
+      continue;
+    }
+
+    const key = fieldMatch[1].toLowerCase();
+    if (fields.has(key)) {
+      continue;
+    }
+
+    fields.set(key, fieldMatch[2]);
+    isInOpenQuestions = key === 'open questions';
+  }
+
+  return {
+    session: fields.get('session') ?? '',
+    phase: fields.get('phase') ?? '',
+    slice: fields.get('slice') ?? '',
+    gate: fields.get('gate') ?? '',
+    done: fields.get('done') ?? '',
+    skipped: fields.get('skipped') ?? '',
+    next: fields.get('next') ?? '',
+    openQuestions,
+    unparsedLines,
+  };
+}
+
+export async function listStories(): Promise<StoryState[]> {
+  const { config: currentConfig } = await config.readConfig();
+  const stories: StoryState[] = [];
+
+  for (const storyRoot of currentConfig.storyRoots) {
+    if (!existsSync(storyRoot)) {
+      continue;
+    }
+
+    const entries = await readdir(storyRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      const statePath = join(storyRoot, entry.name, 'state.md');
+      if (!isStoryId(entry.name) || !entry.isDirectory() || !existsSync(statePath)) {
+        continue;
+      }
+
+      const { mtimeMs } = await stat(statePath);
+      let cached = parsedStateByPath.get(statePath);
+      if (cached === undefined || cached.mtimeMs !== mtimeMs) {
+        cached = { mtimeMs, parsedState: parseState(await readFile(statePath, 'utf8')) };
+        parsedStateByPath.set(statePath, cached);
+      }
+
+      if (cached.parsedState.session === '') {
+        continue;
+      }
+
+      stories.push({
+        ...cached.parsedState,
+        id: entry.name,
+        root: storyRoot,
+        isDone: /^done\b/i.test(cached.parsedState.phase),
+        hasFindings: existsSync(join(storyRoot, entry.name, 'findings.md')),
+      });
+    }
+  }
+
+  return stories;
+}
+
+export async function readFindings(storyId: string): Promise<string | undefined> {
+  const { config: currentConfig } = await config.readConfig();
+  for (const storyRoot of currentConfig.storyRoots) {
+    const findingsPath = join(storyRoot, storyId, 'findings.md');
+    if (existsSync(findingsPath)) {
+      if (!(await realpath(findingsPath)).startsWith(`${await realpath(storyRoot)}${sep}`)) {
+        continue;
+      }
+
+      return await readFile(findingsPath, 'utf8');
+    }
+  }
+
+  return undefined;
+}
