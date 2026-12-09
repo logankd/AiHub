@@ -616,6 +616,7 @@ button {
   color: var(--fg);
 }
 
+#lost-chats[hidden],
 #story-strip[hidden],
 #stories-view[hidden],
 #workspace[hidden],
@@ -635,6 +636,36 @@ button {
   border-radius: var(--panel-radius);
   background: var(--surface-muted);
   font-size: 12px;
+}
+
+#lost-chats {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 6px;
+  margin: var(--panel-gap) var(--panel-gap) 0;
+}
+
+.lost-chat {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  padding: 6px 16px;
+  border: 1px solid var(--busy);
+  border-radius: var(--panel-radius);
+  background: var(--busy);
+  color: #1b1f2a;
+  font-size: 12px;
+}
+
+.dismiss-button {
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--fg);
+  cursor: pointer;
 }
 
 #story-strip.is-attention {
@@ -657,6 +688,21 @@ button {
 .tab.is-attention {
   border-color: var(--busy);
   background: color-mix(in srgb, var(--busy) 30%, transparent);
+}
+
+.tab-badge {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-size: 11px;
+}
+
+.tab-badge.is-done {
+  background: color-mix(in srgb, var(--idle) 30%, transparent);
+}
+
+.tab-badge.is-waiting {
+  background: color-mix(in srgb, var(--busy) 45%, transparent);
 }
 
 #stories-view {

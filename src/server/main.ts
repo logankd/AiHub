@@ -9,13 +9,14 @@ import { basename, join } from 'node:path';
 import { createServer as createViteServer } from 'vite';
 import { WebSocketServer } from 'ws';
 import { agySource, agyTranscriptPath, isConversationId, readConversationTranscript } from './sources/agySource.ts';
-import { claudeSource, findTranscriptPath, isPidAlive, listSessionsShared } from './sources/claudeSource.ts';
+import { claudeSource, findTranscriptPath, isPidAlive, listSessionsShared, sessionIdPattern } from './sources/claudeSource.ts';
 import { CommsRefusedError, mapProgressByRowId, orchestratorName, panelName } from './agentComms.ts';
 import { checkLiveness, registerAgent } from './agentIdentity.ts';
 import { assertRealPathUnder } from './agentProfiles.ts';
 import { getAgentStatus, getRecord, isAgentId, killAgent, killRunningHeadless, LaunchRefusedError, listAgentStatuses, listRecords, listRunningHeadless, recordToStatus, rerunAgent, setRunnerRegistrar, startReconciler } from './agents.ts';
 import type { AgentRecord, AgentStatus } from './agents.ts';
 import * as config from './config.ts';
+import * as hostedChats from './hostedChats.ts';
 import { readCost } from './cost.ts';
 import { readStoryCost } from './storyCost.ts';
 import type { TokenTotals } from './cost.ts';
@@ -208,7 +209,15 @@ async function stopAll(reason: string, isStoppingHeadless = false): Promise<void
     }
   }
 
+  try {
+    await hostedChats.bindNow();
+    await hostedChats.markAtShutdown(reason);
+  } catch (error) {
+    diagnostics.warn('server_stop_mark_failed', { reason, failure: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'the hosted terminals are still killed and the server still exits; the remembered chats keep their live state, which re-adopt still resumes' });
+  }
+
   await terminals.killAll(`AiHub stopping (${reason})`);
+  await hostedChats.flush(3000);
   process.exit(0);
 }
 
@@ -596,7 +605,8 @@ app.post('/api/terminals', async (request, response) => {
     return;
   }
 
-  const terminal = await terminals.launch(claudeSource.newChatCommand([]), cwd, claudeSource.tool);
+  const terminal = await terminals.launch(claudeSource.newChatCommand([]), cwd, claudeSource.tool, hostedChats.launchOptions());
+  await hostedChats.track(terminal, {});
   response.json({ pid: terminal.pid });
 });
 
@@ -646,7 +656,11 @@ app.post('/api/launch', async (request, response) => {
   }
 
   const args = Array.isArray(request.body.args) ? request.body.args.map(String) : [];
-  const terminal = await terminals.launch(source.newChatCommand(args), cwd, source.tool);
+  const terminal = await terminals.launch(source.newChatCommand(args), cwd, source.tool, source.tool === 'claude' ? hostedChats.launchOptions() : {});
+  if (source.tool === 'claude') {
+    await hostedChats.track(terminal, {});
+  }
+
   terminals.requestFocus(terminal.pid);
   response.json({ pid: terminal.pid });
 });
@@ -674,7 +688,13 @@ app.post('/api/terminals/resume', async (request, response) => {
     return;
   }
 
-  const terminal = await terminals.launch(claudeSource.resumeCommand(request.body.sessionId), request.body.cwd, claudeSource.tool);
+  if (typeof request.body.sessionId !== 'string' || !sessionIdPattern.test(request.body.sessionId)) {
+    response.status(400).json({ error: 'The session id is not a UUID.' });
+    return;
+  }
+
+  const terminal = await terminals.launch(claudeSource.resumeCommand(request.body.sessionId), request.body.cwd, claudeSource.tool, hostedChats.launchOptions());
+  await hostedChats.track(terminal, { sessionId: request.body.sessionId });
   response.json({ pid: terminal.pid });
 });
 
@@ -685,8 +705,64 @@ app.delete('/api/terminals/:pid', (request, response) => {
     return;
   }
 
-  void terminals.kill(pid, 'DELETE /api/terminals');
+  void terminals.kill(pid, 'DELETE /api/terminals', 'user_close');
   response.json({ isClosing: true });
+});
+
+app.get('/api/hosted-chats', async (_request, response) => {
+  response.json({ chats: await hostedChats.listChats() });
+});
+
+app.post('/api/hosted-chats/:sessionId/resume', async (request, response) => {
+  const sessionId = request.params.sessionId;
+  if (!sessionIdPattern.test(sessionId)) {
+    response.status(400).json({ error: 'The session id is not a UUID.' });
+    return;
+  }
+
+  const entry = hostedChats.findChat(sessionId);
+  if (entry === undefined) {
+    response.status(404).json({ error: 'No remembered hosted chat with that session id' });
+    return;
+  }
+
+  const isLive = (await listSessionsShared()).some(session => session.sessionId === sessionId);
+  if (entry.state !== 'lost' || isLive) {
+    response.status(409).json({ error: 'The chat is not lost, so there is nothing to resume.' });
+    return;
+  }
+
+  if (!existsSync(entry.cwd) || !statSync(entry.cwd).isDirectory()) {
+    response.status(400).json({ error: notDirectoryError });
+    return;
+  }
+
+  if ((await findTranscriptPath(sessionId)) === undefined) {
+    response.status(409).json({ error: `No transcript was found for session ${sessionId}, so it cannot be resumed. Dismiss the row.` });
+    return;
+  }
+
+  if (hostedChats.findChat(sessionId) !== entry || entry.state !== 'lost') {
+    response.status(409).json({ error: 'The chat is not lost, so there is nothing to resume.' });
+    return;
+  }
+
+  try {
+    response.json({ pid: await hostedChats.resumeLost(entry) });
+  } catch (error) {
+    response.status(500).json({ error: String(error) });
+  }
+});
+
+app.delete('/api/hosted-chats/:sessionId', async (request, response) => {
+  const entry = hostedChats.findChat(request.params.sessionId);
+  if (entry === undefined || entry.state !== 'lost') {
+    response.status(409).json({ error: 'Only a lost chat can be dismissed.' });
+    return;
+  }
+
+  await hostedChats.dismissLost(entry);
+  response.json({ ok: true });
 });
 
 app.get('/api/sessions/:sessionId/transcript', async (request, response) => {
@@ -797,8 +873,16 @@ app.use((_request, response, next) => {
 });
 
 diagnostics.start(port, config.configPath);
+await hostedChats.loadChats();
 httpServer.listen(port, '127.0.0.1', () => {
   diagnostics.log('server_listening', { port, millisecondsSinceProcessStart: Math.round(performance.now()), meaning: 'the port accepts connections; Vite may still be starting' });
+  // Re-adopt runs before the periodic binding starts: after a hard kill the remembered pids are dead, and binding
+  // first could match a reused pid to an unrelated live session and overwrite the remembered session id.
+  hostedChats.readoptAtBoot()
+    .catch(error => {
+      diagnostics.warn('hosted_chat_readopt_failed', { reason: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'the remembered chats keep their states; no further chats are re-adopted this boot' });
+    })
+    .finally(() => hostedChats.startBinding());
 });
 
 const viteServer = await createViteServer({

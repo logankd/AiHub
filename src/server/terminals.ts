@@ -49,13 +49,24 @@ export interface HostedTerminal {
   parentSessionId?: string;
 }
 
+export interface TerminalExit {
+  pid: number;
+  exitCode: number;
+  signal: number | undefined;
+  cause: ExitCause;
+}
+
 export interface LaunchOptions {
   loggedArgs?: string[];
   agentId?: string;
   parentSessionId?: string;
-  onExit?: (exit: { exitCode: number; signal: number | undefined }) => void;
+  onExit?: (exit: TerminalExit) => void;
   onData?: () => void;
 }
+
+export type ExitCause = 'user_close' | 'handoff_close' | 'aihub_stopping' | 'exited';
+
+const killCauseByPid = new Map<number, ExitCause>();
 
 const execFileAsync = promisify(execFile);
 const taskkillTimeoutMilliseconds = 10_000;
@@ -145,7 +156,8 @@ function startTerminal(command: LaunchCommand, cwd: string, kind: TerminalKind, 
 
       mirror.screen.dispose();
       terminals.delete(terminal.pid);
-      options.onExit?.({ exitCode, signal });
+      options.onExit?.({ pid: terminal.pid, exitCode, signal, cause: killCauseByPid.get(terminal.pid) ?? 'exited' });
+      killCauseByPid.delete(terminal.pid);
       resolve(undefined);
     });
 
@@ -308,13 +320,15 @@ async function waitForExit(pids: number[]): Promise<number[]> {
 }
 
 // Never throws, so callers can fire and forget it.
-export async function kill(pid: number, reason: string): Promise<void> {
+export async function kill(pid: number, reason: string, cause: ExitCause): Promise<void> {
   const startedAt = Date.now();
+  killCauseByPid.set(pid, cause);
   diagnostics.log('pty_kill', { ptyPid: pid, reason, rule: 'taskkill /T /F on the pty pid, then wait for the pty exit; pty.kill() is never called' });
   await killProcessTree(pid, reason);
   const remaining = await waitForExit([pid]);
   if (remaining.length > 0) {
-    diagnostics.warn('pty_kill_no_exit', { ptyPid: pid, reason, waitedMilliseconds: Date.now() - startedAt, action: 'the terminal stays listed until node-pty reports its exit' });
+    killCauseByPid.delete(pid);
+    diagnostics.warn('pty_kill_no_exit', { ptyPid: pid, reason, waitedMilliseconds: Date.now() - startedAt, action: 'the terminal stays listed until node-pty reports its exit; the remembered kill cause was deleted so a later terminal reusing this pid does not inherit it' });
     return;
   }
 
@@ -325,6 +339,10 @@ export async function killAll(reason: string): Promise<void> {
   const startedAt = Date.now();
   const pids = [...terminals.keys()];
   diagnostics.log('pty_kill_all', { pids, reason });
+  for (const pid of pids) {
+    killCauseByPid.set(pid, 'aihub_stopping');
+  }
+
   await Promise.all(pids.map(pid => killProcessTree(pid, reason)));
   const remaining = await waitForExit(pids);
   diagnostics.log('pty_kill_all_done', { pids, remaining, reason, milliseconds: Date.now() - startedAt, meaning: remaining.length === 0 ? 'every pty exited' : 'these ptys did not report an exit in time; the server exits anyway' });

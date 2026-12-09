@@ -5,6 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { assertRealPathUnder, isUnder } from './agentProfiles.ts';
 import { listAgentStatuses } from './agents.ts';
 import * as diagnostics from './diagnostics.ts';
+import * as hostedChats from './hostedChats.ts';
 import { logEvidence, logRunEvent } from './runLog.ts';
 import { claudeSource, findTranscriptPath, forgetMissingTranscriptScan, listSessionsShared } from './sources/claudeSource.ts';
 import { isStoryId, listStories } from './stories.ts';
@@ -130,7 +131,8 @@ async function openHandoff({ request, purpose, story, storyFolder, realCwd, hand
   const newSessionId = randomUUID();
   const claudeArgs = purpose === 'resume' ? ['--session-id', newSessionId, `/run-story ${story.id}`] : ['--session-id', newSessionId];
   const command = claudeSource.newChatCommand(claudeArgs);
-  const newTerminal = await terminals.launch(command, realCwd, 'claude');
+  const newTerminal = await terminals.launch(command, realCwd, 'claude', hostedChats.launchOptions());
+  await hostedChats.track(newTerminal, { sessionId: newSessionId, story: story.id });
   lock.newPid = newTerminal.pid;
   terminals.requestFocus(newTerminal.pid, { sessionId: request.sessionId, pids: oldTerminal === undefined ? [] : [oldTerminal.pid] });
 
@@ -250,7 +252,7 @@ async function finishHandoff(work: FinishHandoff): Promise<void> {
         const isNewTerminalListed = terminals.list().some(candidate => candidate.pid === terminal.pid);
         let isOldTabClosed = false;
         if (isNewTerminalListed && work.oldTerminal !== undefined && terminals.list().some(candidate => candidate.pid === work.oldTerminal?.pid)) {
-          await terminals.kill(work.oldTerminal.pid, `handoff ${work.handoffId} closing the old tab`);
+          await terminals.kill(work.oldTerminal.pid, `handoff ${work.handoffId} closing the old tab`, 'handoff_close');
           isOldTabClosed = true;
         }
 
@@ -324,7 +326,8 @@ async function finishHandoff(work: FinishHandoff): Promise<void> {
       const retrySessionId = randomUUID();
       const retryArgs = work.purpose === 'resume' ? ['--session-id', retrySessionId, `/run-story ${work.story}`] : ['--session-id', retrySessionId];
       const retryCommand = claudeSource.newChatCommand(retryArgs);
-      const retryTerminal = await terminals.launch(retryCommand, work.cwd, 'claude');
+      const retryTerminal = await terminals.launch(retryCommand, work.cwd, 'claude', hostedChats.launchOptions());
+      await hostedChats.track(retryTerminal, { sessionId: retrySessionId, story: work.story });
       // The retry replaces the dead tab, so a user viewing either the old tab or the dead one gets it selected.
       const retryCreatorPids = work.oldTerminal === undefined ? [terminal.pid] : [work.oldTerminal.pid, terminal.pid];
       terminals.requestFocus(retryTerminal.pid, { sessionId: work.oldSessionId, pids: retryCreatorPids });
@@ -350,6 +353,7 @@ async function finishHandoff(work: FinishHandoff): Promise<void> {
         isHandoffLogged,
         text: `handoff ${work.handoffId}: new session ${sessionId} (pid ${terminal.pid}) died after ${elapsedSeconds} s (${goneReason}); retried once as ${retrySessionId} in pid ${retryTerminal.pid}`,
       });
+      await hostedChats.forget(sessionId, 'handoff retried');
       sessionId = retrySessionId;
       terminal = retryTerminal;
     }

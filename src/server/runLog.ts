@@ -69,6 +69,7 @@ export const aihubEventKinds = [
   'story_cost_read',
   'session_lost',
   'agent_silent',
+  'chat_exited',
 ] as const;
 
 const maxRunLineBytes = 4096;

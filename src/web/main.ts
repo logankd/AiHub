@@ -135,6 +135,17 @@ interface StoryRuns {
 interface StoryStatus {
   text: string;
   isAttention: boolean;
+  badge?: 'done' | 'waiting';
+}
+
+interface HostedChatRow {
+  sessionId?: string;
+  pid: number;
+  cwd: string;
+  state: string;
+  lostReason?: string;
+  lastLine?: 'done' | 'waiting';
+  story?: { id: string; phase: string; gate: string };
 }
 
 const pollIntervalMilliseconds = 3000;
@@ -189,6 +200,7 @@ const shellToggleElement = document.querySelector<HTMLButtonElement>('#shell-tog
 const storiesToggleElement = document.querySelector<HTMLButtonElement>('#stories-toggle')!;
 const workspaceElement = document.querySelector<HTMLElement>('#workspace')!;
 const storyStripElement = document.querySelector<HTMLElement>('#story-strip')!;
+const lostChatsElement = document.querySelector<HTMLElement>('#lost-chats')!;
 const storiesViewElement = document.querySelector<HTMLElement>('#stories-view')!;
 const configBannerElement = document.querySelector<HTMLElement>('#config-banner')!;
 const hideDoneInputElement = document.querySelector<HTMLInputElement>('#hide-done')!;
@@ -206,8 +218,11 @@ let agentsSignature = '';
 let centreSignature = '';
 let storyStripSignature = '';
 let storiesListSignature = '';
+let lostChatsSignature = '';
 let isShowingStories = false;
 let stories: StoryState[] = [];
+let lostChats: HostedChatRow[] = [];
+let hostedChatRows: HostedChatRow[] = [];
 let runs: RunCard[] = [];
 let commsByStory = new Map<string, CommsData>();
 let headlessSessions: SessionSummary[] = [];
@@ -264,31 +279,55 @@ function createEntryElements(transcript: TranscriptView, entryCount: number): HT
     .map(entry => createElement('div', `entry is-${entry.role} is-${entry.kind}`, entry.text));
 }
 
-function describeStoryStatus(session: SessionView, story: StoryState): StoryStatus | undefined {
-  const waitingRequestCount = listPanelRequests(commsByStory.get(story.id)).length;
-  if (waitingRequestCount > 0) {
-    return { text: `${waitingRequestCount} access ${waitingRequestCount === 1 ? 'request' : 'requests'} waiting for you`, isAttention: true };
+function describeChatStatus(session: SessionView | undefined, story: StoryState | undefined, chat: HostedChatRow | undefined): StoryStatus | undefined {
+  if (session !== undefined) {
+    const waitingRequestCount = story === undefined ? 0 : listPanelRequests(commsByStory.get(story.id)).length;
+    if (waitingRequestCount > 0) {
+      return { text: `${waitingRequestCount} access ${waitingRequestCount === 1 ? 'request' : 'requests'} waiting for you`, isAttention: true };
+    }
+
+    const runningRunCount = story === undefined ? 0 : runs.filter(run => run.story === story.id && run.state === 'running').length;
+    const runningAgentCount = session.agents.filter(agent => !agent.isFinished).length + runningRunCount;
+    if (runningAgentCount > 0) {
+      return { text: `busy: ${runningAgentCount} agents`, isAttention: false };
+    }
   }
 
-  const runningRunCount = runs.filter(run => run.story === story.id && run.state === 'running').length;
-  const runningAgentCount = session.agents.filter(agent => !agent.isFinished).length + runningRunCount;
-  if (runningAgentCount > 0) {
-    return { text: `busy: ${runningAgentCount} agents`, isAttention: false };
+  if (story !== undefined && lostChats.some(lostChat => lostChat.story?.id === story.id)) {
+    return { text: `chat lost: ${story.gate}`, isAttention: true };
   }
 
-  if (session.status !== 'idle' || story.isDone) {
+  if (session === undefined || session.status !== 'idle') {
     return undefined;
   }
 
-  const hasGate = story.gate !== '' && story.gate !== '-';
-  return hasGate ? { text: story.gate, isAttention: true } : { text: 'waiting for you', isAttention: false };
+  if (story?.isDone) {
+    return { text: 'done', isAttention: false, badge: 'done' };
+  }
+
+  if (story !== undefined && story.gate !== '' && story.gate !== '-') {
+    return { text: story.gate, isAttention: true };
+  }
+
+  if (chat?.lastLine === 'done') {
+    return { text: 'done', isAttention: false, badge: 'done' };
+  }
+
+  if (chat?.lastLine === 'waiting') {
+    return { text: 'waiting for you', isAttention: true, badge: 'waiting' };
+  }
+
+  return story === undefined ? undefined : { text: 'waiting for you', isAttention: false };
 }
 
 function renderTabs(visibleSessions: SessionView[]): void {
-  const attentionFlags = visibleSessions.map(session => {
+  const tabStatuses = visibleSessions.map(session => {
     const story = stories.find(candidate => candidate.session === session.sessionId);
-    return story !== undefined && describeStoryStatus(session, story)?.isAttention === true;
+    const chat = hostedChatRows.find(candidate => candidate.sessionId === session.sessionId);
+    return describeChatStatus(session, story, chat);
   });
+  const attentionFlags = tabStatuses.map(status => status?.isAttention === true);
+  const badges = tabStatuses.map(status => status?.badge);
   let unnamedCount = 0;
   const tabLabels = visibleSessions.map(session => {
     let label = session.name;
@@ -304,6 +343,7 @@ function renderTabs(visibleSessions: SessionView[]): void {
     tabLabels,
     visibleSessions.map(session => [session.pid, session.cwd, session.status, session.isHosted]),
     attentionFlags,
+    badges,
   ]);
   if (signature === tabsSignature) {
     return;
@@ -328,6 +368,11 @@ function renderTabs(visibleSessions: SessionView[]): void {
       createElement('span', `dot is-${session.status}`),
       createElement('span', 'tab-label', tabLabels[sessionIndex]),
     );
+    const badge = badges[sessionIndex];
+    if (badge !== undefined) {
+      tabElement.append(createElement('span', `tab-badge is-${badge}`, badge));
+    }
+
     tabElement.addEventListener('click', () => {
       selectedPid = session.pid;
       selectedCardId = undefined;
@@ -683,7 +728,8 @@ function renderCardCentre(cardId: string, stateText: string, terminalPid: number
 
 function renderStoryStrip(session: SessionView | undefined): void {
   const story = session === undefined ? undefined : stories.find(candidate => candidate.session === session.sessionId);
-  const status = session === undefined || story === undefined ? undefined : describeStoryStatus(session, story);
+  const chat = session === undefined ? undefined : hostedChatRows.find(candidate => candidate.sessionId === session.sessionId);
+  const status = session === undefined || story === undefined ? undefined : describeChatStatus(session, story, chat);
   const signature = JSON.stringify([isShowingStories, story, status]);
   if (signature === storyStripSignature) {
     return;
@@ -804,9 +850,65 @@ async function loadTimeline(): Promise<void> {
   }
 }
 
+async function resumeLostChat(chat: HostedChatRow): Promise<void> {
+  const response = await postJson(`/api/hosted-chats/${encodeURIComponent(chat.sessionId!)}/resume`, {});
+  if (!response.ok) {
+    alert(await readErrorMessage(response));
+    await refresh();
+    return;
+  }
+
+  selectedPid = (await response.json()).pid;
+  await refresh();
+}
+
+async function dismissLostChat(chat: HostedChatRow): Promise<void> {
+  const response = await fetch(`/api/hosted-chats/${encodeURIComponent(chat.sessionId!)}`, { method: 'DELETE' });
+  if (!response.ok) {
+    alert(await readErrorMessage(response));
+  }
+
+  await refresh();
+}
+
+function createLostChatButtons(chat: HostedChatRow): HTMLElement[] {
+  if (chat.sessionId === undefined) {
+    return [];
+  }
+
+  const resumeButton = createElement('button', 'resume-button', 'Resume');
+  resumeButton.addEventListener('click', () => void resumeLostChat(chat));
+  const dismissButton = createElement('button', 'dismiss-button', 'Dismiss');
+  dismissButton.addEventListener('click', () => void dismissLostChat(chat));
+  return [resumeButton, dismissButton];
+}
+
+function renderLostChats(): void {
+  const signature = JSON.stringify([isShowingStories, lostChats]);
+  if (signature === lostChatsSignature) {
+    return;
+  }
+
+  lostChatsSignature = signature;
+  lostChatsElement.hidden = lostChats.length === 0;
+  lostChatsElement.replaceChildren();
+  for (const chat of lostChats) {
+    const rowElement = createElement('div', 'lost-chat');
+    const story = chat.story === undefined ? undefined : stories.find(candidate => candidate.id === chat.story!.id);
+    rowElement.append(
+      createElement('strong', storyNameClass, chat.story?.id ?? chat.cwd),
+      createElement('span', storyFieldClass, `gate: ${chat.story?.gate ?? '-'}`),
+      createElement('span', 'story-status', story === undefined ? 'chat lost' : describeChatStatus(undefined, story, chat)!.text),
+      createElement('span', storyFieldClass, chat.lostReason ?? ''),
+      ...createLostChatButtons(chat),
+    );
+    lostChatsElement.append(rowElement);
+  }
+}
+
 function renderStoriesList(): void {
   const visibleStories = stories.filter(story => !hideDoneInputElement.checked || !story.isDone);
-  const signature = JSON.stringify([isShowingStories, hideDoneInputElement.checked, visibleStories, timelineStoryId, timelineRuns]);
+  const signature = JSON.stringify([isShowingStories, hideDoneInputElement.checked, visibleStories, timelineStoryId, timelineRuns, lostChats]);
   if (signature === storiesListSignature) {
     return;
   }
@@ -824,6 +926,11 @@ function renderStoriesList(): void {
     );
     if (story.unparsedLines.length > 0) {
       rowElement.append(createElement('span', 'story-status', `unparsed state.md lines: ${story.unparsedLines.join(' | ')}`));
+    }
+
+    const lostChat = lostChats.find(chat => chat.story?.id === story.id);
+    if (lostChat !== undefined) {
+      rowElement.append(createElement('span', 'story-status', describeChatStatus(undefined, story, lostChat)!.text), ...createLostChatButtons(lostChat));
     }
 
     const timelineButton = createElement('button', 'story-timeline-toggle', story.id === timelineStoryId ? 'hide timeline' : 'timeline');
@@ -987,11 +1094,14 @@ function decideFocus(focusRequest: FocusRequest): void {
 }
 
 async function refresh(): Promise<void> {
-  const [sessionsResponse, focusRequest, storyList] = await Promise.all([
+  const [sessionsResponse, focusRequest, storyList, hostedChatsResponse] = await Promise.all([
     fetchJson<SessionsResponse>('/api/sessions'),
     fetchJson<FocusRequest>('/api/focus'),
     fetchJson<StoryState[]>('/api/stories'),
+    fetchJson<{ chats: HostedChatRow[] }>('/api/hosted-chats'),
   ]);
+  hostedChatRows = hostedChatsResponse.chats;
+  lostChats = hostedChatsResponse.chats.filter(chat => chat.state === 'lost' && chat.sessionId !== undefined);
   let sessions = sessionsResponse.sessions;
   runs = sessionsResponse.runs;
   headlessSessions = sessionsResponse.headless;
@@ -1001,6 +1111,7 @@ async function refresh(): Promise<void> {
   }
 
   renderStoriesList();
+  renderLostChats();
   if (focusSequence !== undefined && focusRequest.sequence !== focusSequence) {
     decideFocus(focusRequest);
   }

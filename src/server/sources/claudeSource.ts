@@ -229,7 +229,45 @@ async function readTranscriptFile(filePath: string): Promise<TranscriptView> {
   return view;
 }
 
-const sessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export function findLastAssistantText(lines: string[]): string | undefined {
+  for (const line of lines.toReversed()) {
+    const parsed = JSON.parse(line);
+    if (parsed.type !== 'assistant' || parsed.isMeta) {
+      continue;
+    }
+
+    if (typeof parsed.message.content === 'string') {
+      return parsed.message.content;
+    }
+
+    const textBlocks = parsed.message.content.filter((block: any) => block.type === 'text');
+    return textBlocks.at(-1)?.text;
+  }
+
+  return undefined;
+}
+
+const lastAssistantTexts = new Map<string, { mtimeMs: number; size: number; text: string | undefined }>();
+
+export async function readLastAssistantText(sessionId: string): Promise<string | undefined> {
+  const transcriptPath = await findTranscriptPath(sessionId);
+  if (transcriptPath === undefined) {
+    return undefined;
+  }
+
+  const fileStat = await stat(transcriptPath);
+  const cached = lastAssistantTexts.get(transcriptPath);
+  if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
+    return cached.text;
+  }
+
+  const { lines } = await readCompleteLines(transcriptPath, true);
+  const text = findLastAssistantText(lines);
+  lastAssistantTexts.set(transcriptPath, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, text });
+  return text;
+}
+
+export const sessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const agentIdPattern = /^[A-Za-z0-9-]{1,64}$/;
 
 export async function findTranscriptPath(sessionId: string): Promise<string | undefined> {

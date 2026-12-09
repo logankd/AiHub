@@ -37,6 +37,35 @@ function Stop-ServerOnPort {
 
 function Stop-AiHub {
     try {
+        $hostedChats = (Invoke-RestMethod "$baseUrl/api/hosted-chats" -TimeoutSec $requestTimeoutSeconds).chats
+        $resumableCount = 0
+        foreach ($hostedChat in $hostedChats) {
+            $isResumable = $hostedChat.state -eq 'live' -and -not [string]::IsNullOrEmpty($hostedChat.sessionId)
+            $chatName = if ($null -eq $hostedChat.story) { "cwd $($hostedChat.cwd)" } else { "story $($hostedChat.story.id)" }
+            $chatGate = if ($null -eq $hostedChat.story) { 'none' } else { $hostedChat.story.gate }
+            $chatAgents = if ($hostedChat.runningAgents.Count -eq 0) { 'none' } else { ($hostedChat.runningAgents | ForEach-Object { "$($_.role) ($($_.agentId))" }) -join ', ' }
+            if ($isResumable) {
+                $resumableCount++
+                Write-LauncherLog "Hosted chat: $chatName, Gate: $chatGate, running agents: $chatAgents; will be resumed after AiHub starts again."
+            } elseif ($hostedChat.state -eq 'lost') {
+                Write-LauncherLog "Hosted chat: $chatName, Gate: $chatGate, running agents: $chatAgents; already lost, it is not resumed when AiHub starts (use its Resume button)."
+            } else {
+                Write-LauncherLog "Hosted chat: $chatName, Gate: $chatGate, running agents: $chatAgents; has no session id yet, so it will not be resumed after AiHub starts again."
+            }
+        }
+
+        if ($resumableCount -gt 0 -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+            $goAheadAnswer = Read-Host 'Go ahead? [y/N]'
+            if ($goAheadAnswer -notmatch '^[yY]') {
+                Write-LauncherLog 'Stop cancelled by the user; AiHub keeps running'
+                return $false
+            }
+        }
+    } catch {
+        Write-LauncherLog "The hosted chats could not be read ($($_.Exception.Message)); going on with the shutdown."
+    }
+
+    try {
         $stopHeadless = 'false'
         $headless = Invoke-RestMethod "$baseUrl/api/headless/running" -TimeoutSec $requestTimeoutSeconds
         if ($headless.count -gt 0 -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
@@ -47,11 +76,11 @@ function Stop-AiHub {
         }
 
         Write-LauncherLog "Asking AiHub on $baseUrl to shut down (stopHeadless $stopHeadless, $($headless.count) headless run(s) running)."
-        Invoke-RestMethod -Method Post "$baseUrl/api/shutdown?stopHeadless=$stopHeadless" -TimeoutSec $requestTimeoutSeconds
+        Invoke-RestMethod -Method Post "$baseUrl/api/shutdown?stopHeadless=$stopHeadless" -TimeoutSec $requestTimeoutSeconds | Out-Null
     } catch {
         Write-LauncherLog "AiHub did not accept a shutdown request ($($_.Exception.Message)); checking who owns port $port."
         Stop-ServerOnPort
-        return
+        return $true
     }
 
     # The server exits by itself within a few seconds (hosted terminals are killed first). If it still holds the
@@ -67,6 +96,8 @@ function Stop-AiHub {
     } else {
         Write-LauncherLog "AiHub stopped; port $port is free."
     }
+
+    return $true
 }
 
 $parentProcessId = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId
@@ -75,13 +106,17 @@ Write-LauncherLog "Launcher started: command '$Command', port $port, repo '$repo
 
 $restartTimer = $null
 if ($Command -eq 'stop') {
-    Stop-AiHub
+    Stop-AiHub | Out-Null
     return
 }
 
 if ($Command -eq 'restart') {
     $restartTimer = [Diagnostics.Stopwatch]::StartNew()
-    Stop-AiHub
+    if (-not (Stop-AiHub)) {
+        Write-LauncherLog 'Restart cancelled; AiHub keeps running.'
+        return
+    }
+
     Write-LauncherLog "Stopped after $([math]::Round($restartTimer.Elapsed.TotalSeconds, 1)) s; starting."
     # The AiHub window is still open and reloads by itself once the server answers.
     $NoBrowser = $true

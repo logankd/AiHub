@@ -1,0 +1,488 @@
+import { randomUUID } from 'node:crypto';
+import { existsSync, statSync } from 'node:fs';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { listRecords } from './agents.ts';
+import * as diagnostics from './diagnostics.ts';
+import { logEvidence } from './runLog.ts';
+import { claudeSource, findTranscriptPath, listSessionsShared, readLastAssistantText, sessionIdPattern } from './sources/claudeSource.ts';
+import type { SessionSummary } from './sources/sessionSource.ts';
+import { isStoryId, listStories } from './stories.ts';
+import type { StoryState } from './stories.ts';
+import * as terminals from './terminals.ts';
+import type { ExitCause, HostedTerminal, LaunchOptions, TerminalExit } from './terminals.ts';
+
+export type ChatState = 'live' | 'live_at_shutdown' | 'lost';
+
+export type LastLine = 'done' | 'waiting';
+
+export type ExitOutcome = 'removed' | 'kept_live_at_shutdown' | 'lost' | 'forgotten_no_session' | 'unknown_pid';
+
+export interface HostedChat {
+  pid: number;
+  cwd: string;
+  startedAt: number;
+  state: ChatState;
+  sessionId?: string;
+  story?: string;
+  lostReason?: string;
+}
+
+export interface ChatExitedEvent {
+  storyFolder: string;
+  story: string;
+  fields: Record<string, unknown>;
+}
+
+export interface RunningAgentRow {
+  agentId: string;
+  role: string;
+  kind: string;
+  source: 'registry' | 'subagent';
+}
+
+export interface HostedChatRow {
+  sessionId?: string;
+  pid: number;
+  cwd: string;
+  state: ChatState;
+  lostReason?: string;
+  lastLine?: LastLine;
+  story?: { id: string; phase: string; gate: string };
+  runningAgents: RunningAgentRow[];
+}
+
+type RowStory = Pick<StoryState, 'id' | 'phase' | 'gate' | 'session'>;
+type RowRecord = { agentId: string; story: string; role: string; kind: string; state: string };
+type RowSession = Pick<SessionSummary, 'sessionId' | 'agents'>;
+
+const repoFolder = join(import.meta.dirname, '..', '..');
+const dataFolder = join(repoFolder, 'data');
+const serverPort = Number(process.env.AIHUB_PORT ?? 4317);
+const chatsPath = join(dataFolder, `hosted-chats-${serverPort}.json`);
+const badChatsPath = `${chatsPath}.bad`;
+const bindEveryMilliseconds = 5000;
+const readoptEveryMilliseconds = 2000;
+const readoptPrompt = 'AiHub restarted: re-ask the open gate, resume stopped agents';
+const chatStateNames: ChatState[] = ['live', 'live_at_shutdown', 'lost'];
+let chats: HostedChat[] = [];
+let isBindingStarted = false;
+let writeChain: Promise<void> = Promise.resolve();
+const pendingExits = new Set<Promise<void>>();
+
+export function classifyLastLine(text: string | undefined): LastLine | undefined {
+  const lastLine = text?.split('\n').map(line => line.trim().replace(/^\*\*(DONE:|WAITING:)\*\*/, '$1')).findLast(line => line.length > 0);
+  if (lastLine === undefined) {
+    return undefined;
+  }
+
+  if (lastLine.startsWith('DONE:')) {
+    return 'done';
+  }
+
+  return lastLine.startsWith('WAITING:') ? 'waiting' : undefined;
+}
+
+export function addChat(entries: HostedChat[], chat: HostedChat): HostedChat[] {
+  const keptEntries = entries.filter(entry => entry.pid !== chat.pid && (chat.sessionId === undefined || entry.sessionId !== chat.sessionId));
+  return [...keptEntries, chat];
+}
+
+export function bindSessions(entries: HostedChat[], sessions: Pick<SessionSummary, 'pid' | 'sessionId'>[]): { entries: HostedChat[]; isChanged: boolean } {
+  const sessionIdByPid = new Map(sessions.map(session => [session.pid, session.sessionId]));
+  let isChanged = false;
+  const boundEntries = entries.map(entry => {
+    const sessionId = sessionIdByPid.get(entry.pid);
+    if (entry.state !== 'live' || sessionId === undefined || sessionId === entry.sessionId) {
+      return entry;
+    }
+
+    isChanged = true;
+    return { ...entry, sessionId };
+  });
+
+  return { entries: boundEntries, isChanged };
+}
+
+export function applyExit(entries: HostedChat[], pid: number, cause: ExitCause, exitCode: number, signal?: number): { entries: HostedChat[]; outcome: ExitOutcome } {
+  const entry = entries.find(candidate => candidate.pid === pid);
+  if (entry === undefined) {
+    return { entries, outcome: 'unknown_pid' };
+  }
+
+  if (cause === 'aihub_stopping') {
+    return { entries, outcome: 'kept_live_at_shutdown' };
+  }
+
+  const isCleanExit = cause !== 'exited' || (exitCode === 0 && !signal);
+  if (isCleanExit) {
+    return { entries: entries.filter(candidate => candidate.pid !== pid), outcome: 'removed' };
+  }
+
+  if (entry.sessionId === undefined) {
+    return { entries: entries.filter(candidate => candidate.pid !== pid), outcome: 'forgotten_no_session' };
+  }
+
+  const lostReason = signal ? `the chat ended by signal ${signal} without a close from AiHub` : `the chat exited with code ${exitCode} without a close from AiHub`;
+  return { entries: entries.map(candidate => (candidate.pid === pid ? { ...candidate, state: 'lost' as const, lostReason } : candidate)), outcome: 'lost' };
+}
+
+export function markLiveAtShutdown(entries: HostedChat[]): { entries: HostedChat[]; droppedPids: number[] } {
+  const droppedPids = entries
+    .filter(entry => entry.state === 'live' && entry.sessionId === undefined)
+    .map(entry => entry.pid);
+  const markedEntries = entries
+    .filter(entry => entry.state !== 'live' || entry.sessionId !== undefined)
+    .map(entry => (entry.state === 'live' ? { ...entry, state: 'live_at_shutdown' as const } : entry));
+  return { entries: markedEntries, droppedPids };
+}
+
+export function selectReadopt(
+  entries: HostedChat[],
+  checks: { isDirectory: (cwd: string) => boolean; hasTranscript: (sessionId: string) => boolean; liveSessionIds: Set<string> },
+): { toResume: HostedChat[]; toLose: { entry: HostedChat; reason: string }[]; toDrop: { entry: HostedChat; reason: string }[] } {
+  const toResume: HostedChat[] = [];
+  const toLose: { entry: HostedChat; reason: string }[] = [];
+  const toDrop: { entry: HostedChat; reason: string }[] = [];
+  for (const entry of entries) {
+    if (entry.state === 'lost') {
+      continue;
+    }
+
+    if (entry.sessionId === undefined) {
+      toDrop.push({ entry, reason: 'the chat has no session id, so it cannot be resumed and was forgotten' });
+      continue;
+    }
+
+    if (!(typeof entry.sessionId === 'string' && sessionIdPattern.test(entry.sessionId))) {
+      toLose.push({ entry, reason: 'the session id is not a UUID, so it is not replayed into a resume command' });
+      continue;
+    }
+
+    if (checks.liveSessionIds.has(entry.sessionId)) {
+      toDrop.push({ entry, reason: 'the session is already live (an orphaned chat that outlived a hard kill), so the entry was dropped' });
+      continue;
+    }
+
+    if (!checks.isDirectory(entry.cwd)) {
+      toLose.push({ entry, reason: `the working folder ${entry.cwd} is not a folder any more` });
+      continue;
+    }
+
+    if (!checks.hasTranscript(entry.sessionId)) {
+      toLose.push({ entry, reason: `no transcript was found for session ${entry.sessionId}` });
+      continue;
+    }
+
+    toResume.push(entry);
+  }
+
+  return { toResume, toLose, toDrop };
+}
+
+export function filterLoadedChats(entries: HostedChat[]): { kept: HostedChat[]; dropped: { entry: HostedChat; reason: string }[] } {
+  const kept: HostedChat[] = [];
+  const dropped: { entry: HostedChat; reason: string }[] = [];
+  for (const entry of entries) {
+    if (entry.state === 'lost' && entry.sessionId === undefined) {
+      dropped.push({ entry, reason: 'a lost chat with no session id cannot be resumed or dismissed, so it was forgotten' });
+    } else if (entry.sessionId !== undefined && !(typeof entry.sessionId === 'string' && sessionIdPattern.test(entry.sessionId))) {
+      dropped.push({ entry, reason: 'the session id is not a UUID' });
+    } else if (typeof entry.cwd !== 'string') {
+      dropped.push({ entry, reason: 'the working folder is not a string' });
+    } else if (entry.story !== undefined && !(typeof entry.story === 'string' && isStoryId(entry.story))) {
+      dropped.push({ entry, reason: 'the story is not a valid story id' });
+    } else {
+      kept.push(entry);
+    }
+  }
+
+  return { kept, dropped };
+}
+
+export function buildReadoptCommand(sessionId: string): { file: string; args: string[] } {
+  return claudeSource.newChatCommand(['--resume', sessionId, readoptPrompt]);
+}
+
+export function buildChatExited(entry: HostedChat | undefined, stories: Pick<StoryState, 'id' | 'root' | 'session'>[], exit: TerminalExit, outcome: ExitOutcome): ChatExitedEvent | undefined {
+  if (entry === undefined) {
+    return undefined;
+  }
+
+  const story = stories.find(candidate => candidate.session === entry.sessionId) ?? stories.find(candidate => candidate.id === entry.story);
+  if (story === undefined) {
+    return undefined;
+  }
+
+  return {
+    storyFolder: join(story.root, story.id),
+    story: story.id,
+    fields: { sessionId: entry.sessionId, cause: exit.cause, pid: exit.pid, exitCode: exit.exitCode, signal: exit.signal, outcome },
+  };
+}
+
+export function buildHostedChatRows(entries: HostedChat[], stories: RowStory[], records: RowRecord[], sessions: RowSession[]): HostedChatRow[] {
+  const storyBySession = new Map(stories.map(story => [story.session, story]));
+  const storyById = new Map(stories.map(story => [story.id, story]));
+  const sessionById = new Map(sessions.map(session => [session.sessionId, session]));
+  const runningRecordsByStory = new Map<string, RowRecord[]>();
+  for (const record of records) {
+    if (record.state !== 'running') {
+      continue;
+    }
+
+    runningRecordsByStory.set(record.story, [...(runningRecordsByStory.get(record.story) ?? []), record]);
+  }
+
+  return entries.filter(entry => entry.state !== 'lost' || entry.sessionId !== undefined).map(entry => {
+    const story = (entry.sessionId === undefined ? undefined : storyBySession.get(entry.sessionId)) ?? (entry.story === undefined ? undefined : storyById.get(entry.story));
+    const runningAgents: RunningAgentRow[] = (story === undefined ? [] : (runningRecordsByStory.get(story.id) ?? [])).map(record => ({ agentId: record.agentId, role: record.role, kind: record.kind, source: 'registry' as const }));
+    const session = entry.sessionId === undefined ? undefined : sessionById.get(entry.sessionId);
+    for (const agent of session?.agents ?? []) {
+      if (!agent.isFinished) {
+        runningAgents.push({ agentId: agent.agentId, role: agent.roleName ?? agent.agentType, kind: 'subagent', source: 'subagent' });
+      }
+    }
+
+    return {
+      sessionId: entry.sessionId,
+      pid: entry.pid,
+      cwd: entry.cwd,
+      state: entry.state,
+      lostReason: entry.lostReason,
+      story: story === undefined ? undefined : { id: story.id, phase: story.phase, gate: story.gate },
+      runningAgents,
+    };
+  });
+}
+
+function writeChats(reason: string): Promise<void> {
+  writeChain = writeChain.then(async () => {
+    const temporaryPath = `${chatsPath}.${randomUUID()}.tmp`;
+    await mkdir(dataFolder, { recursive: true });
+    await writeFile(temporaryPath, JSON.stringify(chats, null, 2));
+    await rename(temporaryPath, chatsPath);
+    diagnostics.detail('hosted_chats_written', { chatsPath, temporaryPath, chatCount: chats.length, reason, pids: chats.map(chat => chat.pid) });
+  });
+  return writeChain;
+}
+
+export async function loadChats(): Promise<void> {
+  if (existsSync(chatsPath)) {
+    const text = await readFile(chatsPath, 'utf8');
+    let loadedChats: HostedChat[] | undefined;
+    let problem = '';
+    try {
+      const parsed = JSON.parse(text);
+      if (!Array.isArray(parsed)) {
+        problem = 'the top level is not a list';
+      } else if (!parsed.every(entry => typeof entry === 'object' && entry !== null && Number.isInteger(entry.pid) && chatStateNames.includes(entry.state))) {
+        problem = 'an entry is not an object with an integer pid and a valid state';
+      } else {
+        loadedChats = parsed;
+      }
+    } catch (error) {
+      problem = `invalid JSON: ${String(error)}`;
+    }
+
+    if (loadedChats === undefined) {
+      await rename(chatsPath, badChatsPath);
+      diagnostics.warn('hosted_chats_invalid', { chatsPath, keptAsidePath: badChatsPath, bytes: text.length, problem, action: 'started with no remembered chats; the bad file was renamed so the next save does not overwrite it' });
+    } else {
+      const filtered = filterLoadedChats(loadedChats);
+      chats = filtered.kept;
+      for (const { entry, reason } of filtered.dropped) {
+        diagnostics.warn('hosted_chat_load_dropped', { chatsPath, pid: entry.pid, sessionId: entry.sessionId, cwd: entry.cwd, story: entry.story, reason, action: 'the entry was left out of the remembered chats' });
+      }
+    }
+  }
+
+  diagnostics.log('hosted_chats_loaded', { chatsPath, serverPort, chatCount: chats.length, states: chats.map(chat => ({ pid: chat.pid, sessionId: chat.sessionId, state: chat.state })) });
+}
+
+async function processExit(exit: TerminalExit): Promise<void> {
+  const entry = chats.find(candidate => candidate.pid === exit.pid);
+  const result = applyExit(chats, exit.pid, exit.cause, exit.exitCode, exit.signal);
+  chats = result.entries;
+  diagnostics.log('hosted_chat_exit_applied', { pid: exit.pid, cause: exit.cause, exitCode: exit.exitCode, signal: exit.signal, outcome: result.outcome, sessionId: entry?.sessionId, story: entry?.story, remainingChatCount: chats.length });
+  if (result.outcome === 'forgotten_no_session') {
+    diagnostics.warn('hosted_chat_forgotten_no_session', { pid: exit.pid, cause: exit.cause, exitCode: exit.exitCode, signal: exit.signal, cwd: entry?.cwd, story: entry?.story, reason: 'the chat ended without a close from AiHub before a session id was bound to its pid, so it cannot be resumed and no lost row is kept' });
+  }
+
+  await writeChats(`exit of pid ${exit.pid} (${exit.cause}, ${result.outcome})`);
+  const event = buildChatExited(entry, await listStories(), exit, result.outcome);
+  if (event !== undefined) {
+    const serverDetails = { ...event.fields, story: event.story, storyFolder: event.storyFolder };
+    await logEvidence(event.storyFolder, event.story, 'chat_exited', event.fields, serverDetails);
+  }
+}
+
+export function launchOptions(): Pick<LaunchOptions, 'onExit'> {
+  return {
+    onExit: exit => {
+      const pending: Promise<void> = processExit(exit)
+        .catch(error => {
+          diagnostics.warn('hosted_chat_exit_failed', { pid: exit.pid, cause: exit.cause, reason: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'the remembered chats may still list this pid until the next write' });
+        })
+        .finally(() => pendingExits.delete(pending));
+      pendingExits.add(pending);
+    },
+  };
+}
+
+export function track(terminal: HostedTerminal, details: { sessionId?: string; story?: string }): Promise<void> {
+  chats = addChat(chats, { pid: terminal.pid, cwd: terminal.cwd, startedAt: terminal.startedAt, state: 'live', sessionId: details.sessionId, story: details.story });
+  diagnostics.log('hosted_chat_tracked', { pid: terminal.pid, cwd: terminal.cwd, sessionId: details.sessionId, story: details.story, chatCount: chats.length });
+  return writeChats(`tracked pid ${terminal.pid}`);
+}
+
+export function forget(sessionId: string, reason: string): Promise<void> {
+  const forgotten = chats.filter(chat => chat.sessionId === sessionId);
+  chats = chats.filter(chat => chat.sessionId !== sessionId);
+  diagnostics.log('hosted_chat_forgotten', { sessionId, reason, forgottenPids: forgotten.map(chat => chat.pid), chatCount: chats.length });
+  return writeChats(`forgot session ${sessionId} (${reason})`);
+}
+
+export function findChat(sessionId: string): HostedChat | undefined {
+  return chats.find(chat => chat.sessionId === sessionId);
+}
+
+export async function resumeLost(entry: HostedChat): Promise<number> {
+  const sessionId = entry.sessionId;
+  if (sessionId === undefined) {
+    throw new Error(`The hosted chat with pid ${entry.pid} has no session id, so it cannot be resumed.`);
+  }
+
+  const command = buildReadoptCommand(sessionId);
+  chats = chats.map(chat => (chat === entry ? { ...chat, state: 'live' as const, lostReason: undefined } : chat));
+  try {
+    const terminal = await terminals.launch(command, entry.cwd, claudeSource.tool, launchOptions());
+    await track(terminal, { sessionId, story: entry.story });
+    diagnostics.log('hosted_chat_resume_clicked', { pid: terminal.pid, previousPid: entry.pid, sessionId, cwd: entry.cwd, story: entry.story, file: command.file, args: command.args });
+    return terminal.pid;
+  } catch (error) {
+    const reason = `the resume launch failed: ${String(error)}`;
+    chats = chats.map(chat => (chat.sessionId === sessionId && chat.pid === entry.pid ? { ...chat, state: 'lost' as const, lostReason: reason } : chat));
+    await writeChats(`resume launch failed for session ${sessionId}`);
+    diagnostics.warn('hosted_chat_resume_failed', { pid: entry.pid, sessionId, cwd: entry.cwd, story: entry.story, reason, argv: command.args });
+    throw error;
+  }
+}
+
+export function dismissLost(entry: HostedChat): Promise<void> {
+  chats = chats.filter(chat => chat !== entry);
+  diagnostics.log('hosted_chat_dismissed', { pid: entry.pid, sessionId: entry.sessionId, cwd: entry.cwd, story: entry.story, lostReason: entry.lostReason, chatCount: chats.length });
+  return writeChats(`dismissed lost session ${entry.sessionId}`);
+}
+
+export async function bindNow(sessions?: SessionSummary[]): Promise<void> {
+  if (!isBindingStarted) {
+    diagnostics.detail('hosted_chats_bind_skipped', { reason: 'binding starts only after the boot re-adopt, so a reused dead pid cannot overwrite a remembered session id' });
+    return;
+  }
+
+  const bound = bindSessions(chats, sessions ?? (await listSessionsShared()));
+  if (!bound.isChanged) {
+    return;
+  }
+
+  chats = bound.entries;
+  diagnostics.detail('hosted_chats_bound', { chats: chats.map(chat => ({ pid: chat.pid, sessionId: chat.sessionId, state: chat.state })) });
+  await writeChats('bound session ids to pids');
+}
+
+export async function markAtShutdown(reason: string): Promise<void> {
+  const marked = markLiveAtShutdown(chats);
+  chats = marked.entries;
+  diagnostics.log('hosted_chats_marked_live_at_shutdown', { reason, markedPids: chats.filter(chat => chat.state === 'live_at_shutdown').map(chat => chat.pid), droppedPids: marked.droppedPids, dropReason: 'a live chat with no session id cannot be resumed after the restart' });
+  await writeChats(`marked live at shutdown (${reason})`);
+}
+
+export async function readoptAtBoot(): Promise<void> {
+  const candidates = chats.filter(chat => chat.state === 'live_at_shutdown' || chat.state === 'live');
+  const liveSessionIds = new Set((await listSessionsShared()).map(session => session.sessionId));
+  const transcriptSessionIds = new Set<string>();
+  for (const candidate of candidates) {
+    if (candidate.sessionId !== undefined && (await findTranscriptPath(candidate.sessionId)) !== undefined) {
+      transcriptSessionIds.add(candidate.sessionId);
+    }
+  }
+
+  const selection = selectReadopt(candidates, {
+    isDirectory: cwd => existsSync(cwd) && statSync(cwd).isDirectory(),
+    hasTranscript: sessionId => transcriptSessionIds.has(sessionId),
+    liveSessionIds,
+  });
+  diagnostics.log('hosted_chat_readopt_started', { candidateCount: candidates.length, resumeSessionIds: selection.toResume.map(entry => entry.sessionId), lostCount: selection.toLose.length, droppedCount: selection.toDrop.length });
+
+  for (const { entry, reason } of selection.toDrop) {
+    chats = chats.filter(chat => chat !== entry);
+    diagnostics.log('hosted_chat_readopt_skipped', { pid: entry.pid, sessionId: entry.sessionId, cwd: entry.cwd, story: entry.story, reason });
+  }
+
+  for (const { entry, reason } of selection.toLose) {
+    chats = chats.map(chat => (chat === entry ? { ...chat, state: 'lost' as const, lostReason: reason } : chat));
+    diagnostics.log('hosted_chat_readopt_skipped', { pid: entry.pid, sessionId: entry.sessionId, cwd: entry.cwd, story: entry.story, reason });
+  }
+
+  await writeChats('readopt selection at boot');
+
+  for (const [index, entry] of selection.toResume.entries()) {
+    if (index > 0) {
+      await sleep(readoptEveryMilliseconds);
+    }
+
+    const sessionId = entry.sessionId;
+    if (sessionId === undefined) {
+      diagnostics.warn('hosted_chat_readopt_skipped', { pid: entry.pid, cwd: entry.cwd, story: entry.story, reason: 'the selected entry has no session id, so it cannot be resumed' });
+      continue;
+    }
+
+    const command = buildReadoptCommand(sessionId);
+    chats = chats.map(chat => (chat === entry ? { ...chat, state: 'live' as const } : chat));
+    try {
+      const terminal = await terminals.launch(command, entry.cwd, claudeSource.tool, launchOptions());
+      await track(terminal, { sessionId, story: entry.story });
+      diagnostics.log('hosted_chat_readopt_done', { pid: terminal.pid, sessionId, cwd: entry.cwd, story: entry.story, file: command.file, args: command.args });
+    } catch (error) {
+      const reason = `the re-adopt launch failed: ${String(error)}`;
+      chats = chats.map(chat => (chat.sessionId === sessionId && chat.pid === entry.pid ? { ...chat, state: 'lost' as const, lostReason: reason } : chat));
+      await writeChats(`readopt launch failed for session ${sessionId}`);
+      diagnostics.warn('hosted_chat_readopt_skipped', { pid: entry.pid, sessionId, cwd: entry.cwd, story: entry.story, reason, argv: command.args });
+    }
+  }
+}
+
+export async function flush(timeoutMilliseconds: number): Promise<void> {
+  const drained = Promise.all([...pendingExits]).then(() => writeChain);
+  const outcome = await Promise.race([drained.then(() => 'drained' as const), sleep(timeoutMilliseconds).then(() => 'timed_out' as const)]);
+  diagnostics.log('hosted_chats_flushed', { outcome, timeoutMilliseconds, pendingExitCount: pendingExits.size });
+}
+
+export async function listChats(): Promise<HostedChatRow[]> {
+  const sessions = await listSessionsShared();
+  await bindNow(sessions);
+  const rows = buildHostedChatRows(chats, await listStories(), listRecords(), sessions);
+  const statusBySession = new Map(sessions.map(session => [session.sessionId, session.status]));
+  for (const row of rows) {
+    if (row.state === 'live' && row.sessionId !== undefined && statusBySession.get(row.sessionId) === 'idle') {
+      try {
+        row.lastLine = classifyLastLine(await readLastAssistantText(row.sessionId));
+      } catch (error) {
+        diagnostics.warn('hosted_chat_last_line_failed', { sessionId: row.sessionId, pid: row.pid, reason: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'the row is returned without a last line' });
+      }
+    }
+  }
+
+  return rows;
+}
+
+export function startBinding(): void {
+  isBindingStarted = true;
+  setInterval(() => {
+    bindNow().catch(error => {
+      diagnostics.warn('hosted_chats_bind_failed', { reason: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'the next 5 s tick tries again' });
+    });
+  }, bindEveryMilliseconds).unref();
+}
