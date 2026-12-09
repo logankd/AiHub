@@ -60,6 +60,20 @@ export const eventKinds = [
   'agent_call_refused',
 ] as const;
 
+export const aihubEventKinds = [
+  'handoff_seeded',
+  'agent_record_saved_before_spawn',
+  'agent_restart_saved_before_spawn',
+  'agent_adoption_checked',
+  'watcher_subagent_end_status',
+  'story_cost_read',
+  'session_lost',
+  'agent_silent',
+] as const;
+
+const maxRunLineBytes = 4096;
+const shortenedFieldCharacters = 1024;
+const keptArrayItems = 5;
 const runsFolderName = 'runs';
 const stateFileName = 'state.md';
 const runLineSuffix = '.jsonl';
@@ -94,7 +108,51 @@ export async function readSessionId(storyFolder: string): Promise<string> {
 
 export async function appendRunEvent(storyFolder: string, event: RunEvent): Promise<LoggedRunEvent> {
   const path = runLogPath(storyFolder, event.runId);
-  const line = `${JSON.stringify(event)}\n`;
+  let line = `${JSON.stringify(event)}\n`;
+  if (Buffer.byteLength(line) > maxRunLineBytes) {
+    const shortenedEvent: RunEvent = { ...event };
+    const truncatedFields: string[] = [];
+    while (Buffer.byteLength(`${JSON.stringify(shortenedEvent)}\n`) > maxRunLineBytes) {
+      const longestName = Object.keys(shortenedEvent)
+        .filter(name => typeof shortenedEvent[name] === 'string' && (shortenedEvent[name] as string).length > shortenedFieldCharacters + 1)
+        .sort((leftName, rightName) => (shortenedEvent[rightName] as string).length - (shortenedEvent[leftName] as string).length)[0];
+      if (longestName === undefined) {
+        break;
+      }
+
+      shortenedEvent[longestName] = `${(shortenedEvent[longestName] as string).slice(0, shortenedFieldCharacters)}…`;
+      truncatedFields.push(longestName);
+      shortenedEvent.truncatedFields = truncatedFields;
+    }
+
+    const markedNames = new Set<string>(['truncatedFields', ...coreFieldNames]);
+    while (Buffer.byteLength(`${JSON.stringify(shortenedEvent)}\n`) > maxRunLineBytes) {
+      const largestName = Object.keys(shortenedEvent)
+        .filter(name => !markedNames.has(name) && !name.endsWith('Count') && shortenedEvent[name] !== undefined)
+        .sort((leftName, rightName) => Buffer.byteLength(JSON.stringify(shortenedEvent[rightName])) - Buffer.byteLength(JSON.stringify(shortenedEvent[leftName])))[0];
+      if (largestName === undefined) {
+        break;
+      }
+
+      const largestValue = shortenedEvent[largestName];
+      if (Array.isArray(largestValue) && largestValue.length > keptArrayItems) {
+        shortenedEvent[largestName] = largestValue.slice(0, keptArrayItems);
+        shortenedEvent[`${largestName}Count`] = largestValue.length;
+      } else {
+        shortenedEvent[largestName] = `<${typeof largestValue === 'string' ? 'long string' : Array.isArray(largestValue) ? 'array' : typeof largestValue} cut to fit ${maxRunLineBytes} bytes>`;
+        markedNames.add(largestName);
+      }
+
+      if (!truncatedFields.includes(largestName)) {
+        truncatedFields.push(largestName);
+      }
+
+      shortenedEvent.truncatedFields = truncatedFields;
+    }
+
+    line = `${JSON.stringify(shortenedEvent)}\n`;
+  }
+
   const runsFolder = join(storyFolder, runsFolderName);
   await mkdir(runsFolder, { recursive: true });
   const storyRoot = await realpath(dirname(storyFolder));
@@ -111,7 +169,6 @@ export async function appendRunEvent(storyFolder: string, event: RunEvent): Prom
   }
 
   await appendFile(path, line);
-  diagnostics.log('run_event_appended', { path, bytes: Buffer.byteLength(line), runId: event.runId, source: event.source, kind: event.kind, fieldNames: Object.keys(event) });
   return { runId: event.runId, path };
 }
 
@@ -133,6 +190,15 @@ export async function logRunEvent(storyFolder: string, story: string, source: Ru
   }
 
   return await appendRunEvent(storyFolder, { ts: new Date().toISOString(), runId, story, sessionId, source, kind, ...extraFields });
+}
+
+export async function logEvidence(storyFolder: string, story: string, kind: (typeof aihubEventKinds)[number], fields: Record<string, unknown>, serverDetails: Record<string, unknown>): Promise<void> {
+  diagnostics.log(kind, serverDetails);
+  try {
+    await logRunEvent(storyFolder, story, 'aihub', kind, fields);
+  } catch (error) {
+    diagnostics.warn('run_log_evidence_failed', { storyFolder, story, kind, reason: String(error), action: 'the evidence is in the server log only; the launch or handoff goes on' });
+  }
 }
 
 export async function readRunEvents(storyFolder: string): Promise<RunView[]> {
@@ -172,7 +238,7 @@ export async function readRunEvents(storyFolder: string): Promise<RunView[]> {
 
       cached = { mtimeMs, size, events };
       runsByPath.set(path, cached);
-      diagnostics.log('run_log_read', { path, bytes: size, eventCount: events.length });
+      diagnostics.detail('run_log_read', { path, bytes: size, eventCount: events.length });
     }
 
     runs.push({ runId: runFileName.slice(0, -runLineSuffix.length), events: cached.events });

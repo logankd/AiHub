@@ -11,7 +11,7 @@ import { WebSocketServer } from 'ws';
 import { agySource, agyTranscriptPath, isConversationId, readConversationTranscript } from './sources/agySource.ts';
 import { claudeSource, findTranscriptPath, isPidAlive, listSessionsShared } from './sources/claudeSource.ts';
 import { CommsRefusedError, mapProgressByRowId, orchestratorName, panelName } from './agentComms.ts';
-import { registerAgent } from './agentIdentity.ts';
+import { checkLiveness, registerAgent } from './agentIdentity.ts';
 import { assertRealPathUnder } from './agentProfiles.ts';
 import { getAgentStatus, getRecord, isAgentId, killAgent, killRunningHeadless, LaunchRefusedError, listAgentStatuses, listRecords, listRunningHeadless, recordToStatus, rerunAgent, setRunnerRegistrar, startReconciler } from './agents.ts';
 import type { AgentRecord, AgentStatus } from './agents.ts';
@@ -79,13 +79,17 @@ function isLocalRequest(request: IncomingMessage): boolean {
   return allowedHosts.includes(request.headers.host ?? '') && (origin === undefined || allowedOrigins.includes(origin));
 }
 
-function logOnce(key: string, event: string, details: Record<string, unknown>): void {
+function logOnce(key: string, event: string, details: Record<string, unknown>, isDetail = true): void {
   if (loggedKeys.has(key)) {
     return;
   }
 
   loggedKeys.add(key);
-  diagnostics.log(event, details);
+  if (isDetail) {
+    diagnostics.detail(event, details);
+  } else {
+    diagnostics.log(event, details);
+  }
 }
 
 function warnOnce(key: string, event: string, details: Record<string, unknown>): void {
@@ -317,6 +321,59 @@ app.get('/api/stories/:story/inbox', async (request, response) => {
   response.json({ items });
 });
 
+app.get('/api/stories/:story/live-agents', async (request, response) => {
+  if (!stories.isStoryId(request.params.story)) {
+    response.status(400).json({ error: storyIdError });
+    return;
+  }
+
+  const story = (await stories.listStories()).find(candidate => candidate.id === request.params.story);
+  if (story === undefined) {
+    response.status(404).json({ error: missingStoryError });
+    return;
+  }
+
+  const statuses = await listAgentStatuses(story.id);
+  const readStatuses = async (storyId: string, isUncached?: boolean) => (isUncached === true ? await listAgentStatuses(storyId) : statuses);
+  const nowMilliseconds = Date.now();
+  const identities = [];
+  for (const agent of await mcp.agentCommsStore.listAgents(story.id)) {
+    const liveness = await checkLiveness(mcp.agentCommsStore, agent, readStatuses, nowMilliseconds);
+    let subagentId = agent.subagentId;
+    let reason: string;
+    if (!liveness.isLive) {
+      reason = liveness.reason;
+    } else if (agent.kind !== 'subagent') {
+      reason = 'the registry run is running';
+    } else if (agent.subagentId === undefined && liveness.linkedSubagentId === undefined) {
+      reason = 'registered, not linked yet, within 10 minutes of register_agent';
+    } else {
+      subagentId = liveness.linkedSubagentId ?? agent.subagentId;
+      reason = 'the linked subagent is running';
+    }
+
+    identities.push({ agentId: agent.agentId, kind: agent.kind, role: agent.role, label: agent.label, registeredAt: agent.registeredAt, subagentId, isLive: liveness.isLive, reason });
+  }
+
+  const runningRows = statuses
+    .filter(status => status.state === 'running')
+    .map(status => ({ agentId: status.agentId, kind: status.kind, role: status.role, sessionId: status.sessionId, startedAt: status.startedAt, silentForSeconds: status.silentForSeconds }));
+  const liveIdentityCount = identities.filter(identity => identity.isLive).length;
+  const isAnyLive = liveIdentityCount > 0 || runningRows.length > 0;
+  const checkedAt = new Date(nowMilliseconds).toISOString();
+  diagnostics.detail('live_agents_checked', {
+    story: story.id,
+    isAnyLive,
+    liveIdentityCount,
+    identityCount: identities.length,
+    runningRowCount: runningRows.length,
+    identities,
+    runningRows,
+    meaning: 'an agent of the story is live when its identity passes the same liveness check as the agent tools (registry run running, linked subagent running, or registered and not linked for under 10 minutes), or when agent_status has a running row',
+  });
+  response.json({ story: story.id, checkedAt, isAnyLive, liveIdentityCount, runningRowCount: runningRows.length, identities, runningRows });
+});
+
 app.get('/api/stories/:story/messages', async (request, response) => {
   if (!stories.isStoryId(request.params.story)) {
     response.status(400).json({ error: storyIdError });
@@ -393,8 +450,9 @@ app.get('/api/stories/:story/runs', async (request, response) => {
     return;
   }
 
-  const runs = await readRunEvents(join(story.root, story.id));
-  const cost = await readStoryCost(runs.flatMap(run => run.events), story.session, (await config.readConfig()).config.prices);
+  const storyFolder = join(story.root, story.id);
+  const runs = await readRunEvents(storyFolder);
+  const cost = await readStoryCost({ id: story.id, folder: storyFolder }, runs.flatMap(run => run.events), story.session, (await config.readConfig()).config.prices);
   response.json({ runs, cost });
 });
 
@@ -430,7 +488,7 @@ app.get('/api/sessions', async (_request, response) => {
       headlessSessions.push(session);
       logOnce(`headless-group:${session.sessionId}`, 'session_placed_in_headless_group', { sessionPid: session.pid, sessionId: session.sessionId, entrypoint: session.entrypoint, cwd: session.cwd, reason: 'no running registry record has this pid as its tool pid' });
     } else {
-      logOnce(`headless-run:${session.sessionId}`, 'session_matched_registry_run', { sessionPid: session.pid, sessionId: session.sessionId, entrypoint: session.entrypoint, matchedAgentId: launchingAgentId, reason: 'the pid is the tool pid of a running registry record, so it shows as that run card' });
+      logOnce(`headless-run:${session.sessionId}`, 'session_matched_registry_run', { sessionPid: session.pid, sessionId: session.sessionId, entrypoint: session.entrypoint, matchedAgentId: launchingAgentId, reason: 'the pid is the tool pid of a running registry record, so it shows as that run card' }, false);
     }
   }
 
@@ -547,12 +605,12 @@ app.get('/api/shell', (_request, response) => {
     .list()
     .find(terminal => terminal.kind === 'shell');
   if (runningShell === undefined) {
-    diagnostics.log('shell_cwd_read', { isShellRunning: false, meaning: 'no AiHub shell is open, so New chat falls back to the last folder used' });
+    diagnostics.detail('shell_cwd_read', { isShellRunning: false, meaning: 'no AiHub shell is open, so New chat falls back to the last folder used' });
     response.json({});
     return;
   }
 
-  diagnostics.log('shell_cwd_read', { isShellRunning: true, ptyPid: runningShell.pid, cwd: runningShell.cwd, cwdSource: 'the last OSC 7 report from the shell prompt, or the launch folder before the first prompt' });
+  diagnostics.detail('shell_cwd_read', { isShellRunning: true, ptyPid: runningShell.pid, cwd: runningShell.cwd, cwdSource: 'the last OSC 7 report from the shell prompt, or the launch folder before the first prompt' });
   response.json({ pid: runningShell.pid, cwd: runningShell.cwd });
 });
 
@@ -600,7 +658,7 @@ app.get('/api/focus', (_request, response) => {
 // The UI reports its focus decision here so it lands in the server log next to session_focus_requested.
 app.post('/api/focus/decision', (request, response) => {
   const { sequence, newPid, origin, creatorSessionId, creatorPids, viewedPid, isShowingStories, isFocused, reason } = request.body;
-  diagnostics.log('session_focus_decided', { sequence, newPid, origin, creatorSessionId, creatorPids, viewedPid, isShowingStories, isFocused, reason });
+  diagnostics.detail('session_focus_decided', { sequence, newPid, origin, creatorSessionId, creatorPids, viewedPid, isShowingStories, isFocused, reason });
   response.json({ ok: true });
 });
 

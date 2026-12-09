@@ -28,6 +28,17 @@ const priceFields: (keyof ModelPrice)[] = ['input', 'output', 'cacheWrite5m', 'c
 const reservedModelIds = ['__proto__', 'constructor', 'prototype'];
 
 export const configPath = process.env.AIHUB_CONFIG ?? join(import.meta.dirname, '..', '..', 'aihub.config.json');
+const isExplicitConfig = process.env.AIHUB_CONFIG !== undefined;
+
+function stopOnExplicitConfigProblem(problem: string, details: Record<string, unknown>): void {
+  if (!isExplicitConfig) {
+    return;
+  }
+
+  diagnostics.warn('config_fail_closed', { configPath, problem, ...details, action: 'AIHUB_CONFIG is set, so AiHub exits with code 1 instead of falling back to the default story roots' });
+  console.error(`AiHub stopped: AIHUB_CONFIG ${configPath} has a problem (${problem}). AiHub never falls back to the default story roots when AIHUB_CONFIG is set.`);
+  process.exit(1);
+}
 
 function modelPrice(input: number, output: number, cacheRead: number): ModelPrice {
   return { input, output, cacheWrite5m: input * 1.25, cacheWrite1h: input * 2, cacheRead };
@@ -99,9 +110,22 @@ export function isConfig(value: unknown): value is AiHubConfig {
   );
 }
 
+let lastConfigReadKey: string | undefined;
+
+function logConfigReadWhenChanged(level: 'log' | 'warn', result: string, details: Record<string, unknown>, listedValues: string[] = []): void {
+  const key = [configPath, result, ...listedValues].join(' | ');
+  if (key === lastConfigReadKey) {
+    return;
+  }
+
+  lastConfigReadKey = key;
+  diagnostics[level]('config_read', { configPath, result, ...details });
+}
+
 export async function readConfig(): Promise<ConfigReadResult> {
   if (!existsSync(configPath)) {
-    diagnostics.log('config_read', { configPath, result: 'missing file, using defaults' });
+    stopOnExplicitConfigProblem('missing file', {});
+    logConfigReadWhenChanged('log', 'missing file, using defaults', {});
     return { config: defaultConfig, isInvalid: false };
   }
 
@@ -110,16 +134,18 @@ export async function readConfig(): Promise<ConfigReadResult> {
   try {
     parsed = JSON.parse(text);
   } catch (error) {
-    diagnostics.warn('config_read', { configPath, result: 'invalid JSON, using defaults', error: String(error), bytes: text.length });
+    stopOnExplicitConfigProblem('invalid JSON', { error: String(error), bytes: text.length });
+    logConfigReadWhenChanged('warn', 'invalid JSON, using defaults', { error: String(error), bytes: text.length });
     return { config: defaultConfig, isInvalid: true };
   }
 
   if (!isConfig(parsed)) {
-    diagnostics.warn('config_read', { configPath, result: 'schema mismatch, using defaults', bytes: text.length });
+    stopOnExplicitConfigProblem('schema mismatch', { bytes: text.length });
+    logConfigReadWhenChanged('warn', 'schema mismatch, using defaults', { bytes: text.length });
     return { config: defaultConfig, isInvalid: true };
   }
 
-  diagnostics.log('config_read', { configPath, result: 'loaded', storyRoots: parsed.storyRoots, priceModels: Object.keys(parsed.prices) });
+  logConfigReadWhenChanged('log', 'loaded', { storyRoots: parsed.storyRoots, priceModels: Object.keys(parsed.prices) }, [...parsed.storyRoots, ...Object.keys(parsed.prices)]);
   return { config: parsed, isInvalid: false };
 }
 

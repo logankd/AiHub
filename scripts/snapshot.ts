@@ -7,14 +7,19 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { killTree, readProcessStartTime } from '../src/server/processes.ts';
 
 // Usage:
-//   node scripts/snapshot.ts start [--source <folder>] [--port <n>] [--story <id>] [--synthetic-home]
+//   node scripts/snapshot.ts start [--source <folder>] [--port <n>] [--story <id>] [--synthetic-home] [--no-diagnostics] [--summary-window-ms <n>]
 //     Copies the AiHub code (default: this repo; --source takes a slice snapshot instead) to a new temp folder,
 //     links node_modules as a junction, writes a config whose only story root is a scratch git repo's .scratch
 //     folder holding one synthetic story, starts the copy on the port (default: the first free one from 4318)
-//     with AIHUB_DIAGNOSTICS=1, waits until it answers and serves only the synthetic story, and prints one JSON
-//     line: pid, port, folders, config path, log paths. --synthetic-home points HOME and USERPROFILE at a fake
+//     with AIHUB_DIAGNOSTICS=1 (--no-diagnostics leaves it unset, so only the base log is written), waits until
+//     it answers and serves only the synthetic story, and prints one JSON line: pid, port, folders, config path,
+//     log paths. The server writes logs/server-<UTC day>.log in the copy's folder (an inherited
+//     AIHUB_LOG_DIR is removed so a live log folder is never touched); the record's serverLogFolder names that folder. --synthetic-home points HOME and USERPROFILE at a fake
 //     home whose one Claude session (pid 4, always alive) is the synthetic story's session, so the copy never
 //     reads the real ~/.claude; leave it off when a check launches a real claude, which needs the real home.
+//     --summary-window-ms sets AIHUB_SUMMARY_WINDOW_MS for the copy only, the window of watcher_tick_summary and
+//     process_batch_probe_summary (default 60000; the server ignores a value that is not a whole number of at least
+//     1000 and logs summary_window_ignored). Without it an inherited AIHUB_SUMMARY_WINDOW_MS is removed.
 //   node scripts/snapshot.ts stop <pid> [--remove]
 //     Kills the process tree of a pid this script started (and no other: the pid must have a record and the same
 //     start time), checks that the port is free, unlinks the node_modules junction and, with --remove, deletes
@@ -35,11 +40,11 @@ interface SnapshotRecord {
   configPath: string;
   homeFolder: string | null;
   serverOutputPath: string;
-  serverLogPath: string;
+  serverLogFolder: string;
   startedAt: string;
 }
 
-const usage = 'Usage: node scripts/snapshot.ts start [--source <folder>] [--port <n>] [--story <id>] [--synthetic-home] | stop <pid> [--remove]';
+const usage = 'Usage: node scripts/snapshot.ts start [--source <folder>] [--port <n>] [--story <id>] [--synthetic-home] [--no-diagnostics] [--summary-window-ms <n>] | stop <pid> [--remove]';
 const livePort = 4317;
 const firstSnapshotPort = 4318;
 const lastSnapshotPort = 4399;
@@ -152,7 +157,9 @@ async function start(): Promise<void> {
   const sourceFolder = realpathSync(resolve(readOption('--source') ?? aiHubFolder));
   const story = readOption('--story') ?? defaultStory;
   const isSyntheticHome = process.argv.includes('--synthetic-home');
-  log('snapshot_start_requested', { argv: process.argv.slice(2), sourceFolder, story, isSyntheticHome });
+  const isDiagnosticsEnabled = !process.argv.includes('--no-diagnostics');
+  const summaryWindowText = readOption('--summary-window-ms');
+  log('snapshot_start_requested', { argv: process.argv.slice(2), sourceFolder, story, isSyntheticHome, isDiagnosticsEnabled, summaryWindowText: summaryWindowText ?? null });
 
   if (!storyIdPattern.test(story)) {
     fail(`--story "${story}" is not a story id (lower-case letters, digits and dashes, starting with a letter or digit, at most 64 characters).`);
@@ -236,8 +243,29 @@ async function start(): Promise<void> {
     log('snapshot_home_written', { homeFolder, sessionFile, transcriptPath: join(transcriptFolder, `${syntheticSessionId}.jsonl`), subagentsFolder: join(transcriptFolder, syntheticSessionId, 'subagents'), meaning: 'HOME and USERPROFILE point here; pid 4 is the Windows System process, so the session always counts as alive; add subagents/agent-<id>.meta.json and .jsonl files to fake subagent rows' });
   }
 
-  const childEnv: NodeJS.ProcessEnv = { ...process.env, AIHUB_PORT: String(port), AIHUB_CONFIG: configPath, AIHUB_DIAGNOSTICS: '1' };
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, AIHUB_PORT: String(port), AIHUB_CONFIG: configPath };
+  if (isDiagnosticsEnabled) {
+    childEnv.AIHUB_DIAGNOSTICS = '1';
+  } else {
+    delete childEnv.AIHUB_DIAGNOSTICS;
+  }
+
   delete childEnv.AIHUB_AGENT_TOKEN;
+  // An inherited AIHUB_LOG_DIR would point the snapshot at a live log folder, which it then writes and prunes.
+  delete childEnv.AIHUB_LOG_DIR;
+  const inheritedSummaryWindow = childEnv.AIHUB_SUMMARY_WINDOW_MS;
+  if (summaryWindowText === undefined) {
+    delete childEnv.AIHUB_SUMMARY_WINDOW_MS;
+  } else {
+    childEnv.AIHUB_SUMMARY_WINDOW_MS = summaryWindowText;
+  }
+
+  log('snapshot_summary_window_set', {
+    value: childEnv.AIHUB_SUMMARY_WINDOW_MS ?? null,
+    inheritedValue: inheritedSummaryWindow ?? null,
+    source: summaryWindowText === undefined ? 'unset, so the server uses its default of 60000 ms' : '--summary-window-ms',
+    meaning: 'the snapshot server validates the value and logs summary_window_ignored at start if it is not a whole number of at least 1000',
+  });
   if (homeFolder !== null) {
     childEnv.HOME = homeFolder;
     childEnv.USERPROFILE = homeFolder;
@@ -270,7 +298,7 @@ async function start(): Promise<void> {
     fail(`The snapshot process ${pid} is ${probe.status} right after the start.`, { probe, serverOutputTail: readOutputTail(serverOutputPath) });
   }
 
-  log('snapshot_process_started', { targetPid: pid, startTime: probe.startTime, command: [process.execPath, tsxCliPath, 'src/server/main.ts'], cwd: codeFolder, env: { AIHUB_PORT: String(port), AIHUB_CONFIG: configPath, AIHUB_DIAGNOSTICS: '1', HOME: childEnv.HOME, USERPROFILE: childEnv.USERPROFILE }, serverOutputPath });
+  log('snapshot_process_started', { targetPid: pid, startTime: probe.startTime, command: [process.execPath, tsxCliPath, 'src/server/main.ts'], cwd: codeFolder, env: { AIHUB_PORT: String(port), AIHUB_CONFIG: configPath, AIHUB_DIAGNOSTICS: childEnv.AIHUB_DIAGNOSTICS, AIHUB_LOG_DIR: childEnv.AIHUB_LOG_DIR, AIHUB_SUMMARY_WINDOW_MS: childEnv.AIHUB_SUMMARY_WINDOW_MS, HOME: childEnv.HOME, USERPROFILE: childEnv.USERPROFILE }, serverOutputPath });
 
   const record: SnapshotRecord = {
     pid,
@@ -286,7 +314,7 @@ async function start(): Promise<void> {
     configPath,
     homeFolder,
     serverOutputPath,
-    serverLogPath: join(codeFolder, 'logs', 'server.log'),
+    serverLogFolder: childEnv.AIHUB_LOG_DIR || join(codeFolder, 'logs'),
     startedAt: new Date().toISOString(),
   };
   writeFileSync(recordPath(pid), JSON.stringify(record, null, 2));
@@ -327,7 +355,7 @@ async function start(): Promise<void> {
   log('snapshot_answered', { port, waitedMilliseconds, status, servedStoryIds, servedRoots: [...new Set(servedStories.map(servedStory => servedStory.root))] });
   if (servedStories.length !== 1 || servedStoryIds[0] !== story) {
     await killStarted(pid, probe.startTime, 'served stories other than the synthetic one');
-    fail(`The snapshot served ${JSON.stringify(servedStoryIds)} instead of only "${story}" (a bad config makes AiHub fall back to the real story roots); its tree was killed. Read ${record.serverLogPath} for config_read.`, { servedStoryIds });
+    fail(`The snapshot served ${JSON.stringify(servedStoryIds)} instead of only "${story}" (a bad config makes AiHub fall back to the real story roots); its tree was killed. Read the server-<UTC day>.log files in ${record.serverLogFolder} for config_read.`, { servedStoryIds });
   }
 
   console.log(JSON.stringify(record));

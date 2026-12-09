@@ -35,6 +35,7 @@ interface Sidecar {
 }
 
 const journalFileName = 'messages.jsonl';
+const previousTokenLoggedAgentIds = new Set<string>();
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -83,7 +84,7 @@ export function createFileStore({ dataFolder, port, now = Date.now }: FileStoreO
     const sidecarText = readFileSync(sidecarPath, 'utf8');
     try {
       state = parseSidecar(sidecarText);
-      diagnostics.log('agent_comms_sidecar_read', { sidecarPath, bytes: sidecarText.length, agentCount: state.agents.length });
+      diagnostics.detail('agent_comms_sidecar_read', { sidecarPath, bytes: sidecarText.length, agentCount: state.agents.length });
     } catch (error) {
       const badSidecarPath = `${sidecarPath}.${new Date(now()).toISOString().replaceAll(':', '-')}.bad`;
       renameSync(sidecarPath, badSidecarPath);
@@ -104,7 +105,7 @@ export function createFileStore({ dataFolder, port, now = Date.now }: FileStoreO
       const text = JSON.stringify(state, null, 2);
       await writeFile(temporaryPath, text);
       await rename(temporaryPath, sidecarPath);
-      diagnostics.log('agent_comms_sidecar_write', { sidecarPath, temporaryPath, bytes: text.length, agentCount: state.agents.length });
+      diagnostics.detail('agent_comms_sidecar_write', { sidecarPath, temporaryPath, bytes: text.length, agentCount: state.agents.length });
     });
     sidecarChain = written.catch(() => undefined);
     return written;
@@ -137,7 +138,7 @@ export function createFileStore({ dataFolder, port, now = Date.now }: FileStoreO
     }
 
     journalsByPath.set(journalPath, { mtimeMs, size, items });
-    diagnostics.log('agent_comms_journal_read', { journalPath, bytes: size, itemCount: items.length });
+    diagnostics.detail('agent_comms_journal_read', { journalPath, bytes: size, itemCount: items.length });
     return items;
   }
 
@@ -147,7 +148,7 @@ export function createFileStore({ dataFolder, port, now = Date.now }: FileStoreO
 
     const line = `${JSON.stringify(item)}\n`;
     await appendFile(journalPath, line);
-    diagnostics.log('agent_comms_item_appended', { journalPath, bytes: Buffer.byteLength(line), itemId: item.id, kind: item.kind, from: item.from, to: item.to, requestId: item.requestId, textLength: item.text.length });
+    diagnostics.detail('agent_comms_item_appended', { journalPath, bytes: Buffer.byteLength(line), itemId: item.id, kind: item.kind, from: item.from, to: item.to, requestId: item.requestId, textLength: item.text.length });
   }
 
   async function selectUnread(storyRef: StoryRef, reader: string) {
@@ -189,7 +190,8 @@ export function createFileStore({ dataFolder, port, now = Date.now }: FileStoreO
 
     findAgentByToken(tokenHash) {
       const agent = state.agents.find(candidate => candidate.tokenHash === tokenHash || (candidate.previousTokenHashes ?? []).includes(tokenHash));
-      if (agent !== undefined && agent.tokenHash !== tokenHash) {
+      if (agent !== undefined && agent.tokenHash !== tokenHash && !previousTokenLoggedAgentIds.has(agent.agentId)) {
+        previousTokenLoggedAgentIds.add(agent.agentId);
         diagnostics.log('agent_token_previous_used', { agentId: agent.agentId, story: agent.story, kind: agent.kind, previousTokenCount: agent.previousTokenHashes?.length, registeredAt: agent.registeredAt, reason: 'the call came with a token from before the latest re-register of this agentId (a child still running from before a runner restart), which stays valid' });
       }
 

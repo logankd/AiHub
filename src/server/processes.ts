@@ -21,6 +21,54 @@ const shellArgs = ['-NoProfile', '-NonInteractive', '-Command'];
 const shellCandidates = ['pwsh', 'powershell.exe'];
 let workingShell: string | undefined;
 
+let probeWindowStartedAt = Date.now();
+let probeCount = 0;
+let probeTotalMilliseconds = 0;
+let probeMaxMilliseconds = 0;
+let probeMaxPidCount = 0;
+let probeFailedCount = 0;
+let probeShell: string | undefined;
+
+function startTimeUnknownKey(pid: number): string {
+  return `process_start_time_unknown:${pid}`;
+}
+
+function recordBatchProbe(milliseconds: number, pidCount: number, shell: string | undefined, isFailed: boolean): void {
+  if (probeCount === 0) {
+    probeWindowStartedAt = Date.now();
+  }
+
+  probeCount += 1;
+  probeTotalMilliseconds += milliseconds;
+  probeMaxMilliseconds = Math.max(probeMaxMilliseconds, milliseconds);
+  probeMaxPidCount = Math.max(probeMaxPidCount, pidCount);
+  probeShell = shell ?? probeShell;
+  if (isFailed) {
+    probeFailedCount += 1;
+  }
+
+  if (Date.now() - probeWindowStartedAt < diagnostics.summaryWindowMilliseconds()) {
+    return;
+  }
+
+  diagnostics.detail('process_batch_probe_summary', {
+    windowSeconds: Math.round((Date.now() - probeWindowStartedAt) / 1000),
+    configuredWindowMilliseconds: diagnostics.summaryWindowMilliseconds(),
+    probeCount,
+    maxMilliseconds: Math.round(probeMaxMilliseconds),
+    averageMilliseconds: Math.round(probeTotalMilliseconds / probeCount),
+    maxPidCount: probeMaxPidCount,
+    shell: probeShell,
+    failedCount: probeFailedCount,
+  });
+  probeWindowStartedAt = Date.now();
+  probeCount = 0;
+  probeTotalMilliseconds = 0;
+  probeMaxMilliseconds = 0;
+  probeMaxPidCount = 0;
+  probeFailedCount = 0;
+}
+
 async function runPowerShell(script: string): Promise<{ stdout: string; shell: string }> {
   const candidates = workingShell === undefined ? shellCandidates : [workingShell];
   let lastError: unknown;
@@ -69,7 +117,7 @@ export async function readProcessStartTime(pid: number): Promise<ProcessProbe> {
   try {
     ({ stdout, shell } = await runPowerShell(startTimeExpression(String(pid))));
   } catch (error) {
-    diagnostics.warn('process_start_time_unknown', { targetPid: pid, reason: String(error), meaning: 'PowerShell failed or could not read the start time; this is not the same as the process being gone, so callers keep the record running' });
+    diagnostics.warnRepeating(startTimeUnknownKey(pid), 'process_start_time_unknown', { targetPid: pid, reason: String(error), meaning: 'PowerShell failed or could not read the start time; this is not the same as the process being gone, so callers keep the record running' });
     return { status: 'unknown', reason: String(error) };
   }
 
@@ -78,13 +126,17 @@ export async function readProcessStartTime(pid: number): Promise<ProcessProbe> {
 
 function parseProbeAnswer(pid: number, answer: string, shell: string): ProcessProbe {
   const shownAnswer = answer.slice(0, 100);
+  if (answer === goneMarker || isProcessStartTime(answer)) {
+    diagnostics.clearRepeating(startTimeUnknownKey(pid));
+  }
+
   if (answer === goneMarker) {
-    diagnostics.log('process_gone', { targetPid: pid, shell });
+    diagnostics.detail('process_gone', { targetPid: pid, shell });
     return { status: 'gone' };
   }
 
   if (!isProcessStartTime(answer)) {
-    diagnostics.warn('process_start_time_unknown', { targetPid: pid, shell, reason: `${shell} printed "${shownAnswer}", which is neither the gone marker nor an ISO UTC time`, meaning: 'callers keep the record running' });
+    diagnostics.warnRepeating(startTimeUnknownKey(pid), 'process_start_time_unknown', { targetPid: pid, shell, reason: `${shell} printed "${shownAnswer}", which is neither the gone marker nor an ISO UTC time`, meaning: 'callers keep the record running' });
     return { status: 'unknown', reason: `unexpected ${shell} output "${shownAnswer}"` };
   }
 
@@ -113,14 +165,16 @@ export async function readProcessStartTimes(pids: number[]): Promise<Map<number,
   try {
     ({ stdout, shell } = await runPowerShell(script));
   } catch (error) {
-    diagnostics.warn('process_batch_probe_failed', { pids: uniquePids, reason: String(error), meaning: 'every pid of this tick is unknown; the records are left running and checked again on the next tick' });
+    diagnostics.warnRepeating('process_batch_probe_failed', 'process_batch_probe_failed', { pids: uniquePids, reason: String(error), meaning: 'every pid of this tick is unknown; the records are left running and checked again on the next tick' });
     for (const pid of uniquePids) {
       probes.set(pid, { status: 'unknown', reason: String(error) });
     }
 
+    recordBatchProbe(performance.now() - startedMilliseconds, uniquePids.length, undefined, true);
     return probes;
   }
 
+  diagnostics.clearRepeating('process_batch_probe_failed');
   for (const line of stdout.split('\n')) {
     const match = /^(\d+) (\S+)$/.exec(line.trim());
     if (match === null) {
@@ -138,15 +192,7 @@ export async function readProcessStartTimes(pids: number[]): Promise<Map<number,
     probes.set(pid, { status: 'unknown', reason: `${shell} printed no line for pid ${pid}` });
   }
 
-  diagnostics.log('process_batch_probe', {
-    shell,
-    pidCount: uniquePids.length,
-    runningPids: uniquePids.filter(pid => probes.get(pid)?.status === 'running'),
-    gonePids: uniquePids.filter(pid => probes.get(pid)?.status === 'gone'),
-    unknownPids: uniquePids.filter(pid => probes.get(pid)?.status === 'unknown'),
-    missingPids,
-    milliseconds: Math.round(performance.now() - startedMilliseconds),
-  });
+  recordBatchProbe(performance.now() - startedMilliseconds, uniquePids.length, shell, false);
   return probes;
 }
 

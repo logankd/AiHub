@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { assertRealPathUnder, isUnder } from './agentProfiles.ts';
 import { listAgentStatuses } from './agents.ts';
 import * as diagnostics from './diagnostics.ts';
-import { logRunEvent } from './runLog.ts';
+import { logEvidence, logRunEvent } from './runLog.ts';
 import { claudeSource, findTranscriptPath, forgetMissingTranscriptScan, listSessionsShared } from './sources/claudeSource.ts';
 import { isStoryId, listStories } from './stories.ts';
 import type { StoryState } from './stories.ts';
@@ -196,7 +196,8 @@ async function finishHandoff(work: FinishHandoff): Promise<void> {
           terminal.pty.write(seedPrompt);
           await sleep(submitDelayMilliseconds);
           terminal.pty.write('\r');
-          diagnostics.log('handoff_seeded', { handoffId: work.handoffId, retryCount, sessionId, newPid: terminal.pid, seedPrompt, quietPolls, receivedCharacters: terminal.receivedCharacters, replayCharacters: terminal.replay.length });
+          const seededDetails = { handoffId: work.handoffId, retryCount, sessionId, newPid: terminal.pid, seedCharacters: seedPrompt.length, quietPolls };
+          await logEvidence(work.storyFolder, work.story, 'handoff_seeded', seededDetails, { ...seededDetails, receivedCharacters: terminal.receivedCharacters, replayCharacters: terminal.replay.length });
         } else {
           diagnostics.warn('handoff_seed_skipped', { handoffId: work.handoffId, retryCount, sessionId, newPid: terminal.pid, quietPolls, reason: 'the new terminal exited before the seed was typed; the early-exit check below decides on a retry' });
         }

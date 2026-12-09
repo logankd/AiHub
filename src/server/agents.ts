@@ -10,7 +10,7 @@ import { readCost } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
 import { isSameStartTime, killTree, readProcessStartTime, readProcessStartTimes, startTimeToleranceMilliseconds } from './processes.ts';
 import type { KillOutcome, ProcessProbe } from './processes.ts';
-import { findLastAgentEvents, isResumedAfterFinish, logRunEvent, readRunEvents, readRunId } from './runLog.ts';
+import { findLastAgentEvents, isResumedAfterFinish, logEvidence, logRunEvent, readRunEvents, readRunId } from './runLog.ts';
 import { agySource, agyTranscriptPath, findLastConversationId, readFinalResponse } from './sources/agySource.ts';
 import { findAgentTranscriptPath, listSessionsShared } from './sources/claudeSource.ts';
 import * as stories from './stories.ts';
@@ -118,7 +118,7 @@ function writeRegistry(detail: Record<string, unknown>): Promise<void> {
     await mkdir(registryFolder, { recursive: true });
     await writeFile(temporaryPath, JSON.stringify([...recordsById.values()], null, 2));
     await rename(temporaryPath, registryPath);
-    diagnostics.log('agents_registry_written', { registryPath, temporaryPath, recordCount: recordsById.size, ...detail });
+    diagnostics.detail('agents_registry_written', { registryPath, temporaryPath, recordCount: recordsById.size, ...detail });
   });
   return writeChain;
 }
@@ -234,7 +234,7 @@ export async function listAgentStatuses(storyId: string, sessionId?: string): Pr
   await bootReady;
   const story = (await stories.listStories()).find(candidate => candidate.id === storyId);
   if (story === undefined) {
-    diagnostics.log('agent_status_unknown_story', { story: storyId, sessionId, result: 'an empty list', reason: 'no story with this id and a Session: line in state.md under a configured story root; the caller may be asking before state.md is written' });
+    diagnostics.detail('agent_status_unknown_story', { story: storyId, sessionId, result: 'an empty list', reason: 'no story with this id and a Session: line in state.md under a configured story root; the caller may be asking before state.md is written' });
     return [];
   }
 
@@ -261,7 +261,7 @@ export async function listAgentStatuses(storyId: string, sessionId?: string): Pr
       const isRunning = isLoggedFinished ? isResumedAfterFinish(lastEvent, agent.isFinished, lastActivityMilliseconds) : !agent.isFinished;
       const finishedState: AgentState = isLoggedFinished && lastEvent?.state === 'failed' ? 'failed' : 'finished';
       if (isRunning === agent.isFinished) {
-        diagnostics.log('agent_status_metadata_overridden', { story: storyId, sessionId: session.sessionId, agentId: agent.agentId, isMetadataFinished: agent.isFinished, lastEventKind: lastEvent?.kind, lastEventAt: lastEvent?.ts, lastEndStatus: lastEvent?.endStatus, lastActivityAt: new Date(lastActivityMilliseconds).toISOString(), isRunning, reason: isRunning ? 'the transcript was written after the logged agent_finished, so the agent was resumed and counts as running' : 'the run log has agent_finished for this agent and no transcript write after it, so the agent counts as finished although Claude Code left its metadata at finished:false (a resumed agent stopped with TaskStop)' });
+        diagnostics.detail('agent_status_metadata_overridden', { story: storyId, sessionId: session.sessionId, agentId: agent.agentId, isMetadataFinished: agent.isFinished, lastEventKind: lastEvent?.kind, lastEventAt: lastEvent?.ts, lastEndStatus: lastEvent?.endStatus, lastActivityAt: new Date(lastActivityMilliseconds).toISOString(), isRunning, reason: isRunning ? 'the transcript was written after the logged agent_finished, so the agent was resumed and counts as running' : 'the run log has agent_finished for this agent and no transcript write after it, so the agent counts as finished although Claude Code left its metadata at finished:false (a resumed agent stopped with TaskStop)' });
       }
 
       statuses.push({
@@ -479,7 +479,8 @@ export async function launchAgent(request: LaunchRequest): Promise<{ agentId: st
     // record at boot and finds the runner through pid.json instead of losing it (and a relaunch duplicating it).
     record.runnerSpawnedAt = now;
     await saveRecord(record);
-    diagnostics.log('agent_record_saved_before_spawn', { agentId: record.agentId, story: story.id, mode: checked.mode, runnerSpawnedAt: record.runnerSpawnedAt });
+    const savedDetails = { agentId: record.agentId, mode: checked.mode, runnerSpawnedAt: record.runnerSpawnedAt };
+    await logEvidence(storyFolder, story.id, 'agent_record_saved_before_spawn', savedDetails, { ...savedDetails, story: story.id });
     if (checked.mode === 'headless') {
       record.pid = await spawnRunner(record, checked, await registerRunnerToken(record));
     } else {
@@ -673,7 +674,7 @@ async function reconcileUnspawned(record: AgentRecord, isBoot: boolean): Promise
   const spawnedAt = record.runnerSpawnedAt ?? record.startedAt;
   const waitedMilliseconds = Date.now() - Date.parse(spawnedAt);
   if (waitedMilliseconds <= adoptionWindowMilliseconds) {
-    diagnostics.log('agent_unspawned_waiting', { agentId: record.agentId, isBoot, spawnedAtUsed: spawnedAt, waitedMilliseconds, adoptionWindowMilliseconds, action: 'no pid.json yet; a runner that started writes it within seconds, so the record is checked again on the next tick' });
+    diagnostics.detail('agent_unspawned_waiting', { agentId: record.agentId, isBoot, spawnedAtUsed: spawnedAt, waitedMilliseconds, adoptionWindowMilliseconds, action: 'no pid.json yet; a runner that started writes it within seconds, so the record is checked again on the next tick' });
     return;
   }
 
@@ -694,13 +695,21 @@ async function reconcileUnspawned(record: AgentRecord, isBoot: boolean): Promise
   diagnostics.warn('agent_unspawned_failed', { agentId: record.agentId, isBoot, spawnedAtUsed: spawnedAt, waitedMilliseconds, reason, why: 'not restarted: a runner stuck before its tool started could still be alive, and a restart would run the work twice' });
 }
 
+function processStateUnknownKey(agentId: string): string {
+  return `agent_process_state_unknown:${agentId}`;
+}
+
+function reconcileFailedKey(agentId: string): string {
+  return `agent_reconcile_failed:${agentId}`;
+}
+
 async function reconcileRecord(record: AgentRecord, isBoot: boolean, tickProbes: Map<number, ProcessProbe>): Promise<void> {
   if (startTimesInFlight.has(record.agentId) || launchesInFlight.has(record.agentId)) {
     return;
   }
 
   if (killsInFlight.has(record.agentId)) {
-    diagnostics.log('agent_reconcile_skipped_kill_in_flight', { agentId: record.agentId, isBoot, reason: 'a kill of this agent is in progress' });
+    diagnostics.detail('agent_reconcile_skipped_kill_in_flight', { agentId: record.agentId, isBoot, reason: 'a kill of this agent is in progress' });
     return;
   }
 
@@ -756,14 +765,15 @@ async function reconcileRecord(record: AgentRecord, isBoot: boolean, tickProbes:
   const tickProbe = tickProbes.get(record.pid);
   const probe = tickProbe ?? (await readProcessStartTime(record.pid));
   if (tickProbe === undefined) {
-    diagnostics.log('agent_probe_single', { agentId: record.agentId, pid: record.pid, isBoot, reason: 'this pid was not in the tick batch' });
+    diagnostics.detail('agent_probe_single', { agentId: record.agentId, pid: record.pid, isBoot, reason: 'this pid was not in the tick batch' });
   }
 
   if (probe.status === 'unknown') {
-    diagnostics.warn('agent_process_state_unknown', { agentId: record.agentId, pid: record.pid, pidStartTime: record.pidStartTime, isBoot, reason: probe.reason, action: 'the record is left running and checked again on the next tick; it is not restarted' });
+    diagnostics.warnRepeating(processStateUnknownKey(record.agentId),'agent_process_state_unknown', { agentId: record.agentId, pid: record.pid, pidStartTime: record.pidStartTime, isBoot, reason: probe.reason, action: 'the record is left running and checked again on the next tick; it is not restarted' });
     return;
   }
 
+  diagnostics.clearRepeating(processStateUnknownKey(record.agentId));
   let isRunnerAlive = false;
   if (probe.status === 'running' && record.pidStartTime !== undefined) {
     isRunnerAlive = isSameStartTime(probe.startTime, record.pidStartTime);
@@ -784,12 +794,14 @@ async function reconcileRecord(record: AgentRecord, isBoot: boolean, tickProbes:
     const isRunnerPidWritten = pidFile?.runnerPid === record.pid;
     const isStillStarting = Date.now() - Date.parse(spawnedAt) <= adoptionWindowMilliseconds;
     if (!isRunnerPidWritten && isStartInWindow && isStillStarting) {
-      diagnostics.warn('agent_adoption_waiting', { agentId: record.agentId, pid: record.pid, probeStartTime: probe.startTime, spawnedAtUsed: spawnedAt, startOffsetMilliseconds, pidFileRunnerPid: pidFile?.runnerPid, reason: pidFile === undefined ? 'pid.json is not written yet' : 'pid.json still names an earlier runner (it is rewritten when the new runner starts its child)', action: 'the record is left running and checked again on the next tick, until the adoption window ends' });
+      diagnostics.warnRepeating(`agent_adoption_waiting:${record.agentId}`, 'agent_adoption_waiting', { agentId: record.agentId, pid: record.pid, probeStartTime: probe.startTime, spawnedAtUsed: spawnedAt, startOffsetMilliseconds, pidFileRunnerPid: pidFile?.runnerPid, reason: pidFile === undefined ? 'pid.json is not written yet' : 'pid.json still names an earlier runner (it is rewritten when the new runner starts its child)', action: 'the record is left running and checked again on the next tick, until the adoption window ends' });
       return;
     }
 
+    diagnostics.clearRepeating(`agent_adoption_waiting:${record.agentId}`);
     isRunnerAlive = isRunnerPidWritten && isStartInWindow;
-    diagnostics.log('agent_adoption_checked', { agentId: record.agentId, pid: record.pid, probeStartTime: probe.startTime, recordStartedAt: record.startedAt, runnerSpawnedAt: record.runnerSpawnedAt, spawnedAtUsed: spawnedAt, startOffsetMilliseconds, adoptionWindowMilliseconds, pidFileRunnerPid: pidFile?.runnerPid, isStartInWindow, isRunnerPidWritten, isAdopted: isRunnerAlive });
+    const adoptionDetails = { agentId: record.agentId, pid: record.pid, probeStartTime: probe.startTime, recordStartedAt: record.startedAt, runnerSpawnedAt: record.runnerSpawnedAt, spawnedAtUsed: spawnedAt, startOffsetMilliseconds, adoptionWindowMilliseconds, pidFileRunnerPid: pidFile?.runnerPid, isStartInWindow, isRunnerPidWritten, isAdopted: isRunnerAlive };
+    await logEvidence(storyFolder, story.id, 'agent_adoption_checked', adoptionDetails, adoptionDetails);
     if (isRunnerAlive) {
       record.pidStartTime = probe.startTime;
       await saveRecord(record);
@@ -846,7 +858,11 @@ async function reconcileRecord(record: AgentRecord, isBoot: boolean, tickProbes:
   record.pidStartTime = undefined;
   record.runnerSpawnedAt = new Date().toISOString();
   await saveRecord(record);
-  diagnostics.log('agent_restart_saved_before_spawn', { agentId: record.agentId, deadPid, restartCount: record.restartCount, oldPidFileMovedTo: `pid.${deadPid}.json`, reason: 'a pid.json in the folder can now only come from the new runner, and a crash before the next save leaves a pid-0 record that boot resolves through it' });
+  const restartDetails = { agentId: record.agentId, deadPid, restartCount: record.restartCount, oldPidFileMovedTo: `pid.${deadPid}.json` };
+  await logEvidence(storyFolder, story.id, 'agent_restart_saved_before_spawn', restartDetails, {
+    ...restartDetails,
+    reason: 'a pid.json in the folder can now only come from the new runner, and a crash before the next save leaves a pid-0 record that boot resolves through it',
+  });
   record.pid = await spawnRunner(record, checked, await registerRunnerToken(record));
   record.lastActivityAt = new Date().toISOString();
   await saveRecord(record);
@@ -875,9 +891,10 @@ async function reconcileAll(isBoot: boolean): Promise<void> {
         const reconcile = reconcileRecord(record, isBoot, tickProbes);
         reconcilesInFlight.set(record.agentId, reconcile.catch(() => undefined));
         await reconcile;
+        diagnostics.clearRepeating(reconcileFailedKey(record.agentId));
       } catch (error) {
         reconcilesInFlight.delete(record.agentId);
-        diagnostics.warn('agent_reconcile_failed', { agentId: String(record.agentId), isBoot, error: String(error), stack: error instanceof Error ? error.stack : undefined });
+        diagnostics.warnRepeating(reconcileFailedKey(record.agentId),'agent_reconcile_failed', { agentId: String(record.agentId), isBoot, error: String(error), stack: error instanceof Error ? error.stack : undefined });
       }
     }
   } finally {

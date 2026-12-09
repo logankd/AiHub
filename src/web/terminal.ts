@@ -17,9 +17,17 @@ const terminalFontSize = 13;
 const fontWaitMilliseconds = 3000;
 // A drag or a layout change fires many size changes; only the last one in this window is sent to the pty.
 const resizeDebounceMilliseconds = 80;
-// After the replay, the pty is resized one column narrower and back, so the program redraws its screen at the
-// real size instead of leaving the replayed output, which was drawn at an older size.
-const redrawNudgeMilliseconds = 120;
+// Matches the server's mirror scrollback, so a snapshot's history fits.
+const terminalScrollback = 5000;
+// The server's first message: its mirror of the pty screen and scrollback, drawn at cols x rows.
+const snapshotPrefix = '{"type":"snapshot"';
+
+interface Snapshot {
+  type: 'snapshot';
+  cols: number;
+  rows: number;
+  data: string;
+}
 
 const fontReady: Promise<string> = Promise.race([
   document.fonts.load(`${terminalFontSize}px 'JetBrains Mono'`).then(fontFaces => (fontFaces.length > 0 ? 'loaded' : 'not found')),
@@ -38,6 +46,7 @@ export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: 
     fontFamily: terminalFontFamily,
     fontSize: terminalFontSize,
     lineHeight: 1.2,
+    scrollback: terminalScrollback,
     theme: terminalTheme,
   });
   const fitAddon = new FitAddon();
@@ -45,7 +54,7 @@ export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: 
 
   let isOpened = false;
   let isDisposed = false;
-  let isRedrawNudged = false;
+  let isFirstMessage = true;
   let sentCols = 0;
   let sentRows = 0;
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
@@ -82,14 +91,12 @@ export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: 
     resizeTimer = setTimeout(() => sendSize(reason), resizeDebounceMilliseconds);
   }
 
-  function nudgeRedraw(): void {
-    if (isRedrawNudged || isDisposed || sentCols < 2 || socket.readyState !== WebSocket.OPEN) {
-      return;
-    }
-
-    isRedrawNudged = true;
-    sendResize(sentCols - 1, sentRows, 'redraw nudge (narrow)');
-    setTimeout(() => sendResize(sentCols, sentRows, 'redraw nudge (restore)'), redrawNudgeMilliseconds);
+  // The snapshot is written at the size it was drawn at, then the terminal refits to its container; xterm
+  // reflows it, and the pty and the server mirror get the same new size.
+  function writeSnapshot(snapshot: Snapshot): void {
+    console.debug('AiHub terminal: snapshot received', { pid, cols: snapshot.cols, rows: snapshot.rows, characters: snapshot.data.length, viewCols: terminal.cols, viewRows: terminal.rows });
+    terminal.resize(snapshot.cols, snapshot.rows);
+    terminal.write(snapshot.data, () => sendSize('snapshot written'));
   }
 
   socket.addEventListener('open', () => {
@@ -98,11 +105,19 @@ export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: 
     sendSize('socket open');
   });
   socket.addEventListener('message', messageEvent => {
-    terminal.write(messageEvent.data);
-    // The first message is the replay; the redraw comes after it so the program paints over it.
-    if (isOpened && !isRedrawNudged) {
-      setTimeout(nudgeRedraw, redrawNudgeMilliseconds);
+    const data: string = messageEvent.data;
+    if (isFirstMessage) {
+      isFirstMessage = false;
+      if (data.startsWith(snapshotPrefix)) {
+        writeSnapshot(JSON.parse(data) as Snapshot);
+        return;
+      }
+
+      // A server from before the mirror sends raw replay first.
+      console.debug('AiHub terminal: first message is raw output, not a snapshot', { pid, characters: data.length });
     }
+
+    terminal.write(data);
   });
   terminal.onData(data => {
     if (socket.readyState === WebSocket.OPEN) {
@@ -170,8 +185,6 @@ export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: 
     window.addEventListener('focus', onFocus);
     sendSize('opened');
     terminal.focus();
-    // A replay that arrived while the font was loading is already written; redraw over it at the real size.
-    setTimeout(nudgeRedraw, redrawNudgeMilliseconds);
   });
 
   return () => {

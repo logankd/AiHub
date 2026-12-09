@@ -106,7 +106,7 @@ function loadCachedState(database: DatabaseSync | undefined, transcriptPath: str
   try {
     const row = database.prepare('SELECT format, read_offset, carried, splitless_cache_line_count, tokens_by_model, seen_keys, saved_at FROM transcript_cost WHERE transcript_path = ?').get(transcriptPath) as CachedCostRow | undefined;
     if (row === undefined) {
-      diagnostics.log('cost_cache_missed', { transcriptPath, format: state.format, action: 'parsing from offset 0' });
+      diagnostics.detail('cost_cache_missed', { transcriptPath, format: state.format, action: 'parsing from offset 0' });
       return;
     }
 
@@ -120,7 +120,7 @@ function loadCachedState(database: DatabaseSync | undefined, transcriptPath: str
     state.splitlessCacheLineCount = row.splitless_cache_line_count;
     state.tokensByModel = new Map(Object.entries(JSON.parse(row.tokens_by_model) as Record<string, TokenTotals>));
     state.seenKeys = new Set(JSON.parse(row.seen_keys) as string[]);
-    diagnostics.log('cost_cache_loaded', { transcriptPath, format: state.format, offset: state.offset, carriedBytes: state.carried.length, seenKeyCount: state.seenKeys.size, modelCount: state.tokensByModel.size, savedAt: row.saved_at });
+    diagnostics.detail('cost_cache_loaded', { transcriptPath, format: state.format, offset: state.offset, carriedBytes: state.carried.length, seenKeyCount: state.seenKeys.size, modelCount: state.tokensByModel.size, savedAt: row.saved_at });
   } catch (error) {
     resetState(state);
     diagnostics.warn('cost_cache_failed', { step: 'load', transcriptPath, cachePath, reason: String(error), action: 'the cached row is ignored and the transcript is parsed from offset 0' });
@@ -142,7 +142,7 @@ function saveCachedState(database: DatabaseSync | undefined, transcriptPath: str
         splitless_cache_line_count = excluded.splitless_cache_line_count, tokens_by_model = excluded.tokens_by_model,
         seen_keys = excluded.seen_keys, saved_at = excluded.saved_at`)
       .run(transcriptPath, state.format, state.offset, state.carried, state.splitlessCacheLineCount, tokensByModel, seenKeys, new Date().toISOString());
-    diagnostics.log('cost_cache_saved', { transcriptPath, format: state.format, offset: state.offset, seenKeyCount: state.seenKeys.size, seenKeysCharacters: seenKeys.length, milliseconds: Math.round(performance.now() - startedAt) });
+    diagnostics.detail('cost_cache_saved', { transcriptPath, format: state.format, offset: state.offset, seenKeyCount: state.seenKeys.size, seenKeysCharacters: seenKeys.length, milliseconds: Math.round(performance.now() - startedAt) });
   } catch (error) {
     diagnostics.warn('cost_cache_failed', { step: 'save', transcriptPath, cachePath, offset: state.offset, reason: String(error), action: 'this read is kept in memory; the next save tries again' });
   }
@@ -167,7 +167,7 @@ function evictIdleStates(nowMilliseconds: number): void {
   }
 
   if (evictedPaths.length > 0) {
-    diagnostics.log('cost_states_evicted', { evictedPaths, evictedCount: evictedPaths.length, remainingCount: states.size, stateIdleMilliseconds, meaning: 'these transcripts were not read for the idle limit; a later read resumes from the cost cache, or from offset 0 without it' });
+    diagnostics.detail('cost_states_evicted', { evictedPaths, evictedCount: evictedPaths.length, remainingCount: states.size, stateIdleMilliseconds, meaning: 'these transcripts were not read for the idle limit; a later read resumes from the cost cache, or from offset 0 without it' });
   }
 }
 
@@ -306,7 +306,7 @@ async function advance(transcriptPath: string, state: TranscriptCostState, datab
     await fileHandle.close();
   }
 
-  diagnostics.log('cost_parse', {
+  diagnostics.detail('cost_parse', {
     transcriptPath,
     format: state.format,
     startOffset,

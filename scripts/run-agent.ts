@@ -141,7 +141,8 @@ try {
   const stderrPath = join(agentFolder, 'stderr.txt');
   const stdoutDescriptor = openSync(stdoutPath, 'w');
   const stderrDescriptor = openSync(stderrPath, 'w');
-  diagnostics.log('agent_child_spawn', { agentId, file: executable, args: command.loggedArgs, cwd: checked.cwd, env: diagnostics.describeEnvDiff(process.env, childEnv) });
+  diagnostics.log('agent_child_spawn', { agentId, file: executable, args: command.loggedArgs, cwd: checked.cwd });
+  diagnostics.detail('agent_child_spawn_env', () => ({ agentId, env: diagnostics.describeEnvDiff(process.env, childEnv) }));
   const child = spawn(executable, command.args, { cwd: checked.cwd, env: childEnv, shell: false, windowsHide: true, stdio: [command.stdin === undefined ? 'ignore' : 'pipe', stdoutDescriptor, stderrDescriptor] });
   closeSync(stdoutDescriptor);
   closeSync(stderrDescriptor);

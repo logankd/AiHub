@@ -1,4 +1,5 @@
 import { execFile, execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -8,7 +9,27 @@ import type { WebSocket } from 'ws';
 import * as diagnostics from './diagnostics.ts';
 import type { LaunchCommand, ToolName } from './sources/sessionSource.ts';
 
+// Both packages are CommonJS without named ESM exports, so they are loaded through require.
+const require = createRequire(import.meta.url);
+const { Terminal: HeadlessTerminal } = require('@xterm/headless') as typeof import('@xterm/headless');
+const { SerializeAddon } = require('@xterm/addon-serialize') as typeof import('@xterm/addon-serialize');
+
 export type TerminalKind = ToolName | 'shell';
+
+// A headless xterm fed with every pty byte and resized with the pty. A new view gets a snapshot of its screen
+// and scrollback at the pty's current size. Replaying the raw pty output instead scattered letters across the
+// view: that output was drawn at older sizes and is full of cursor moves that land elsewhere at the new size.
+interface ScreenMirror {
+  screen: InstanceType<typeof HeadlessTerminal>;
+  serializer: InstanceType<typeof SerializeAddon>;
+}
+
+// A socket that is waiting for its snapshot. Pty output that arrives meanwhile is not in the snapshot yet,
+// so it is held here and sent right after it.
+interface PendingClient {
+  socket: WebSocket;
+  heldData: string[];
+}
 
 export interface HostedTerminal {
   pid: number;
@@ -16,11 +37,14 @@ export interface HostedTerminal {
   cwd: string;
   startedAt: number;
   pty: IPty;
+  mirror: ScreenMirror;
+  // Raw pty output, capped. Only the shell cwd check and diagnostics read it; views get the mirror snapshot.
   replay: string;
   // Every character the pty has sent since it started. Unlike replay.length, it keeps growing after replay hits
   // its cap, so "has output stopped?" checks use it.
   receivedCharacters: number;
   clients: Set<WebSocket>;
+  pendingClients: Set<PendingClient>;
   agentId?: string;
   parentSessionId?: string;
 }
@@ -41,6 +65,10 @@ const replayLimit = 1_000_000;
 const resetStyle = '\x1b[0m';
 const cwdReportPattern = /\x1b\]7;([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
 const cwdReportSearchCharacters = 2_000;
+const initialCols = 120;
+const initialRows = 30;
+// Lines of history a new view gets above the screen; the browser terminal keeps the same amount.
+const mirrorScrollback = 5_000;
 const terminals = new Map<number, HostedTerminal>();
 // A Claude-opened tab names its creator. The UI selects it only when the viewed tab is one of creatorPids.
 export interface FocusCreator {
@@ -58,7 +86,7 @@ let focusRequest: FocusRequest = { sequence: 0, pid: 0 };
 
 export function requestFocus(pid: number, creator?: FocusCreator): void {
   focusRequest = { sequence: focusRequest.sequence + 1, pid, creator };
-  diagnostics.log('session_focus_requested', {
+  diagnostics.detail('session_focus_requested', {
     sequence: focusRequest.sequence,
     newPid: pid,
     origin: creator === undefined ? 'user' : 'claude',
@@ -73,15 +101,17 @@ export function readFocusRequest() {
 }
 
 function startTerminal(command: LaunchCommand, cwd: string, kind: TerminalKind, env: Record<string, string>, options: LaunchOptions): Promise<HostedTerminal | undefined> {
-  const ptyOptions = { name: 'xterm-256color', cols: 120, rows: 30, cwd, env };
+  const ptyOptions = { name: 'xterm-256color', cols: initialCols, rows: initialRows, cwd, env };
   diagnostics.log('pty_spawn', { kind, file: command.file, args: options.loggedArgs ?? command.args, cwd, env: diagnostics.describeEnvDiff(process.env, env) });
   const pty = nodePty.spawn(command.file, command.args, ptyOptions);
 
-  const terminal: HostedTerminal = { pid: 0, kind, cwd, startedAt: Date.now(), pty, replay: '', receivedCharacters: 0, clients: new Set(), agentId: options.agentId, parentSessionId: options.parentSessionId };
+  const mirror = createScreenMirror();
+  const terminal: HostedTerminal = { pid: 0, kind, cwd, startedAt: Date.now(), pty, mirror, replay: '', receivedCharacters: 0, clients: new Set(), pendingClients: new Set(), agentId: options.agentId, parentSessionId: options.parentSessionId };
 
   pty.onData(data => {
     options.onData?.();
     terminal.receivedCharacters += data.length;
+    mirror.screen.write(data);
     terminal.replay += data;
     if (terminal.replay.length > replayLimit) {
       const trimmed = terminal.replay.slice(-replayLimit);
@@ -95,6 +125,10 @@ function startTerminal(command: LaunchCommand, cwd: string, kind: TerminalKind, 
     for (const client of terminal.clients) {
       client.send(data);
     }
+
+    for (const pendingClient of terminal.pendingClients) {
+      pendingClient.heldData.push(data);
+    }
   });
 
   return new Promise(resolve => {
@@ -105,6 +139,11 @@ function startTerminal(command: LaunchCommand, cwd: string, kind: TerminalKind, 
         client.close();
       }
 
+      for (const pendingClient of terminal.pendingClients) {
+        pendingClient.socket.close();
+      }
+
+      mirror.screen.dispose();
       terminals.delete(terminal.pid);
       options.onExit?.({ exitCode, signal });
       resolve(undefined);
@@ -142,7 +181,7 @@ function updateShellCwd(terminal: HostedTerminal, data: string): void {
     return;
   }
 
-  diagnostics.log('shell_cwd_changed', { ptyPid: terminal.pid, previousCwd: terminal.cwd, reportedCwd, reportedUrl, source: 'OSC 7 from the AiHub shell prompt' });
+  diagnostics.detail('shell_cwd_changed', { ptyPid: terminal.pid, previousCwd: terminal.cwd, reportedCwd, reportedUrl, source: 'OSC 7 from the AiHub shell prompt' });
   terminal.cwd = reportedCwd;
 }
 
@@ -163,10 +202,63 @@ export async function launch(command: LaunchCommand, cwd: string, kind: Terminal
   return terminal;
 }
 
+function createScreenMirror(): ScreenMirror {
+  const screen = new HeadlessTerminal({ cols: initialCols, rows: initialRows, scrollback: mirrorScrollback, allowProposedApi: true });
+  const serializer = new SerializeAddon();
+  screen.loadAddon(serializer);
+  return { screen, serializer };
+}
+
+// The first message a view gets: the mirror's screen and scrollback, and the size they were drawn at, so the
+// view can take that size before writing them. Everything after it is raw pty output.
+function sendSnapshot(terminal: HostedTerminal, pendingClient: PendingClient): void {
+  terminal.pendingClients.delete(pendingClient);
+  if (pendingClient.socket.readyState !== pendingClient.socket.OPEN) {
+    diagnostics.detail('terminal_snapshot_skipped', { ptyPid: terminal.pid, reason: 'the view closed before its snapshot was ready' });
+    return;
+  }
+
+  const { screen, serializer } = terminal.mirror;
+  const data = serializer.serialize({ scrollback: mirrorScrollback });
+  pendingClient.socket.send(JSON.stringify({ type: 'snapshot', cols: screen.cols, rows: screen.rows, data }));
+  for (const heldData of pendingClient.heldData) {
+    pendingClient.socket.send(heldData);
+  }
+
+  terminal.clients.add(pendingClient.socket);
+  diagnostics.detail('terminal_snapshot_sent', {
+    ptyPid: terminal.pid,
+    cols: screen.cols,
+    rows: screen.rows,
+    snapshotCharacters: data.length,
+    heldChunks: pendingClient.heldData.length,
+    heldCharacters: pendingClient.heldData.reduce((total, heldData) => total + heldData.length, 0),
+    viewCount: terminal.clients.size,
+    meaning: 'a view opened; it got the mirrored screen at the pty size, then the output that arrived while the snapshot was being made',
+  });
+}
+
+function resizeTerminal(terminal: HostedTerminal, cols: unknown, rows: unknown): void {
+  const isValidSize = Number.isInteger(cols) && Number.isInteger(rows) && (cols as number) > 0 && (rows as number) > 0;
+  if (!isValidSize) {
+    diagnostics.warn('pty_resize_refused', { ptyPid: terminal.pid, cols, rows, reason: 'cols and rows must be positive integers' });
+    return;
+  }
+
+  const previousCols = terminal.mirror.screen.cols;
+  const previousRows = terminal.mirror.screen.rows;
+  terminal.pty.resize(cols as number, rows as number);
+  terminal.mirror.screen.resize(cols as number, rows as number);
+  diagnostics.detail('pty_resized', { ptyPid: terminal.pid, previousCols, previousRows, cols, rows, viewCount: terminal.clients.size });
+}
+
 export function attach(pid: number, socket: WebSocket): void {
   const terminal = terminals.get(pid)!;
-  socket.send(terminal.replay);
-  terminal.clients.add(socket);
+  // The empty write's callback runs once the mirror has parsed every chunk written before it, so the snapshot
+  // holds exactly the output up to now; later chunks are held for this socket until the snapshot is sent.
+  const pendingClient: PendingClient = { socket, heldData: [] };
+  terminal.pendingClients.add(pendingClient);
+  terminal.mirror.screen.write('', () => sendSnapshot(terminal, pendingClient));
 
   socket.on('message', rawMessage => {
     let message;
@@ -179,11 +271,14 @@ export function attach(pid: number, socket: WebSocket): void {
     if (message.type === 'input') {
       terminal.pty.write(message.data);
     } else if (message.type === 'resize') {
-      terminal.pty.resize(message.cols, message.rows);
+      resizeTerminal(terminal, message.cols, message.rows);
     }
   });
 
-  socket.on('close', () => terminal.clients.delete(socket));
+  socket.on('close', () => {
+    terminal.clients.delete(socket);
+    terminal.pendingClients.delete(pendingClient);
+  });
 }
 
 export function list(): HostedTerminal[] {

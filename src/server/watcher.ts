@@ -1,13 +1,15 @@
 import { existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { listRecords } from './agents.ts';
 import * as config from './config.ts';
 import { readCost } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
-import { agentResumeSlackMilliseconds, findLastAgentEvents, isResumedAfterFinish, logRunEvent, readRunEvents, readRunId } from './runLog.ts';
+import { agentResumeSlackMilliseconds, findLastAgentEvents, isResumedAfterFinish, logEvidence, logRunEvent, readRunEvents, readRunId } from './runLog.ts';
 import { findAgentTranscriptPath, findTranscriptPath, listSessionsShared, readSubagentEndStatus } from './sources/claudeSource.ts';
 import type { SubagentEnd } from './sources/claudeSource.ts';
 import * as stories from './stories.ts';
+import { buildSessionLost, markSilenceAlert } from './storyAlerts.ts';
 
 const tickMilliseconds = 5000;
 const runEndedKind = 'run_ended';
@@ -16,23 +18,32 @@ const sessionGoneReason = 'session gone';
 const agentStartedKind = 'agent_started';
 const agentResumedKind = 'agent_resumed';
 const agentFinishedKind = 'agent_finished';
+const agentSilentKind = 'agent_silent';
+const sessionLostKind = 'session_lost';
 const sessionGoneTickLimit = 3;
 const endCheckSilenceMilliseconds = 30_000;
 const stoppedEndStatuses = new Set(['killed', 'stopped', 'failed']);
 const missingSessionTicksByStory = new Map<string, number>();
 const endCheckParentMtimeByAgentId = new Map<string, number>();
+const silenceStartByAgentId = new Map<string, number>();
+let summaryWindowStartedAt = Date.now();
+let summaryTickCount = 0;
+let summaryTotalMilliseconds = 0;
+let summaryMaxMilliseconds = 0;
+let summaryLoggedEventCount = 0;
+let summaryFailedCount = 0;
 
-async function tick(): Promise<void> {
-  const startedAt = performance.now();
+async function tick(): Promise<number> {
   const [storyList, sessions] = await Promise.all([stories.listStories(), listSessionsShared()]);
   const sessionsById = new Map(sessions.map(session => [session.sessionId, session]));
   const { config: currentConfig } = await config.readConfig();
   const loggedKinds: string[] = [];
-  let skippedStoryCount = 0;
+  const runningAgentIds = new Set<string>();
+  // A story that is skipped, fails or has no session this tick adds none of its agents, so the prune below must not run.
+  let isPruneSkipped = false;
 
   for (const story of storyList) {
     if (story.isDone) {
-      skippedStoryCount += 1;
       continue;
     }
 
@@ -41,15 +52,16 @@ async function tick(): Promise<void> {
     try {
       runId = await readRunId(storyFolder);
     } catch (error) {
-      diagnostics.warn('watcher_story_skipped', { story: story.id, storyFolder, reason: String(error) });
-      skippedStoryCount += 1;
+      diagnostics.warnRepeating(`watcher_story_skipped:${story.id}`, 'watcher_story_skipped', { story: story.id, storyFolder, reason: String(error) });
+      isPruneSkipped = true;
       continue;
     }
 
+    diagnostics.clearRepeating(`watcher_story_skipped:${story.id}`);
+    let isStoryFailed = false;
     try {
       const run = (await readRunEvents(storyFolder)).find(candidate => candidate.runId === runId);
       if (run === undefined) {
-        skippedStoryCount += 1;
         continue;
       }
 
@@ -60,7 +72,6 @@ async function tick(): Promise<void> {
         const runEnded = run.events[lastRunEndedIndex];
         const isSessionBack = runEnded.reason === sessionGoneReason && runEnded.sessionId === story.session && session !== undefined;
         if (!isSessionBack) {
-          skippedStoryCount += 1;
           continue;
         }
 
@@ -83,8 +94,16 @@ async function tick(): Promise<void> {
         const missingTicks = (missingSessionTicksByStory.get(story.id) ?? 0) + 1;
         missingSessionTicksByStory.set(story.id, missingTicks);
         if (missingTicks < sessionGoneTickLimit) {
-          diagnostics.log('watcher_session_missing', { story: story.id, sessionId: story.session, missingTicks, sessionGoneTickLimit, liveSessionCount: sessions.length, action: 'run_ended is only logged after the session is missing for the whole limit, so a brief gap in the session list does not end the run' });
+          isPruneSkipped = true;
+          diagnostics.detail('watcher_session_missing', { story: story.id, sessionId: story.session, missingTicks, sessionGoneTickLimit, liveSessionCount: sessions.length, action: 'run_ended is only logged after the session is missing for the whole limit, so a brief gap in the session list does not end the run' });
           continue;
+        }
+
+        const sessionLost = buildSessionLost(story, listRecords());
+        if (sessionLost !== undefined) {
+          const sessionLostDetails = { gate: sessionLost.gate, runningAgentIds: sessionLost.runningAgentIds, roles: sessionLost.roles };
+          await logEvidence(storyFolder, story.id, sessionLostKind, sessionLostDetails, { ...sessionLostDetails, story: story.id, sessionId: story.session, reason: 'the session is gone while a gate is open or a registered agent is still running; logged once because run_ended makes the next ticks skip the story' });
+          loggedKinds.push(sessionLostKind);
         }
 
         await logRunEvent(storyFolder, story.id, 'aihub', runEndedKind, {
@@ -97,6 +116,17 @@ async function tick(): Promise<void> {
       }
 
       missingSessionTicksByStory.delete(story.id);
+      for (const record of listRecords().filter(candidate => candidate.story === story.id && candidate.state === 'running')) {
+        runningAgentIds.add(record.agentId);
+        const lastRecordActivityMilliseconds = Date.parse(record.lastActivityAt);
+        if (markSilenceAlert(silenceStartByAgentId, record.agentId, lastRecordActivityMilliseconds, Date.now())) {
+          const silentForSeconds = Math.round((Date.now() - lastRecordActivityMilliseconds) / 1000);
+          const silentDetails = { agentId: record.agentId, role: record.role, label: record.summary, silentForSeconds };
+          await logEvidence(storyFolder, story.id, agentSilentKind, silentDetails, { ...silentDetails, story: story.id, reason: 'a running registered agent has had no activity for 10 minutes; logged once until its activity moves' });
+          loggedKinds.push(agentSilentKind);
+        }
+      }
+
       const lastEventByAgentId = findLastAgentEvents(run.events);
       for (const agent of session.agents) {
         const lastEvent = lastEventByAgentId.get(agent.agentId);
@@ -107,11 +137,22 @@ async function tick(): Promise<void> {
 
         const transcriptPath = await findAgentTranscriptPath(session.sessionId, agent.agentId);
         if (transcriptPath === undefined) {
-          diagnostics.warn('watcher_agent_skipped', { story: story.id, sessionId: session.sessionId, agentId: agent.agentId, agentType: agent.agentType, isFinished: agent.isFinished, reason: 'no transcript path: the transcript is not written yet or the session or agent id failed its check; the next tick retries' });
+          diagnostics.warnRepeating(`watcher_agent_skipped:${agent.agentId}`, 'watcher_agent_skipped', { story: story.id, sessionId: session.sessionId, agentId: agent.agentId, agentType: agent.agentType, isFinished: agent.isFinished, reason: 'no transcript path: the transcript is not written yet or the session or agent id failed its check; the next tick retries' });
           continue;
         }
 
+        diagnostics.clearRepeating(`watcher_agent_skipped:${agent.agentId}`);
         const lastActivityMilliseconds = existsSync(transcriptPath) ? (await stat(transcriptPath)).mtimeMs : agent.startedAt;
+        if (!agent.isFinished && (!isLoggedFinished || isResumedAfterFinish(lastEvent, agent.isFinished, lastActivityMilliseconds))) {
+          runningAgentIds.add(agent.agentId);
+          if (markSilenceAlert(silenceStartByAgentId, agent.agentId, lastActivityMilliseconds, Date.now())) {
+            const silentForSeconds = Math.round((Date.now() - lastActivityMilliseconds) / 1000);
+            const silentDetails = { agentId: agent.agentId, role: agent.roleName ?? agent.agentType, label: agent.description, silentForSeconds };
+            await logEvidence(storyFolder, story.id, agentSilentKind, silentDetails, { ...silentDetails, story: story.id, transcriptPath, reason: 'an unfinished subagent transcript has not been written for 10 minutes; logged once until its activity moves' });
+            loggedKinds.push(agentSilentKind);
+          }
+        }
+
         if (isLoggedFinished) {
           if (!isResumedAfterFinish(lastEvent, agent.isFinished, lastActivityMilliseconds)) {
             continue;
@@ -143,10 +184,11 @@ async function tick(): Promise<void> {
 
           const parentTranscriptPath = await findTranscriptPath(session.sessionId);
           if (parentTranscriptPath === undefined) {
-            diagnostics.warn('watcher_subagent_end_check_skipped', { story: story.id, sessionId: session.sessionId, agentId: agent.agentId, reason: 'the parent transcript path was not found; the next tick retries' });
+            diagnostics.warnRepeating(`watcher_subagent_end_check_skipped:${agent.agentId}`, 'watcher_subagent_end_check_skipped', { story: story.id, sessionId: session.sessionId, agentId: agent.agentId, reason: 'the parent transcript path was not found; the next tick retries' });
             continue;
           }
 
+          diagnostics.clearRepeating(`watcher_subagent_end_check_skipped:${agent.agentId}`);
           const parentMtimeMilliseconds = (await stat(parentTranscriptPath)).mtimeMs;
           if (endCheckParentMtimeByAgentId.get(agent.agentId) === parentMtimeMilliseconds) {
             continue;
@@ -156,7 +198,7 @@ async function tick(): Promise<void> {
           const end = await readSubagentEndStatus(session.sessionId, agent.agentId, agent.toolUseId);
           const runStartedAt = String(lastEvent.kind === agentResumedKind ? lastEvent.previousFinishedAt : (lastEvent.startedAt ?? lastEvent.ts));
           const isEndOfThisRun = end.endStatus !== 'unknown' && end.endedAt !== undefined && Date.parse(end.endedAt) > Date.parse(runStartedAt);
-          diagnostics.log('watcher_subagent_end_checked', { story: story.id, sessionId: session.sessionId, agentId: agent.agentId, toolUseId: agent.toolUseId, lastEventKind: lastEvent.kind, runStartedAt, endStatus: end.endStatus, endedAt: end.endedAt, matchedLineCount: end.matchedLineCount, silentSeconds: Math.round(silentMilliseconds / 1000), endCheckSilenceSeconds: endCheckSilenceMilliseconds / 1000, isEndOfThisRun, reason: isEndOfThisRun ? 'the parent transcript has an end notification for this agent after this run started, so agent_finished is logged although the metadata still says not finished (Claude Code does not set it back after TaskStop on a resumed agent)' : 'no end notification for this run yet; checked again when the parent transcript changes' });
+          diagnostics.detail('watcher_subagent_end_checked', { story: story.id, sessionId: session.sessionId, agentId: agent.agentId, toolUseId: agent.toolUseId, lastEventKind: lastEvent.kind, runStartedAt, endStatus: end.endStatus, endedAt: end.endedAt, matchedLineCount: end.matchedLineCount, silentSeconds: Math.round(silentMilliseconds / 1000), endCheckSilenceSeconds: endCheckSilenceMilliseconds / 1000, isEndOfThisRun, reason: isEndOfThisRun ? 'the parent transcript has an end notification for this agent after this run started, so agent_finished is logged although the metadata still says not finished (Claude Code does not set it back after TaskStop on a resumed agent)' : 'no end notification for this run yet; checked again when the parent transcript changes' });
           if (!isEndOfThisRun) {
             continue;
           }
@@ -185,7 +227,15 @@ async function tick(): Promise<void> {
           const endSource = notifiedEnd === undefined ? 'metadata finished flag' : 'parent transcript notification';
           const state = stoppedEndStatuses.has(end.endStatus) ? 'failed' : 'finished';
           endCheckParentMtimeByAgentId.delete(agent.agentId);
-          diagnostics.log('watcher_subagent_end_status', { story: story.id, agentId: agent.agentId, toolUseId: agent.toolUseId, endStatus: end.endStatus, endedAt: end.endedAt, matchedLineCount: end.matchedLineCount, isMetadataFinished: agent.isFinished, endSource, state, costSource: 'the subagent transcript, read by readCost', transcriptPath, costUsd: cost.costUsd, costTokens: cost.tokens, costModels: cost.models.map(modelCost => ({ model: modelCost.model, costUsd: modelCost.costUsd })), unpricedModels: cost.unpricedModels, source: 'the parent transcript: the <task-notification> naming this agent id or tool-use id, or the Agent tool_result with is_error; unknown counts as finished' });
+          const endStatusDetails = { agentId: agent.agentId, toolUseId: agent.toolUseId, endStatus: end.endStatus, endedAt: end.endedAt, matchedLineCount: end.matchedLineCount, isMetadataFinished: agent.isFinished, endSource, state, costUsd: cost.costUsd, costTokens: cost.tokens, unpricedModels: cost.unpricedModels };
+          await logEvidence(storyFolder, story.id, 'watcher_subagent_end_status', endStatusDetails, {
+            ...endStatusDetails,
+            story: story.id,
+            costSource: 'the subagent transcript, read by readCost',
+            transcriptPath,
+            costModels: cost.models.map(modelCost => ({ model: modelCost.model, costUsd: modelCost.costUsd })),
+            source: 'the parent transcript: the <task-notification> naming this agent id or tool-use id, or the Agent tool_result with is_error; unknown counts as finished',
+          });
           await logRunEvent(storyFolder, story.id, 'aihub', agentFinishedKind, {
             agentId: agent.agentId,
             role: agent.roleName ?? agent.agentType,
@@ -208,26 +258,64 @@ async function tick(): Promise<void> {
         }
       }
     } catch (error) {
-      diagnostics.warn('watcher_story_failed', { story: story.id, storyFolder, runId, reason: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'this story is skipped for this tick; the other stories and the next tick are unaffected' });
-      skippedStoryCount += 1;
+      diagnostics.warnRepeating(`watcher_story_failed:${story.id}`, 'watcher_story_failed', { story: story.id, storyFolder, runId, reason: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'this story is skipped for this tick; the other stories and the next tick are unaffected' });
+      isStoryFailed = true;
+      isPruneSkipped = true;
+    } finally {
+      if (!isStoryFailed) {
+        diagnostics.clearRepeating(`watcher_story_failed:${story.id}`);
+      }
     }
   }
 
-  diagnostics.log('watcher_tick', {
-    storyCount: storyList.length,
-    skippedStoryCount,
-    liveSessionCount: sessions.length,
-    loggedEventCount: loggedKinds.length,
-    loggedKinds,
-    milliseconds: Math.round(performance.now() - startedAt),
-  });
+  if (!isPruneSkipped) {
+    for (const silentAgentId of [...silenceStartByAgentId.keys()]) {
+      if (!runningAgentIds.has(silentAgentId)) {
+        silenceStartByAgentId.delete(silentAgentId);
+      }
+    }
+  }
+
+  diagnostics.clearRepeating('watcher_tick_failed');
+  return loggedKinds.length;
 }
 
 async function runTick(): Promise<void> {
+  const startedAt = performance.now();
+  let isFailed = false;
+  let loggedEventCount = 0;
   try {
-    await tick();
+    loggedEventCount = await tick();
   } catch (error) {
-    diagnostics.warn('watcher_tick_failed', { error: String(error), stack: error instanceof Error ? error.stack : undefined });
+    isFailed = true;
+    diagnostics.warnRepeating('watcher_tick_failed', 'watcher_tick_failed', { error: String(error), stack: error instanceof Error ? error.stack : undefined });
+  }
+
+  const elapsedMilliseconds = performance.now() - startedAt;
+  summaryTickCount += 1;
+  summaryTotalMilliseconds += elapsedMilliseconds;
+  summaryMaxMilliseconds = Math.max(summaryMaxMilliseconds, elapsedMilliseconds);
+  summaryLoggedEventCount += loggedEventCount;
+  if (isFailed) {
+    summaryFailedCount += 1;
+  }
+
+  if (Date.now() - summaryWindowStartedAt >= diagnostics.summaryWindowMilliseconds()) {
+    diagnostics.detail('watcher_tick_summary', {
+      windowSeconds: Math.round((Date.now() - summaryWindowStartedAt) / 1000),
+      configuredWindowMilliseconds: diagnostics.summaryWindowMilliseconds(),
+      tickCount: summaryTickCount,
+      maxMilliseconds: Math.round(summaryMaxMilliseconds),
+      averageMilliseconds: Math.round(summaryTotalMilliseconds / summaryTickCount),
+      loggedEventCount: summaryLoggedEventCount,
+      failedCount: summaryFailedCount,
+    });
+    summaryWindowStartedAt = Date.now();
+    summaryTickCount = 0;
+    summaryTotalMilliseconds = 0;
+    summaryMaxMilliseconds = 0;
+    summaryLoggedEventCount = 0;
+    summaryFailedCount = 0;
   }
 
   setTimeout(() => void runTick(), tickMilliseconds).unref();

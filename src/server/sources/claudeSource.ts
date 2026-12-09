@@ -97,7 +97,7 @@ async function readAgentRoleName(agentId: string, agentTranscriptPath: string): 
 
   const roleName = roleFilePattern.exec(head)?.[1];
   agentRoleNames.set(agentId, roleName ?? null);
-  diagnostics.log('agent_role_detected', { agentId, roleName: roleName ?? null, headLength: head.length });
+  diagnostics.detail('agent_role_detected', { agentId, roleName: roleName ?? null, headLength: head.length });
   return roleName;
 }
 

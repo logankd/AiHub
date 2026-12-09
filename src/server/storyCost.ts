@@ -4,9 +4,11 @@ import { readCost } from './cost.ts';
 import type { ModelPrice } from './config.ts';
 import type { TokenTotals } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
-import { agentResumeSlackMilliseconds } from './runLog.ts';
+import { agentResumeSlackMilliseconds, logEvidence } from './runLog.ts';
 import type { RunEvent } from './runLog.ts';
 import { findTranscriptPath } from './sources/claudeSource.ts';
+
+const lastShapeKeyByStoryFolder = new Map<string, string>();
 
 export interface StoryCostPart {
   kind: 'session' | 'agent';
@@ -59,7 +61,7 @@ async function readAgentCost(agentId: string, event: RunEvent & Record<string, u
   }
 
   const cost = await readCost(event.transcriptPath, 'claude', prices);
-  diagnostics.log('story_cost_agent_reread', {
+  diagnostics.detail('story_cost_agent_reread', {
     agentId,
     role: event.role,
     finishedAt: event.ts,
@@ -80,7 +82,7 @@ async function readAgentCost(agentId: string, event: RunEvent & Record<string, u
 // (subagents from the watcher, headless and visible runs from the runner and AiHub). A subagent's tokens are in
 // its own transcript, never in the session transcript, so nothing is counted twice. Agents still running are
 // not in the total until they finish; a finished agent resumed with SendMessage is re-read from its transcript.
-export async function readStoryCost(runEvents: RunEvent[], currentSessionId: string, prices: Record<string, ModelPrice>): Promise<StoryCost> {
+export async function readStoryCost(story: { id: string; folder: string }, runEvents: RunEvent[], currentSessionId: string, prices: Record<string, ModelPrice>): Promise<StoryCost> {
   const sessionIds = [...new Set([...runEvents.map(event => event.sessionId).filter(sessionId => typeof sessionId === 'string' && sessionId !== ''), currentSessionId])];
   const parts: StoryCostPart[] = [];
   const missingSessionIds: string[] = [];
@@ -126,15 +128,24 @@ export async function readStoryCost(runEvents: RunEvent[], currentSessionId: str
     }
   }
 
-  diagnostics.log('story_cost_read', {
-    sessionIds,
-    missingSessionIds,
-    sessionPartCount: parts.filter(part => part.kind === 'session').length,
-    agentPartCount: parts.filter(part => part.kind === 'agent').length,
-    costUsd,
-    unpricedModels: [...unpricedModels],
-    agentCostSources,
-    rule: 'sessions from the run log plus the current one; agents from agent_finished events with tokens, the last event per agent id, re-read from the subagent transcript when it was written after that event',
-  });
+  const shapeKey = JSON.stringify([[...sessionIds].sort(), parts.filter(part => part.kind === 'agent').map(part => part.id).sort(), [...missingSessionIds].sort(), [...unpricedModels].sort()]);
+  if (lastShapeKeyByStoryFolder.get(story.folder) !== shapeKey) {
+    lastShapeKeyByStoryFolder.set(story.folder, shapeKey);
+    const costDetails = {
+      sessionIds,
+      missingSessionIds,
+      sessionPartCount: parts.filter(part => part.kind === 'session').length,
+      agentPartCount: parts.filter(part => part.kind === 'agent').length,
+      costUsd,
+      unpricedModels: [...unpricedModels],
+    };
+    await logEvidence(story.folder, story.id, 'story_cost_read', costDetails, {
+      ...costDetails,
+      story: story.id,
+      agentCostSources,
+      rule: 'sessions from the run log plus the current one; agents from agent_finished events with tokens, the last event per agent id, re-read from the subagent transcript when it was written after that event',
+    });
+  }
+
   return { tokens, costUsd, isEstimated: costUsd !== undefined, unpricedModels: [...unpricedModels], parts, missingSessionIds };
 }

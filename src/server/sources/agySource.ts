@@ -30,7 +30,7 @@ export async function findLastConversationId(cwd: string, notBeforeMilliseconds:
   const conversationIdsByCwd = JSON.parse(await readFile(join(agyFolder, 'cache', 'last_conversations.json'), 'utf8')) as Record<string, string>;
   const matchingCwd = Object.keys(conversationIdsByCwd).find(candidateCwd => candidateCwd.toLowerCase() === cwd.toLowerCase());
   if (matchingCwd === undefined) {
-    diagnostics.log('agy_conversation_lookup', { cwd, knownCwds: Object.keys(conversationIdsByCwd), result: 'no entry for this cwd, compared without case' });
+    diagnostics.detail('agy_conversation_lookup', { cwd, knownCwds: Object.keys(conversationIdsByCwd), result: 'no entry for this cwd, compared without case' });
     return undefined;
   }
 
@@ -38,7 +38,7 @@ export async function findLastConversationId(cwd: string, notBeforeMilliseconds:
   const transcriptPath = agyTranscriptPath(conversationId);
   const lastWriteMilliseconds = existsSync(transcriptPath) ? (await stat(transcriptPath)).mtimeMs : 0;
   const isNewEnough = lastWriteMilliseconds >= notBeforeMilliseconds;
-  diagnostics.log('agy_conversation_lookup', { cwd, matchingCwd, conversationId, transcriptPath, lastWriteMilliseconds, notBeforeMilliseconds, isNewEnough, result: isNewEnough ? 'conversation belongs to this run' : 'conversation was last written before this run started, so it is another run' });
+  diagnostics.detail('agy_conversation_lookup', { cwd, matchingCwd, conversationId, transcriptPath, lastWriteMilliseconds, notBeforeMilliseconds, isNewEnough, result: isNewEnough ? 'conversation belongs to this run' : 'conversation was last written before this run started, so it is another run' });
   return isNewEnough ? conversationId : undefined;
 }
 
