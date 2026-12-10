@@ -1,0 +1,122 @@
+export interface NotificationItem {
+  key: string;
+  kind: 'gate' | 'request' | 'session_lost';
+  story?: string;
+  sessionId: string;
+  text: string;
+  notifiedAt: string;
+}
+
+export interface FocusContext {
+  isShowingStories: boolean;
+  selectedSessionId: string | undefined;
+}
+
+const dismissedKeysStorageKey = 'aihub.dismissedNotifications';
+const desktopNotifiedKeysStorageKey = 'aihub.desktopNotifiedKeys';
+const maxStoredKeys = 500;
+const noStoryLabel = 'chat';
+const toastsElement = document.querySelector<HTMLElement>('#toasts')!;
+const enableButtonElement = document.querySelector<HTMLButtonElement>('#enable-notifications')!;
+let toastsSignature = '';
+
+function readKeyList(storageKey: string): string[] {
+  return JSON.parse(localStorage.getItem(storageKey) ?? '[]') as string[];
+}
+
+function addKey(storageKey: string, key: string): void {
+  const keys = readKeyList(storageKey);
+  if (keys.includes(key)) {
+    return;
+  }
+
+  keys.push(key);
+  localStorage.setItem(storageKey, JSON.stringify(keys.slice(-maxStoredKeys)));
+}
+
+export async function fetchNotifications(): Promise<NotificationItem[] | undefined> {
+  const response = await fetch('/api/notifications');
+  if (!response.ok) {
+    return undefined;
+  }
+
+  if (!(response.headers.get('content-type') ?? '').includes('application/json')) {
+    return undefined;
+  }
+
+  const body = await response.json() as { notifications?: NotificationItem[] };
+  if (!Array.isArray(body.notifications)) {
+    return undefined;
+  }
+
+  return body.notifications;
+}
+
+export function renderToasts(notifications: NotificationItem[], focusContext: FocusContext, openSession: (sessionId: string) => void): void {
+  const isWindowFocused = document.hasFocus();
+  const dismissedKeys = new Set(readKeyList(dismissedKeysStorageKey));
+  const desktopNotifiedKeys = new Set(readKeyList(desktopNotifiedKeysStorageKey));
+  const toastNotifications: NotificationItem[] = [];
+  for (const notification of notifications) {
+    if (dismissedKeys.has(notification.key)) {
+      continue;
+    }
+
+    const isInFocus = isWindowFocused && !focusContext.isShowingStories && focusContext.selectedSessionId === notification.sessionId;
+    if (isInFocus) {
+      addKey(dismissedKeysStorageKey, notification.key);
+      addKey(desktopNotifiedKeysStorageKey, notification.key);
+      continue;
+    }
+
+    toastNotifications.push(notification);
+    if (Notification.permission === 'granted' && !desktopNotifiedKeys.has(notification.key)) {
+      addKey(desktopNotifiedKeysStorageKey, notification.key);
+      const desktopNotification = new Notification(`AiHub · ${notification.story ?? noStoryLabel}`, { body: notification.text, tag: notification.key });
+      desktopNotification.onclick = () => {
+        desktopNotification.close();
+        openSession(notification.sessionId);
+      };
+    }
+  }
+
+  const signature = toastNotifications.map(notification => notification.key).join('\n');
+  if (signature === toastsSignature) {
+    return;
+  }
+
+  toastsSignature = signature;
+  toastsElement.replaceChildren(...toastNotifications.map(notification => {
+    const toastElement = document.createElement('div');
+    toastElement.className = 'toast';
+    const titleElement = document.createElement('div');
+    titleElement.className = 'toast-title';
+    titleElement.textContent = `${notification.story ?? noStoryLabel} · ${notification.kind === 'session_lost' ? 'session lost' : notification.kind}`;
+    const textElement = document.createElement('div');
+    textElement.className = 'toast-text';
+    textElement.textContent = notification.text;
+    const closeElement = document.createElement('button');
+    closeElement.className = 'toast-close';
+    closeElement.type = 'button';
+    closeElement.textContent = '×';
+    closeElement.title = 'Dismiss';
+    closeElement.addEventListener('click', event => {
+      event.stopPropagation();
+      addKey(dismissedKeysStorageKey, notification.key);
+      toastElement.remove();
+      toastsSignature = '';
+    });
+    toastElement.addEventListener('click', () => openSession(notification.sessionId));
+    toastElement.append(titleElement, textElement, closeElement);
+    return toastElement;
+  }));
+}
+
+export function setUpEnableButton(): void {
+  enableButtonElement.hidden = Notification.permission !== 'default';
+  enableButtonElement.addEventListener('click', () => {
+    void Notification.requestPermission().then(() => {
+      enableButtonElement.hidden = true;
+    });
+  });
+}

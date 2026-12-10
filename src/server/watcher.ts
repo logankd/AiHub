@@ -5,6 +5,8 @@ import { listRecords } from './agents.ts';
 import * as config from './config.ts';
 import { readCost } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
+import * as mcp from './mcp.ts';
+import * as notifier from './notifier.ts';
 import { agentResumeSlackMilliseconds, findLastAgentEvents, isResumedAfterFinish, logEvidence, logRunEvent, readRunEvents, readRunId } from './runLog.ts';
 import { findAgentTranscriptPath, findTranscriptPath, listSessionsShared, readSubagentEndStatus } from './sources/claudeSource.ts';
 import type { SubagentEnd } from './sources/claudeSource.ts';
@@ -39,6 +41,7 @@ async function tick(): Promise<number> {
   const { config: currentConfig } = await config.readConfig();
   const loggedKinds: string[] = [];
   const runningAgentIds = new Set<string>();
+  const sessionLostInputs: notifier.SessionLostInput[] = [];
   // A story that is skipped, fails or has no session this tick adds none of its agents, so the prune below must not run.
   let isPruneSkipped = false;
 
@@ -104,6 +107,7 @@ async function tick(): Promise<number> {
           const sessionLostDetails = { gate: sessionLost.gate, runningAgentIds: sessionLost.runningAgentIds, roles: sessionLost.roles };
           await logEvidence(storyFolder, story.id, sessionLostKind, sessionLostDetails, { ...sessionLostDetails, story: story.id, sessionId: story.session, reason: 'the session is gone while a gate is open or a registered agent is still running; logged once because run_ended makes the next ticks skip the story' });
           loggedKinds.push(sessionLostKind);
+          sessionLostInputs.push({ story: story.id, sessionId: story.session });
         }
 
         await logRunEvent(storyFolder, story.id, 'aihub', runEndedKind, {
@@ -274,6 +278,13 @@ async function tick(): Promise<number> {
         silenceStartByAgentId.delete(silentAgentId);
       }
     }
+  }
+
+  try {
+    await notifier.runPass(mcp.agentCommsStore, sessionLostInputs);
+    diagnostics.clearRepeating('notifier_pass_failed');
+  } catch (error) {
+    diagnostics.warnRepeating('notifier_pass_failed', 'notifier_pass_failed', { error: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'no notification this tick; the next tick runs the pass again' });
   }
 
   diagnostics.clearRepeating('watcher_tick_failed');

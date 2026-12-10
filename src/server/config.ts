@@ -13,9 +13,16 @@ export interface ModelPrice {
   cacheRead: number;
 }
 
+export interface SlackSettings {
+  isEnabled: boolean;
+  target: string;
+  delaySeconds: number;
+}
+
 export interface AiHubConfig {
   storyRoots: string[];
   prices: Record<string, ModelPrice>;
+  slack?: SlackSettings;
 }
 
 export interface ConfigReadResult {
@@ -26,6 +33,10 @@ export interface ConfigReadResult {
 const priceFields: (keyof ModelPrice)[] = ['input', 'output', 'cacheWrite5m', 'cacheWrite1h', 'cacheRead'];
 
 const reservedModelIds = ['__proto__', 'constructor', 'prototype'];
+
+const slackTargetPattern = /^[UCD][A-Z0-9]{6,}$/;
+const maximumSlackDelaySeconds = 3600;
+const defaultSlackSettings: SlackSettings = { isEnabled: false, target: 'U0C5CEC1H1C', delaySeconds: 120 };
 
 export const configPath = process.env.AIHUB_CONFIG ?? join(import.meta.dirname, '..', '..', 'aihub.config.json');
 const isExplicitConfig = process.env.AIHUB_CONFIG !== undefined;
@@ -105,9 +116,29 @@ export function isConfig(value: unknown): value is AiHubConfig {
     return false;
   }
 
+  if (value.slack !== undefined) {
+    const slack = value.slack;
+    const isSlackValid =
+      isRecord(slack) &&
+      typeof slack.isEnabled === 'boolean' &&
+      typeof slack.target === 'string' &&
+      slackTargetPattern.test(slack.target) &&
+      typeof slack.delaySeconds === 'number' &&
+      Number.isFinite(slack.delaySeconds) &&
+      slack.delaySeconds >= 0 &&
+      slack.delaySeconds <= maximumSlackDelaySeconds;
+    if (!isSlackValid) {
+      return false;
+    }
+  }
+
   return Object.values(value.prices).every(
     price => isRecord(price) && priceFields.every(field => typeof price[field] === 'number' && Number.isFinite(price[field]) && price[field] >= 0),
   );
+}
+
+export function readSlackSettings(config: AiHubConfig): SlackSettings {
+  return config.slack ?? defaultSlackSettings;
 }
 
 let lastConfigReadKey: string | undefined;
@@ -151,7 +182,8 @@ export async function readConfig(): Promise<ConfigReadResult> {
 
 export async function writeConfig(config: AiHubConfig): Promise<void> {
   const temporaryPath = `${configPath}.${randomUUID()}.tmp`;
-  await writeFile(temporaryPath, JSON.stringify({ storyRoots: config.storyRoots, prices: config.prices }, null, 2));
+  const slack = config.slack === undefined ? undefined : { isEnabled: config.slack.isEnabled, target: config.slack.target, delaySeconds: config.slack.delaySeconds };
+  await writeFile(temporaryPath, JSON.stringify({ storyRoots: config.storyRoots, prices: config.prices, slack }, null, 2));
   await rename(temporaryPath, configPath);
-  diagnostics.log('config_write', { configPath, temporaryPath, storyRoots: config.storyRoots, priceModels: Object.keys(config.prices) });
+  diagnostics.log('config_write', { configPath, temporaryPath, storyRoots: config.storyRoots, priceModels: Object.keys(config.prices), slack });
 }

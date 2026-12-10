@@ -115,6 +115,7 @@ button {
 }
 
 #install-app,
+#enable-notifications,
 #shell-toggle {
   flex: none;
   padding: 5px 12px;
@@ -128,6 +129,7 @@ button {
 }
 
 #install-app:hover,
+#enable-notifications:hover,
 #shell-toggle:hover {
   color: var(--fg);
   border-color: var(--fg-muted);
@@ -584,12 +586,14 @@ button {
   background: var(--terminal-bg);
 }
 
-#install-app {
+#install-app,
+#enable-notifications {
   border-color: var(--accent);
   color: var(--accent);
 }
 
-#install-app[hidden] {
+#install-app[hidden],
+#enable-notifications[hidden] {
   display: none;
 }
 
@@ -905,4 +909,60 @@ button {
   font-size: 13px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+#toasts {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 320px;
+  max-width: calc(100vw - 32px);
+}
+
+#toasts:empty {
+  display: none;
+}
+
+.toast {
+  position: relative;
+  padding: 10px 32px 10px 12px;
+  border: 1px solid var(--busy);
+  border-left-width: 4px;
+  border-radius: var(--panel-radius);
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 25%);
+  cursor: pointer;
+}
+
+.toast-title {
+  color: var(--busy);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.toast-text {
+  margin-top: 4px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.toast-close {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  border: none;
+  background: none;
+  color: var(--fg-muted);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.toast-close:hover {
+  color: var(--fg);
 }

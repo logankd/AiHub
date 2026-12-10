@@ -49,6 +49,7 @@ export interface HostedChatRow {
   state: ChatState;
   lostReason?: string;
   lastLine?: LastLine;
+  waitingText?: string;
   story?: { id: string; phase: string; gate: string };
   runningAgents: RunningAgentRow[];
 }
@@ -468,7 +469,11 @@ export async function listChats(): Promise<HostedChatRow[]> {
   for (const row of rows) {
     if (row.state === 'live' && row.sessionId !== undefined && statusBySession.get(row.sessionId) === 'idle') {
       try {
-        row.lastLine = classifyLastLine(await readLastAssistantText(row.sessionId));
+        const lastText = await readLastAssistantText(row.sessionId);
+        row.lastLine = classifyLastLine(lastText);
+        if (row.lastLine === 'waiting') {
+          row.waitingText = lastText?.split('\n').map(line => line.trim()).findLast(line => line.length > 0);
+        }
       } catch (error) {
         diagnostics.warn('hosted_chat_last_line_failed', { sessionId: row.sessionId, pid: row.pid, reason: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'the row is returned without a last line' });
       }

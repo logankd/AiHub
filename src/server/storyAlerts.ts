@@ -11,7 +11,7 @@ export interface SessionLost {
   roles: string[];
 }
 
-const noGateValues = new Set(['', '-']);
+export const noGateValues = new Set(['', '-']);
 const defaultSilenceThresholdMilliseconds = 600_000;
 
 export function buildSessionLost(story: { id: string; gate: string }, records: SessionLostRecord[]): SessionLost | undefined {

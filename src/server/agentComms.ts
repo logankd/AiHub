@@ -174,6 +174,10 @@ export function foldRequests(items: CommsItem[]): RequestView[] {
   return [...requestsById.values()];
 }
 
+export function isWaitingForPanel(request: RequestView): boolean {
+  return request.status === 'escalated' || (request.requestKind === 'other' && request.status === 'pending');
+}
+
 export function countOpenRequests(requests: RequestView[], agentId: string): number {
   return requests.filter(request => request.from === agentId && request.status !== 'granted' && request.status !== 'refused').length;
 }

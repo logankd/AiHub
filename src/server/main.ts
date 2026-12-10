@@ -22,6 +22,7 @@ import { readStoryCost } from './storyCost.ts';
 import type { TokenTotals } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
 import * as mcp from './mcp.ts';
+import * as notifier from './notifier.ts';
 import { logRunEvent, readRunEvents } from './runLog.ts';
 import * as stories from './stories.ts';
 import * as terminals from './terminals.ts';
@@ -276,23 +277,24 @@ app.get('/api/agents/:id', async (request, response) => {
 
 app.get('/api/config', async (_request, response) => {
   const { config: currentConfig, isInvalid } = await config.readConfig();
-  response.json({ ...currentConfig, isInvalid });
+  response.json({ ...currentConfig, slack: config.readSlackSettings(currentConfig), isInvalid });
 });
 
 app.put('/api/config', async (request, response) => {
   if (!config.isConfig(request.body)) {
-    response.status(400).json({ error: 'Config must be { storyRoots: string[], prices: { <modelId>: { input, output, cacheWrite5m, cacheWrite1h, cacheRead } } } with non-negative numbers' });
+    response.status(400).json({ error: 'Config must be { storyRoots: string[], prices: { <modelId>: { input, output, cacheWrite5m, cacheWrite1h, cacheRead } }, slack?: { isEnabled: boolean, target: Slack id like U0123ABC, delaySeconds: 0 to 3600 } } with non-negative numbers' });
     return;
   }
 
-  if ((await config.readConfig()).isInvalid) {
+  const diskRead = await config.readConfig();
+  if (diskRead.isInvalid) {
     response.status(409).json({ error: 'The config file on disk is invalid; fix or delete it by hand before saving' });
     return;
   }
 
-  await config.writeConfig(request.body);
+  await config.writeConfig({ ...request.body, slack: request.body.slack ?? diskRead.config.slack });
   const { config: currentConfig, isInvalid } = await config.readConfig();
-  response.json({ ...currentConfig, isInvalid });
+  response.json({ ...currentConfig, slack: config.readSlackSettings(currentConfig), isInvalid });
 });
 
 app.get('/api/stories', async (_request, response) => {
@@ -707,6 +709,11 @@ app.delete('/api/terminals/:pid', (request, response) => {
 
   void terminals.kill(pid, 'DELETE /api/terminals', 'user_close');
   response.json({ isClosing: true });
+});
+
+app.get('/api/notifications', async (_request, response) => {
+  await notifier.runPassIfStale(mcp.agentCommsStore);
+  response.json({ notifications: notifier.listNotifications() });
 });
 
 app.get('/api/hosted-chats', async (_request, response) => {

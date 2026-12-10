@@ -70,6 +70,8 @@ export const aihubEventKinds = [
   'session_lost',
   'agent_silent',
   'chat_exited',
+  'notification',
+  'notification_slack',
 ] as const;
 
 const maxRunLineBytes = 4096;

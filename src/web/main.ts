@@ -1,5 +1,6 @@
 import { createMessagesThreadElement, createProgressElement, createRequestCardElements, describeCommsSignature, fetchComms, listPanelRequests } from './comms.ts';
 import type { CommsData } from './comms.ts';
+import { fetchNotifications, renderToasts, setUpEnableButton } from './notifications.ts';
 import { openTerminal } from './terminal.ts';
 
 type SessionStatus = 'busy' | 'idle';
@@ -85,6 +86,7 @@ interface StoryState {
 interface ConfigView {
   storyRoots: string[];
   prices: Record<string, object>;
+  slack: { isEnabled: boolean; target: string; delaySeconds: number };
   isInvalid: boolean;
 }
 
@@ -208,6 +210,9 @@ const storiesListElement = document.querySelector<HTMLElement>('#stories-list')!
 const configEditorElement = document.querySelector<HTMLFormElement>('#config-editor')!;
 const storyRootsInputElement = document.querySelector<HTMLTextAreaElement>('#story-roots')!;
 const pricesInputElement = document.querySelector<HTMLTextAreaElement>('#prices')!;
+const slackEnabledInputElement = document.querySelector<HTMLInputElement>('#slack-enabled')!;
+const slackTargetInputElement = document.querySelector<HTMLInputElement>('#slack-target')!;
+const slackDelayInputElement = document.querySelector<HTMLInputElement>('#slack-delay')!;
 const configStatusElement = document.querySelector<HTMLElement>('#config-status')!;
 
 let selectedPid = Number(localStorage.getItem(selectedPidKey) ?? '0');
@@ -226,6 +231,7 @@ let hostedChatRows: HostedChatRow[] = [];
 let runs: RunCard[] = [];
 let commsByStory = new Map<string, CommsData>();
 let headlessSessions: SessionSummary[] = [];
+let latestSessions: SessionSummary[] = [];
 let selectedCardId: string | undefined;
 let timelineStoryId: string | undefined;
 let timelineRuns: StoryRuns | undefined;
@@ -952,6 +958,9 @@ async function loadConfig(): Promise<void> {
   configBannerElement.hidden = !currentConfig.isInvalid;
   storyRootsInputElement.value = currentConfig.storyRoots.join('\n');
   pricesInputElement.value = JSON.stringify(currentConfig.prices, null, 2);
+  slackEnabledInputElement.checked = currentConfig.slack.isEnabled;
+  slackTargetInputElement.value = currentConfig.slack.target;
+  slackDelayInputElement.value = String(currentConfig.slack.delaySeconds);
 }
 
 async function setStoriesOpen(isOpen: boolean): Promise<void> {
@@ -982,7 +991,7 @@ async function saveConfig(): Promise<void> {
     .split(/\r?\n/)
     .map(storyRoot => storyRoot.trim())
     .filter(storyRoot => storyRoot !== '');
-  const response = await fetch('/api/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ storyRoots, prices }) });
+  const response = await fetch('/api/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ storyRoots, prices, slack: { isEnabled: slackEnabledInputElement.checked, target: slackTargetInputElement.value.trim(), delaySeconds: Number(slackDelayInputElement.value) } }) });
   if (!response.ok) {
     configStatusElement.textContent = await readErrorMessage(response);
     return;
@@ -1094,11 +1103,12 @@ function decideFocus(focusRequest: FocusRequest): void {
 }
 
 async function refresh(): Promise<void> {
-  const [sessionsResponse, focusRequest, storyList, hostedChatsResponse] = await Promise.all([
+  const [sessionsResponse, focusRequest, storyList, hostedChatsResponse, notifications] = await Promise.all([
     fetchJson<SessionsResponse>('/api/sessions'),
     fetchJson<FocusRequest>('/api/focus'),
     fetchJson<StoryState[]>('/api/stories'),
     fetchJson<{ chats: HostedChatRow[] }>('/api/hosted-chats'),
+    fetchNotifications(),
   ]);
   hostedChatRows = hostedChatsResponse.chats;
   lostChats = hostedChatsResponse.chats.filter(chat => chat.state === 'lost' && chat.sessionId !== undefined);
@@ -1179,6 +1189,11 @@ async function refresh(): Promise<void> {
   renderTabs(visibleSessions);
 
   const selectedSession = visibleSessions.find(session => session.pid === selectedPid);
+  latestSessions = sessions;
+  if (notifications !== undefined) {
+    renderToasts(notifications, { isShowingStories, selectedSessionId: selectedSession?.sessionId }, sessionId => void openStoryTab(sessionId));
+  }
+
   renderStoryStrip(selectedSession);
   if (selectedSession === undefined) {
     disposeTerminal?.();
@@ -1242,6 +1257,25 @@ async function refresh(): Promise<void> {
   } else {
     renderCentre(selectedSession, transcript);
   }
+}
+
+async function openStoryTab(sessionId: string): Promise<void> {
+  window.focus();
+  const session = latestSessions.find(candidate => candidate.sessionId === sessionId);
+  if (session === undefined) {
+    return;
+  }
+
+  const hiddenSessions = readStringSet(hiddenSessionsKey);
+  hiddenSessions.delete(sessionId);
+  writeStringSet(hiddenSessionsKey, hiddenSessions);
+  selectedPid = session.pid;
+  if (isShowingStories) {
+    await setStoriesOpen(false);
+    return;
+  }
+
+  await refresh();
 }
 
 async function poll(): Promise<void> {
@@ -1359,3 +1393,5 @@ window.addEventListener('appinstalled', () => {
 });
 
 installButtonElement.addEventListener('click', () => void installPrompt!.prompt());
+
+setUpEnableButton();

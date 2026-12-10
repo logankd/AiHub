@@ -17,6 +17,7 @@
   <div id="topbar">
     <div id="tabs"></div>
     <button id="install-app" type="button" hidden>Install app</button>
+    <button id="enable-notifications" type="button" hidden>Enable desktop notifications</button>
     <button id="stories-toggle" type="button" aria-pressed="false">Stories</button>
     <button id="shell-toggle" type="button" aria-pressed="false">Terminal</button>
   </div>
@@ -29,6 +30,9 @@
     <form id="config-editor">
       <label>Story roots, one per line<textarea id="story-roots" rows="3"></textarea></label>
       <label>Prices as JSON, USD per Mtok<textarea id="prices" rows="14"></textarea></label>
+      <label><input id="slack-enabled" type="checkbox"> Send Slack direct messages for gates left open</label>
+      <label>Slack target (user or channel id)<input id="slack-target" type="text"></label>
+      <label>Slack delay in seconds, 0 to 3600<input id="slack-delay" type="number" min="0" max="3600"></label>
       <div><button type="submit">Save config</button> <span id="config-status"></span></div>
     </form>
   </div>
@@ -39,6 +43,7 @@
     <div id="shell-resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the terminal column" tabindex="0" hidden></div>
     <div id="shell" hidden></div>
   </div>
+  <div id="toasts"></div>
   <script type="module" src="/main.ts"></script>
 </body>
 </html>
