@@ -8,7 +8,7 @@ import type { LaunchRequest } from './agentProfiles.ts';
 import * as config from './config.ts';
 import { readCost } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
-import { isSameStartTime, killTree, readProcessStartTime, readProcessStartTimes, startTimeToleranceMilliseconds } from './processes.ts';
+import { isSameStartTime, killTree, readProcessLiveness, readProcessStartTime, readProcessStartTimes, startTimeToleranceMilliseconds } from './processes.ts';
 import type { KillOutcome, ProcessProbe } from './processes.ts';
 import { findLastAgentEvents, isResumedAfterFinish, logEvidence, logRunEvent, readRunEvents, readRunId } from './runLog.ts';
 import { agySource, agyTranscriptPath, findLastConversationId, readFinalResponse } from './sources/agySource.ts';
@@ -71,10 +71,8 @@ const maxSummaryCharacters = 160;
 const repoFolder = join(import.meta.dirname, '..', '..');
 const registryFolder = join(repoFolder, 'data');
 // Each AiHub port has its own registry, so two instances (for example a snapshot on another port) never
-// reconcile, restart or kill each other's agents. agents.json is the file from before this split.
+// reconcile, restart or kill each other's agents.
 const serverPort = Number(process.env.AIHUB_PORT ?? 4317);
-const defaultPort = 4317;
-const legacyRegistryPath = join(registryFolder, 'agents.json');
 const registryPath = join(registryFolder, `agents-${serverPort}.json`);
 const badRegistryPath = `${registryPath}.bad`;
 const finishedRecordKeepDays = 14;
@@ -86,8 +84,12 @@ const reconcileMilliseconds = 5000;
 const maxRestartCount = 1;
 const adoptionWindowMilliseconds = 60_000;
 const agentStateNames: AgentState[] = ['running', 'finished', 'failed', 'ended (parent gone)', 'ended (AiHub restarted)'];
+const activityPersistMilliseconds = 60_000;
+const startTimeReconfirmMilliseconds = 60_000;
 const recordsById = new Map<string, AgentRecord>();
+const startTimeConfirmationsById = new Map<string, { pid: number; startTime: string; confirmedMilliseconds: number }>();
 let writeChain: Promise<void> = Promise.resolve();
+let lastRegistryWriteMilliseconds = 0;
 
 export { isAgentId };
 
@@ -98,25 +100,12 @@ export function shortSummary(text: string): string {
   return singleLine.length <= maxSummaryCharacters ? singleLine : `${singleLine.slice(0, maxSummaryCharacters - 3)}...`;
 }
 
-async function migrateLegacyRegistry(): Promise<void> {
-  if (existsSync(registryPath) || !existsSync(legacyRegistryPath)) {
-    return;
-  }
-
-  if (serverPort !== defaultPort) {
-    diagnostics.log('agents_registry_legacy_left', { legacyRegistryPath, registryPath, serverPort, defaultPort, reason: `the legacy file belongs to the default port ${defaultPort}, so this instance starts with an empty registry` });
-    return;
-  }
-
-  await rename(legacyRegistryPath, registryPath);
-  diagnostics.log('agents_registry_migrated', { from: legacyRegistryPath, to: registryPath, serverPort, meaning: 'the shared registry from before the per-port split now belongs to this port' });
-}
-
 function writeRegistry(detail: Record<string, unknown>): Promise<void> {
+  lastRegistryWriteMilliseconds = Date.now();
   writeChain = writeChain.then(async () => {
     const temporaryPath = `${registryPath}.${randomUUID()}.tmp`;
     await mkdir(registryFolder, { recursive: true });
-    await writeFile(temporaryPath, JSON.stringify([...recordsById.values()], null, 2));
+    await writeFile(temporaryPath, JSON.stringify([...recordsById.values()]));
     await rename(temporaryPath, registryPath);
     diagnostics.detail('agents_registry_written', { registryPath, temporaryPath, recordCount: recordsById.size, ...detail });
   });
@@ -156,7 +145,6 @@ async function pruneFinishedRecords(trigger: string): Promise<void> {
 }
 
 async function loadRegistry(): Promise<void> {
-  await migrateLegacyRegistry();
   if (existsSync(registryPath)) {
     const text = await readFile(registryPath, 'utf8');
     let records: AgentRecord[] | undefined;
@@ -817,7 +805,10 @@ async function reconcileRecord(record: AgentRecord, isBoot: boolean, tickProbes:
     const latestMilliseconds = Math.max(0, ...outputStats.map(fileStat => fileStat.mtimeMs));
     if (latestMilliseconds > Date.parse(record.lastActivityAt)) {
       record.lastActivityAt = new Date(latestMilliseconds).toISOString();
-      await saveRecord(record);
+      const sinceLastWriteMilliseconds = Date.now() - lastRegistryWriteMilliseconds;
+      if (sinceLastWriteMilliseconds >= activityPersistMilliseconds) {
+        await writeRegistry({ savedAgentId: record.agentId, savedState: record.state, lastActivityAt: record.lastActivityAt, sinceLastWriteMilliseconds, activityPersistMilliseconds, reason: 'lastActivityAt moved and the registry was last written over a minute ago; between such writes it is kept in memory and goes out with the next state change' });
+      }
     }
 
     return;
@@ -884,8 +875,46 @@ async function reconcileAll(isBoot: boolean): Promise<void> {
     }
 
     const runningRecords = listRecords().filter(candidate => candidate.state === 'running');
-    const probedPids = runningRecords.filter(record => record.pid > 0 && isProcessId(record.pid)).map(record => record.pid);
-    const tickProbes = await readProcessStartTimes(probedPids);
+    const runningAgentIds = new Set(runningRecords.map(record => record.agentId));
+    for (const agentId of startTimeConfirmationsById.keys()) {
+      if (!runningAgentIds.has(agentId)) {
+        startTimeConfirmationsById.delete(agentId);
+      }
+    }
+
+    const spawnedRecords = runningRecords.filter(record => record.pid > 0 && isProcessId(record.pid));
+    const tickProbes = new Map<number, ProcessProbe>();
+    const probedPids: number[] = [];
+    const tickMilliseconds = Date.now();
+    for (const record of spawnedRecords) {
+      const confirmation = startTimeConfirmationsById.get(record.agentId);
+      if (confirmation === undefined || confirmation.pid !== record.pid || confirmation.startTime !== record.pidStartTime || tickMilliseconds - confirmation.confirmedMilliseconds >= startTimeReconfirmMilliseconds) {
+        probedPids.push(record.pid);
+        continue;
+      }
+
+      const liveness = readProcessLiveness(record.pid);
+      if (liveness === 'alive') {
+        tickProbes.set(record.pid, { status: 'running', startTime: confirmation.startTime });
+      } else if (liveness === 'gone') {
+        tickProbes.set(record.pid, { status: 'gone' });
+      } else {
+        probedPids.push(record.pid);
+      }
+    }
+
+    const batchProbes = await readProcessStartTimes(probedPids);
+    for (const [pid, probe] of batchProbes) {
+      tickProbes.set(pid, probe);
+    }
+
+    for (const record of spawnedRecords) {
+      const probe = batchProbes.get(record.pid);
+      if (probe !== undefined && probe.status === 'running' && record.pidStartTime !== undefined && isSameStartTime(probe.startTime, record.pidStartTime)) {
+        startTimeConfirmationsById.set(record.agentId, { pid: record.pid, startTime: record.pidStartTime, confirmedMilliseconds: tickMilliseconds });
+      }
+    }
+
     for (const record of runningRecords) {
       try {
         const reconcile = reconcileRecord(record, isBoot, tickProbes);

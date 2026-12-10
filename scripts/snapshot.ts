@@ -7,14 +7,17 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { killTree, readProcessStartTime } from '../src/server/processes.ts';
 
 // Usage:
-//   node scripts/snapshot.ts start [--source <folder>] [--port <n>] [--story <id>] [--synthetic-home] [--no-diagnostics] [--summary-window-ms <n>]
+//   node scripts/snapshot.ts start [--source <folder>] [--port <n>] [--story <id>] [--synthetic-home] [--no-diagnostics] [--summary-window-ms <n>] [--log-dir <path>]
 //     Copies the AiHub code (default: this repo; --source takes a slice snapshot instead) to a new temp folder,
 //     links node_modules as a junction, writes a config whose only story root is a scratch git repo's .scratch
 //     folder holding one synthetic story, starts the copy on the port (default: the first free one from 4318)
 //     with AIHUB_DIAGNOSTICS=1 (--no-diagnostics leaves it unset, so only the base log is written), waits until
 //     it answers and serves only the synthetic story, and prints one JSON line: pid, port, folders, config path,
-//     log paths. The server writes logs/server-<UTC day>.log in the copy's folder (an inherited
-//     AIHUB_LOG_DIR is removed so a live log folder is never touched); the record's serverLogFolder names that folder. --synthetic-home points HOME and USERPROFILE at a fake
+//     log paths. The server writes logs/server-<UTC day>.log in the copy's folder, or in the --log-dir folder (passed
+//     to the copy as AIHUB_LOG_DIR, resolved against the current folder; the server creates it); the record's
+//     serverLogFolder names that folder. An inherited AIHUB_LOG_DIR is removed from this script's own environment
+//     before its first diagnostics write and is never passed to the copy, so a live log folder is never touched.
+//     Copy the logs out before stop --remove, which deletes the copy's folder. --synthetic-home points HOME and USERPROFILE at a fake
 //     home whose one Claude session (pid 4, always alive) is the synthetic story's session, so the copy never
 //     reads the real ~/.claude; leave it off when a check launches a real claude, which needs the real home.
 //     --summary-window-ms sets AIHUB_SUMMARY_WINDOW_MS for the copy only, the window of watcher_tick_summary and
@@ -44,7 +47,7 @@ interface SnapshotRecord {
   startedAt: string;
 }
 
-const usage = 'Usage: node scripts/snapshot.ts start [--source <folder>] [--port <n>] [--story <id>] [--synthetic-home] [--no-diagnostics] [--summary-window-ms <n>] | stop <pid> [--remove]';
+const usage = 'Usage: node scripts/snapshot.ts start [--source <folder>] [--port <n>] [--story <id>] [--synthetic-home] [--no-diagnostics] [--summary-window-ms <n>] [--log-dir <path>] | stop <pid> [--remove]';
 const livePort = 4317;
 const firstSnapshotPort = 4318;
 const lastSnapshotPort = 4399;
@@ -60,6 +63,8 @@ const outputTailCharacters = 3000;
 const aiHubFolder = resolve(import.meta.dirname, '..');
 const snapshotsFolder = join(realpathSync.native(tmpdir()), 'aihub-snapshots');
 const scriptLogPath = join(snapshotsFolder, 'snapshot-script.log');
+const inheritedLogFolder = process.env.AIHUB_LOG_DIR;
+delete process.env.AIHUB_LOG_DIR;
 
 function log(event: string, details: Record<string, unknown> = {}): void {
   const line = JSON.stringify({ time: new Date().toISOString(), pid: process.pid, event, ...details });
@@ -159,7 +164,8 @@ async function start(): Promise<void> {
   const isSyntheticHome = process.argv.includes('--synthetic-home');
   const isDiagnosticsEnabled = !process.argv.includes('--no-diagnostics');
   const summaryWindowText = readOption('--summary-window-ms');
-  log('snapshot_start_requested', { argv: process.argv.slice(2), sourceFolder, story, isSyntheticHome, isDiagnosticsEnabled, summaryWindowText: summaryWindowText ?? null });
+  const logDirText = readOption('--log-dir');
+  log('snapshot_start_requested', { argv: process.argv.slice(2), sourceFolder, story, isSyntheticHome, isDiagnosticsEnabled, summaryWindowText: summaryWindowText ?? null, logDirText: logDirText ?? null });
 
   if (!storyIdPattern.test(story)) {
     fail(`--story "${story}" is not a story id (lower-case letters, digits and dashes, starting with a letter or digit, at most 64 characters).`);
@@ -251,8 +257,17 @@ async function start(): Promise<void> {
   }
 
   delete childEnv.AIHUB_AGENT_TOKEN;
-  // An inherited AIHUB_LOG_DIR would point the snapshot at a live log folder, which it then writes and prunes.
-  delete childEnv.AIHUB_LOG_DIR;
+  if (logDirText !== undefined) {
+    childEnv.AIHUB_LOG_DIR = resolve(logDirText);
+  }
+
+  log('snapshot_log_dir_set', {
+    value: childEnv.AIHUB_LOG_DIR ?? null,
+    inheritedValue: inheritedLogFolder ?? null,
+    source: logDirText === undefined ? 'unset, so the server writes to logs in the copy\'s folder' : '--log-dir, resolved against the current folder',
+    serverLogFolder: childEnv.AIHUB_LOG_DIR || join(codeFolder, 'logs'),
+    meaning: 'the inherited AIHUB_LOG_DIR was removed from this script\'s own environment at load, before its first diagnostics write, and is never passed to the snapshot server',
+  });
   const inheritedSummaryWindow = childEnv.AIHUB_SUMMARY_WINDOW_MS;
   if (summaryWindowText === undefined) {
     delete childEnv.AIHUB_SUMMARY_WINDOW_MS;

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, rename, writeFile } from 'node:fs/promises';
+import { readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, win32 } from 'node:path';
 import * as diagnostics from './diagnostics.ts';
+import { clearSharedStories } from './stories.ts';
 
 export interface ModelPrice {
   input: number;
@@ -142,6 +143,7 @@ export function readSlackSettings(config: AiHubConfig): SlackSettings {
 }
 
 let lastConfigReadKey: string | undefined;
+let cachedConfigRead: { mtimeMs: number; size: number; result: ConfigReadResult } | undefined;
 
 function logConfigReadWhenChanged(level: 'log' | 'warn', result: string, details: Record<string, unknown>, listedValues: string[] = []): void {
   const key = [configPath, result, ...listedValues].join(' | ');
@@ -160,6 +162,11 @@ export async function readConfig(): Promise<ConfigReadResult> {
     return { config: defaultConfig, isInvalid: false };
   }
 
+  const { mtimeMs, size } = await stat(configPath);
+  if (cachedConfigRead !== undefined && cachedConfigRead.mtimeMs === mtimeMs && cachedConfigRead.size === size) {
+    return cachedConfigRead.result;
+  }
+
   const text = await readFile(configPath, 'utf8');
   let parsed: unknown;
   try {
@@ -167,17 +174,20 @@ export async function readConfig(): Promise<ConfigReadResult> {
   } catch (error) {
     stopOnExplicitConfigProblem('invalid JSON', { error: String(error), bytes: text.length });
     logConfigReadWhenChanged('warn', 'invalid JSON, using defaults', { error: String(error), bytes: text.length });
-    return { config: defaultConfig, isInvalid: true };
+    cachedConfigRead = { mtimeMs, size, result: { config: defaultConfig, isInvalid: true } };
+    return cachedConfigRead.result;
   }
 
   if (!isConfig(parsed)) {
     stopOnExplicitConfigProblem('schema mismatch', { bytes: text.length });
     logConfigReadWhenChanged('warn', 'schema mismatch, using defaults', { bytes: text.length });
-    return { config: defaultConfig, isInvalid: true };
+    cachedConfigRead = { mtimeMs, size, result: { config: defaultConfig, isInvalid: true } };
+    return cachedConfigRead.result;
   }
 
   logConfigReadWhenChanged('log', 'loaded', { storyRoots: parsed.storyRoots, priceModels: Object.keys(parsed.prices) }, [...parsed.storyRoots, ...Object.keys(parsed.prices)]);
-  return { config: parsed, isInvalid: false };
+  cachedConfigRead = { mtimeMs, size, result: { config: parsed, isInvalid: false } };
+  return cachedConfigRead.result;
 }
 
 export async function writeConfig(config: AiHubConfig): Promise<void> {
@@ -185,5 +195,7 @@ export async function writeConfig(config: AiHubConfig): Promise<void> {
   const slack = config.slack === undefined ? undefined : { isEnabled: config.slack.isEnabled, target: config.slack.target, delaySeconds: config.slack.delaySeconds };
   await writeFile(temporaryPath, JSON.stringify({ storyRoots: config.storyRoots, prices: config.prices, slack }, null, 2));
   await rename(temporaryPath, configPath);
+  cachedConfigRead = undefined;
+  clearSharedStories();
   diagnostics.log('config_write', { configPath, temporaryPath, storyRoots: config.storyRoots, priceModels: Object.keys(config.prices), slack });
 }

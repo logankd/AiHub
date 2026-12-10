@@ -1,8 +1,9 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { promisify } from 'node:util';
 import * as diagnostics from '../diagnostics.ts';
 import type { AgentSummary, SessionSource, SessionSummary, TranscriptEntry, TranscriptView } from './sessionSource.ts';
 
@@ -16,7 +17,7 @@ const aiTitlePrefix = '{"type":"ai-title"';
 const derivedNameSource = 'derived';
 const maxEntryTextLength = 2000;
 const toolName = 'claude';
-export const claudeExecutable = execFileSync('where.exe', ['claude'], { encoding: 'utf8' }).split(/\r?\n/)[0];
+const execFileAsync = promisify(execFile);
 const missingFileCode = 'ENOENT';
 const rescanIntervalMilliseconds = 15_000;
 const subagentsFolderName = 'subagents';
@@ -34,7 +35,8 @@ interface CacheEntry {
 }
 
 interface SessionTitles {
-  mtimeMs?: number;
+  size: number;
+  partialLine: Buffer;
   customTitle?: string;
   aiTitle?: string;
   firstPrompt?: string;
@@ -48,6 +50,32 @@ const transcriptPaths = new Map<string, string>();
 const lastMissingScans = new Map<string, number>();
 const sharedSessionsMilliseconds = 1000;
 let sharedSessions: { takenAt: number; promise: Promise<SessionSummary[]> } | undefined;
+let claudeExecutable: string | undefined;
+
+export async function resolveClaudeExecutable(reason: string): Promise<string> {
+  const startedAt = performance.now();
+  const { stdout } = await execFileAsync('where.exe', [toolName], { encoding: 'utf8' });
+  const previousPath = claudeExecutable;
+  claudeExecutable = stdout.split(/\r?\n/)[0];
+  diagnostics.log('executable_resolved', { tool: toolName, path: claudeExecutable, previousPath: previousPath ?? null, reason, lookupMilliseconds: Math.round(performance.now() - startedAt) });
+  return claudeExecutable;
+}
+
+export function claudeExecutablePath(): string {
+  if (claudeExecutable === undefined) {
+    throw new Error('The claude executable has not been looked up yet: main.ts awaits resolveClaudeExecutable before the server listens.');
+  }
+
+  if (!existsSync(claudeExecutable)) {
+    const missingPath = claudeExecutable;
+    resolveClaudeExecutable(`the cached path ${missingPath} no longer exists`).catch(error => {
+      diagnostics.warn('executable_lookup_failed', { tool: toolName, missingPath, reason: String(error), action: 'claude launches keep failing until claude is back on PATH' });
+    });
+    throw new Error(`The claude executable ${missingPath} no longer exists. It is being looked up on PATH again; retry the launch.`);
+  }
+
+  return claudeExecutable;
+}
 
 export function isPidAlive(pid: number): boolean {
   try {
@@ -163,12 +191,34 @@ function readFirstPrompt(lines: string[]): string | undefined {
 // Matches the /resume picker: a /rename title first, then Claude's generated title, then the first prompt.
 async function readSessionTitle(transcriptPath: string): Promise<string | undefined> {
   const fileStat = await stat(transcriptPath);
-  const titles = sessionTitles.get(transcriptPath) ?? {};
-  sessionTitles.set(transcriptPath, titles);
-  if (titles.mtimeMs !== fileStat.mtimeMs) {
-    titles.mtimeMs = fileStat.mtimeMs;
-    const { lines } = await readCompleteLines(transcriptPath, true);
-    for (const line of lines) {
+  let titles = sessionTitles.get(transcriptPath);
+  if (titles === undefined || fileStat.size < titles.size) {
+    titles = { size: 0, partialLine: Buffer.alloc(0) };
+    sessionTitles.set(transcriptPath, titles);
+  }
+
+  if (fileStat.size > titles.size) {
+    const offset = Math.max(titles.size, fileStat.size - tailBytes);
+    const length = fileStat.size - offset;
+    const buffer = Buffer.alloc(length);
+    const fileHandle = await open(transcriptPath, 'r');
+    try {
+      await fileHandle.read(buffer, 0, length, offset);
+    } finally {
+      await fileHandle.close();
+    }
+
+    let newBytes: Buffer;
+    if (offset === titles.size) {
+      newBytes = Buffer.concat([titles.partialLine, buffer]);
+    } else {
+      newBytes = buffer.subarray(buffer.indexOf('\n') + 1);
+    }
+
+    const lastNewlineIndex = newBytes.lastIndexOf('\n');
+    titles.partialLine = Buffer.from(newBytes.subarray(lastNewlineIndex + 1));
+    titles.size = fileStat.size;
+    for (const line of newBytes.subarray(0, lastNewlineIndex + 1).toString('utf8').split('\n')) {
       if (line.startsWith(customTitlePrefix)) {
         titles.customTitle = JSON.parse(line).customTitle;
       } else if (line.startsWith(aiTitlePrefix)) {
@@ -520,11 +570,11 @@ export const claudeSource: SessionSource = {
   },
 
   newChatCommand(args: string[]) {
-    return { file: claudeExecutable, args };
+    return { file: claudeExecutablePath(), args };
   },
 
   resumeCommand(sessionId: string) {
-    return { file: claudeExecutable, args: ['--resume', sessionId] };
+    return { file: claudeExecutablePath(), args: ['--resume', sessionId] };
   },
 };
 

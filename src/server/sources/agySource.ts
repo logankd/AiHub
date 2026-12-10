@@ -1,8 +1,9 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import * as diagnostics from '../diagnostics.ts';
 import type { SessionSource, TranscriptEntry, TranscriptView } from './sessionSource.ts';
 
@@ -13,6 +14,10 @@ const conversationIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 const missingFileCode = 'ENOENT';
 const maxEntryTextLength = 2000;
 const maxEntryCount = 500;
+const toolName = 'agy';
+const execFileAsync = promisify(execFile);
+const transcriptViews = new Map<string, { mtimeMs: number; size: number; view: TranscriptView }>();
+let agyExecutable: string | undefined;
 
 export function isConversationId(value: unknown): value is string {
   return typeof value === 'string' && conversationIdPattern.test(value);
@@ -58,8 +63,9 @@ export async function readFinalResponse(conversationId: string): Promise<string>
 export async function readConversationTranscript(conversationId: string): Promise<TranscriptView> {
   const transcriptPath = agyTranscriptPath(conversationId);
   let mtimeMs: number;
+  let size: number;
   try {
-    ({ mtimeMs } = await stat(transcriptPath));
+    ({ mtimeMs, size } = await stat(transcriptPath));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== missingFileCode) {
       throw error;
@@ -67,6 +73,11 @@ export async function readConversationTranscript(conversationId: string): Promis
 
     diagnostics.warn('agy_transcript_missing', { conversationId, transcriptPath, reason: String(error), consequence: 'the transcript is shown empty instead of failing the whole web poll' });
     return emptyTranscript;
+  }
+
+  const cachedView = transcriptViews.get(conversationId);
+  if (cachedView !== undefined && cachedView.mtimeMs === mtimeMs && cachedView.size === size) {
+    return cachedView.view;
   }
 
   const entries: TranscriptEntry[] = [];
@@ -87,16 +98,35 @@ export async function readConversationTranscript(conversationId: string): Promis
     }
   }
 
-  return { version: Math.round(mtimeMs), entries: entries.slice(-maxEntryCount), isTailTooLarge: entries.length > maxEntryCount };
+  const view: TranscriptView = { version: Math.round(mtimeMs), entries: entries.slice(-maxEntryCount), isTailTooLarge: entries.length > maxEntryCount };
+  transcriptViews.set(conversationId, { mtimeMs, size, view });
+  return view;
+}
+
+export async function lookUpAgyExecutable(reason: string): Promise<void> {
+  const startedAt = performance.now();
+  try {
+    const { stdout } = await execFileAsync('where.exe', [toolName], { encoding: 'utf8' });
+    const previousPath = agyExecutable;
+    agyExecutable = stdout.split(/\r?\n/)[0];
+    diagnostics.log('executable_resolved', { tool: toolName, path: agyExecutable, previousPath: previousPath ?? null, reason, lookupMilliseconds: Math.round(performance.now() - startedAt) });
+  } catch (error) {
+    diagnostics.warn('executable_lookup_failed', { tool: toolName, cachedPath: agyExecutable ?? null, reason, failure: String(error), lookupMilliseconds: Math.round(performance.now() - startedAt), action: 'agy launches are refused until a later launch finds agy on PATH' });
+  }
 }
 
 function findAgyExecutable(): string {
-  return execFileSync('where.exe', ['agy'], { encoding: 'utf8' })
-    .split(/\r?\n/)[0];
+  if (agyExecutable === undefined || !existsSync(agyExecutable)) {
+    const missingPath = agyExecutable;
+    void lookUpAgyExecutable(missingPath === undefined ? 'a launch found no cached agy path' : `the cached path ${missingPath} no longer exists`);
+    throw new Error(`The agy executable ${missingPath ?? '(not found at startup)'} is not available. It is being looked up on PATH again; retry the launch.`);
+  }
+
+  return agyExecutable;
 }
 
 export const agySource: SessionSource = {
-  tool: 'agy',
+  tool: toolName,
 
   async listSessions() {
     return [];

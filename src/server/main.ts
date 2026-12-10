@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import express from 'express';
 import { homedir } from 'node:os';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
@@ -6,10 +6,11 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { IncomingMessage } from 'node:http';
 import { basename, join } from 'node:path';
+import { promisify } from 'node:util';
 import { createServer as createViteServer } from 'vite';
 import { WebSocketServer } from 'ws';
-import { agySource, agyTranscriptPath, isConversationId, readConversationTranscript } from './sources/agySource.ts';
-import { claudeSource, findTranscriptPath, isPidAlive, listSessionsShared, sessionIdPattern } from './sources/claudeSource.ts';
+import { agySource, agyTranscriptPath, isConversationId, lookUpAgyExecutable, readConversationTranscript } from './sources/agySource.ts';
+import { claudeSource, findTranscriptPath, isPidAlive, listSessionsShared, resolveClaudeExecutable, sessionIdPattern } from './sources/claudeSource.ts';
 import { CommsRefusedError, mapProgressByRowId, orchestratorName, panelName } from './agentComms.ts';
 import { checkLiveness, registerAgent } from './agentIdentity.ts';
 import { assertRealPathUnder } from './agentProfiles.ts';
@@ -50,6 +51,11 @@ const emptyTranscript: TranscriptView = { version: 0, entries: [], isTailTooLarg
 const loggedKeys = new Set<string>();
 const allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
 const allowedOrigins = [`http://127.0.0.1:${port}`, `http://localhost:${port}`];
+const execFileAsync = promisify(execFile);
+const shellToolName = 'pwsh';
+const progressSummaryWindowMilliseconds = 60 * 60 * 1000;
+const runnerChildPidsByRunKey = new Map<string, number>();
+let shellPath: string | undefined;
 
 const sources: SessionSource[] = [claudeSource, agySource];
 
@@ -474,15 +480,32 @@ app.get('/api/sessions', async (_request, response) => {
   const registryRecords = listRecords();
 
   const runnerChildPids = new Map<number, string>();
+  const runningRunKeys = new Set<string>();
   for (const record of registryRecords.filter(candidate => candidate.state === 'running' && candidate.kind === 'headless' && candidate.tool === 'claude')) {
+    const runKey = `${record.agentId}|${record.runnerSpawnedAt ?? record.startedAt}|${record.restartCount}`;
+    runningRunKeys.add(runKey);
+    const cachedChildPid = runnerChildPidsByRunKey.get(runKey);
+    if (cachedChildPid !== undefined) {
+      runnerChildPids.set(cachedChildPid, record.agentId);
+      continue;
+    }
+
     const agentFolder = await findAgentFolder(record, storyList);
     if (agentFolder === undefined) {
       continue;
     }
 
     const childPid = await readRunnerChildPid(record, agentFolder);
-    if (childPid !== undefined) {
+    if (typeof childPid === 'number') {
+      runnerChildPidsByRunKey.set(runKey, childPid);
+      diagnostics.detail('runner_child_pid_cached', { agentId: record.agentId, runKey, childPid, agentFolder, meaning: 'pid.json is not read again for this run; the cache entry is dropped once the record stops running' });
       runnerChildPids.set(childPid, record.agentId);
+    }
+  }
+
+  for (const runKey of runnerChildPidsByRunKey.keys()) {
+    if (!runningRunKeys.has(runKey)) {
+      runnerChildPidsByRunKey.delete(runKey);
     }
   }
 
@@ -503,9 +526,9 @@ app.get('/api/sessions', async (_request, response) => {
     }
   }
 
+  const terminalList = terminals.list();
   const hostedTerminals = new Map(
-    terminals
-      .list()
+    terminalList
       .filter(isChatTerminal)
       .map(terminal => [terminal.pid, terminal]),
   );
@@ -528,21 +551,29 @@ app.get('/api/sessions', async (_request, response) => {
   }
 
   const terminalPidsByAgentId = new Map(
-    terminals
-      .list()
+    terminalList
       .filter(terminal => terminal.agentId !== undefined)
       .map(terminal => [terminal.agentId, terminal.pid]),
   );
-  const runs: RunCard[] = (
-    await mcp.withProgressSummaries(
-      registryRecords.map(record => ({
-        ...recordToStatus(record),
-        terminalPid: record.state === 'running' ? terminalPidsByAgentId.get(record.agentId) : undefined,
-        tokens: record.tokens,
-        costUsd: record.costUsd,
-      })),
-    )
-  ).sort((leftRun, rightRun) => Date.parse(rightRun.startedAt) - Date.parse(leftRun.startedAt));
+  const progressWindowStartMilliseconds = Date.now() - progressSummaryWindowMilliseconds;
+  const recentRuns: RunCard[] = [];
+  const olderRuns: RunCard[] = [];
+  for (const record of registryRecords) {
+    const runCard: RunCard = {
+      ...recordToStatus(record),
+      terminalPid: record.state === 'running' ? terminalPidsByAgentId.get(record.agentId) : undefined,
+      tokens: record.tokens,
+      costUsd: record.costUsd,
+    };
+    if (record.state === 'running' || Date.parse(record.finishedAt ?? record.lastActivityAt) >= progressWindowStartMilliseconds) {
+      recentRuns.push(runCard);
+    } else {
+      olderRuns.push(runCard);
+    }
+  }
+
+  const runs: RunCard[] = [...(await mcp.withProgressSummaries(recentRuns)), ...olderRuns]
+    .sort((leftRun, rightRun) => Date.parse(rightRun.startedAt) - Date.parse(leftRun.startedAt));
 
   response.json({ sessions: sessionViews, runs, headless: headlessSessions });
 });
@@ -637,8 +668,14 @@ app.post('/api/shell', async (request, response) => {
 
   const requestedCwd = request.body.cwd;
   const cwd = typeof requestedCwd === 'string' && existsSync(requestedCwd) ? requestedCwd : homedir();
-  const shellPath = execFileSync('where.exe', ['pwsh'], { encoding: 'utf8' })
-    .split(/\r?\n/)[0];
+  if (shellPath === undefined || !existsSync(shellPath)) {
+    const startedAt = performance.now();
+    const previousPath = shellPath;
+    const { stdout } = await execFileAsync('where.exe', [shellToolName], { encoding: 'utf8' });
+    shellPath = stdout.split(/\r?\n/)[0];
+    diagnostics.log('executable_resolved', { tool: shellToolName, path: shellPath, previousPath: previousPath ?? null, reason: previousPath === undefined ? 'first AiHub shell of this process' : `the cached path ${previousPath} no longer exists`, lookupMilliseconds: Math.round(performance.now() - startedAt) });
+  }
+
   const encodedShim = Buffer.from(`${shellShim}\n${cwdReportShim}`, 'utf16le').toString('base64');
   const terminal = await terminals.launch({ file: shellPath, args: ['-NoLogo', '-NoExit', '-EncodedCommand', encodedShim] }, cwd, 'shell');
   response.json({ pid: terminal.pid });
@@ -880,7 +917,8 @@ app.use((_request, response, next) => {
 });
 
 diagnostics.start(port, config.configPath);
-await hostedChats.loadChats();
+void lookUpAgyExecutable('startup');
+await Promise.all([hostedChats.loadChats(), resolveClaudeExecutable('startup')]);
 httpServer.listen(port, '127.0.0.1', () => {
   diagnostics.log('server_listening', { port, millisecondsSinceProcessStart: Math.round(performance.now()), meaning: 'the port accepts connections; Vite may still be starting' });
   // Re-adopt runs before the periodic binding starts: after a hard kill the remembered pids are dead, and binding

@@ -10,6 +10,7 @@ export interface KillOutcome {
 }
 
 export type ProcessProbe = { status: 'running'; startTime: string } | { status: 'gone' } | { status: 'unknown'; reason: string };
+export type ProcessLiveness = 'alive' | 'gone' | 'unknown';
 
 const execFileAsync = promisify(execFile);
 const goneMarker = 'AIHUB_PROCESS_GONE';
@@ -28,17 +29,25 @@ let probeMaxMilliseconds = 0;
 let probeMaxPidCount = 0;
 let probeFailedCount = 0;
 let probeShell: string | undefined;
+let probedPidCount = 0;
+let livenessCheckCount = 0;
+let livenessGoneCount = 0;
+let livenessUnknownCount = 0;
 
 function startTimeUnknownKey(pid: number): string {
   return `process_start_time_unknown:${pid}`;
 }
 
-function recordBatchProbe(milliseconds: number, pidCount: number, shell: string | undefined, isFailed: boolean): void {
-  if (probeCount === 0) {
+function startProbeWindowIfEmpty(): void {
+  if (probeCount === 0 && livenessCheckCount === 0) {
     probeWindowStartedAt = Date.now();
   }
+}
 
+function recordBatchProbe(milliseconds: number, pidCount: number, shell: string | undefined, isFailed: boolean): void {
+  startProbeWindowIfEmpty();
   probeCount += 1;
+  probedPidCount += pidCount;
   probeTotalMilliseconds += milliseconds;
   probeMaxMilliseconds = Math.max(probeMaxMilliseconds, milliseconds);
   probeMaxPidCount = Math.max(probeMaxPidCount, pidCount);
@@ -47,6 +56,10 @@ function recordBatchProbe(milliseconds: number, pidCount: number, shell: string 
     probeFailedCount += 1;
   }
 
+  flushProbeSummary();
+}
+
+function flushProbeSummary(): void {
   if (Date.now() - probeWindowStartedAt < diagnostics.summaryWindowMilliseconds()) {
     return;
   }
@@ -55,18 +68,54 @@ function recordBatchProbe(milliseconds: number, pidCount: number, shell: string 
     windowSeconds: Math.round((Date.now() - probeWindowStartedAt) / 1000),
     configuredWindowMilliseconds: diagnostics.summaryWindowMilliseconds(),
     probeCount,
+    probedPidCount,
     maxMilliseconds: Math.round(probeMaxMilliseconds),
-    averageMilliseconds: Math.round(probeTotalMilliseconds / probeCount),
+    averageMilliseconds: probeCount === 0 ? 0 : Math.round(probeTotalMilliseconds / probeCount),
     maxPidCount: probeMaxPidCount,
     shell: probeShell,
     failedCount: probeFailedCount,
+    livenessCheckCount,
+    livenessGoneCount,
+    livenessUnknownCount,
+    meaning: 'probedPidCount pids had their start time read through PowerShell; livenessCheckCount pids were only checked with kill(0) because their start time was confirmed less than a minute ago',
   });
   probeWindowStartedAt = Date.now();
   probeCount = 0;
+  probedPidCount = 0;
   probeTotalMilliseconds = 0;
   probeMaxMilliseconds = 0;
   probeMaxPidCount = 0;
   probeFailedCount = 0;
+  livenessCheckCount = 0;
+  livenessGoneCount = 0;
+  livenessUnknownCount = 0;
+}
+
+export function readProcessLiveness(pid: number): ProcessLiveness {
+  if (!isProcessId(pid)) {
+    throw new Error(`pid ${String(pid)} must be a positive integer.`);
+  }
+
+  startProbeWindowIfEmpty();
+  livenessCheckCount += 1;
+  let liveness: ProcessLiveness = 'alive';
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') {
+      liveness = 'gone';
+      livenessGoneCount += 1;
+      diagnostics.detail('process_gone', { targetPid: pid, method: 'kill(0)', code });
+    } else {
+      liveness = 'unknown';
+      livenessUnknownCount += 1;
+      diagnostics.detail('process_liveness_unknown', { targetPid: pid, method: 'kill(0)', code, reason: String(error), meaning: 'kill(0) could not tell whether the process runs, so the caller reads its start time through PowerShell instead' });
+    }
+  }
+
+  flushProbeSummary();
+  return liveness;
 }
 
 async function runPowerShell(script: string): Promise<{ stdout: string; shell: string }> {

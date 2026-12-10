@@ -7,7 +7,7 @@ import { readCost } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
 import * as mcp from './mcp.ts';
 import * as notifier from './notifier.ts';
-import { agentResumeSlackMilliseconds, findLastAgentEvents, isResumedAfterFinish, logEvidence, logRunEvent, readRunEvents, readRunId } from './runLog.ts';
+import { agentResumeSlackMilliseconds, findLastAgentEvents, isResumedAfterFinish, logEvidence, logRunEvent, readRun, readRunId } from './runLog.ts';
 import { findAgentTranscriptPath, findTranscriptPath, listSessionsShared, readSubagentEndStatus } from './sources/claudeSource.ts';
 import type { SubagentEnd } from './sources/claudeSource.ts';
 import * as stories from './stories.ts';
@@ -63,7 +63,7 @@ async function tick(): Promise<number> {
     diagnostics.clearRepeating(`watcher_story_skipped:${story.id}`);
     let isStoryFailed = false;
     try {
-      const run = (await readRunEvents(storyFolder)).find(candidate => candidate.runId === runId);
+      const run = await readRun(storyFolder, runId);
       if (run === undefined) {
         continue;
       }

@@ -681,6 +681,10 @@ button {
   font-family: var(--font-mono);
 }
 
+.story-session {
+  cursor: copy;
+}
+
 .story-status {
   font-weight: 600;
 }

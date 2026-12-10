@@ -3,9 +3,9 @@
 //   tree.txt   every tracked file of each repo, as an absolute path
 //   usages.md  git grep hits for the identifiers the diff declares or changes
 // and appends both files, plus every file with a hit, to the folder's manifest.txt (skipping paths already there).
-// It prints a JSON summary for the clerk to report. It writes only inside the staged folder.
+// It prints a one-line JSON summary for the clerk to report. It writes only inside the staged folder.
 //
-// Usage: node scripts/stage-agy-context.ts <stagedFolder> --repo <path> [--repo <path> ...] [--diff <diffFile>]
+// Usage: node scripts/stage-agy-context.ts <stagedFolder> --repo <path> [--git-dir <dir>] [--repo <path> ...] [--diff <diffFile>]
 
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -34,9 +34,14 @@ const declarationPatterns = [
   /\bCREATE\s+(?:OR\s+ALTER\s+)?(?:PROCEDURE|FUNCTION|VIEW|TABLE|TRIGGER)\s+(?:\[?\w+\]?\.)?\[?([A-Za-z_]\w*)\]?/gi,
 ];
 
+interface Repo {
+  folder: string;
+  gitDir: string | undefined;
+}
+
 interface Arguments {
   stagedFolder: string;
-  repoFolders: string[];
+  repos: Repo[];
   diffPath: string | undefined;
 }
 
@@ -48,7 +53,7 @@ interface Hit {
 
 function parseArguments(argv: string[]): Arguments {
   const [stagedFolder, ...rest] = argv;
-  const repoFolders: string[] = [];
+  const repos: Repo[] = [];
   let diffPath: string | undefined;
   for (let index = 0; index < rest.length; index += 2) {
     const flag = rest[index];
@@ -58,7 +63,14 @@ function parseArguments(argv: string[]): Arguments {
     }
 
     if (flag === '--repo') {
-      repoFolders.push(resolve(value));
+      repos.push({ folder: resolve(value), gitDir: undefined });
+    } else if (flag === '--git-dir') {
+      const lastRepo = repos.at(-1);
+      if (lastRepo === undefined || lastRepo.gitDir !== undefined) {
+        throw new Error(`--git-dir ${value} must follow the --repo it belongs to, once`);
+      }
+
+      lastRepo.gitDir = resolve(value);
     } else if (flag === '--diff') {
       diffPath = resolve(value);
     } else {
@@ -66,19 +78,21 @@ function parseArguments(argv: string[]): Arguments {
     }
   }
 
-  if (stagedFolder === undefined || repoFolders.length === 0) {
-    throw new Error('Usage: node scripts/stage-agy-context.ts <stagedFolder> --repo <path> [--repo <path> ...] [--diff <diffFile>]');
+  if (stagedFolder === undefined || repos.length === 0) {
+    throw new Error('Usage: node scripts/stage-agy-context.ts <stagedFolder> --repo <path> [--git-dir <dir>] [--repo <path> ...] [--diff <diffFile>]');
   }
 
-  return { stagedFolder: resolve(stagedFolder), repoFolders, diffPath };
+  return { stagedFolder: resolve(stagedFolder), repos, diffPath };
 }
 
-function runGit(repoFolder: string, gitArguments: string[]): string {
-  return execFileSync('git', ['-C', repoFolder, ...gitArguments], { encoding: 'utf8', maxBuffer: gitMaxBufferBytes });
+function runGit(repo: Repo, gitArguments: string[]): string {
+  const gitDirArguments = repo.gitDir === undefined ? [] : [`--git-dir=${repo.gitDir}`, `--work-tree=${repo.folder}`];
+  return execFileSync('git', ['-C', repo.folder, ...gitDirArguments, ...gitArguments], { encoding: 'utf8', maxBuffer: gitMaxBufferBytes });
 }
 
-function listTrackedFiles(repoFolder: string): string[] {
-  return runGit(repoFolder, ['ls-files', '-z']).split('\0').filter(relativePath => relativePath !== '').map(relativePath => resolve(repoFolder, relativePath));
+function listTrackedFiles(repo: Repo): string[] {
+  const untrackedArguments = repo.gitDir === undefined ? [] : ['--cached', '--others', '--exclude-standard'];
+  return runGit(repo, ['ls-files', '-z', ...untrackedArguments]).split('\0').filter(relativePath => relativePath !== '').map(relativePath => resolve(repo.folder, relativePath));
 }
 
 // The changed lines of a unified diff, without the +++/--- file headers.
@@ -110,13 +124,14 @@ function findIdentifiers(changedLines: string[]): string[] {
   return identifiers;
 }
 
-function grepIdentifier(repoFolders: string[], identifier: string): { hits: Hit[]; totalHitCount: number } {
+function grepIdentifier(repos: Repo[], identifier: string): { hits: Hit[]; totalHitCount: number } {
   const hits: Hit[] = [];
   let totalHitCount = 0;
-  for (const repoFolder of repoFolders) {
+  for (const repo of repos) {
+    const untrackedArguments = repo.gitDir === undefined ? [] : ['--untracked'];
     let output: string;
     try {
-      output = runGit(repoFolder, ['grep', '-n', '-z', '-I', '-w', '-F', '--no-color', '-e', identifier]);
+      output = runGit(repo, ['grep', '-n', '-z', '-I', '-w', '-F', '--no-color', ...untrackedArguments, '-e', identifier]);
     } catch (error) {
       // git grep exits 1 when nothing matches.
       if ((error as { status?: number }).status === 1) {
@@ -134,7 +149,7 @@ function grepIdentifier(repoFolders: string[], identifier: string): { hits: Hit[
 
       totalHitCount += 1;
       if (hits.length < maxHitsPerIdentifier) {
-        hits.push({ filePath: resolve(repoFolder, relativePath), lineNumber, text: text.trim().slice(0, maxHitCharacters) });
+        hits.push({ filePath: resolve(repo.folder, relativePath), lineNumber, text: text.trim().slice(0, maxHitCharacters) });
       }
     }
   }
@@ -143,7 +158,7 @@ function grepIdentifier(repoFolders: string[], identifier: string): { hits: Hit[
 }
 
 const startedAt = performance.now();
-const { stagedFolder, repoFolders, diffPath } = parseArguments(process.argv.slice(2));
+const { stagedFolder, repos, diffPath } = parseArguments(process.argv.slice(2));
 if (!existsSync(stagedFolder)) {
   throw new Error(`staged folder ${stagedFolder} does not exist; stage it first`);
 }
@@ -151,10 +166,10 @@ if (!existsSync(stagedFolder)) {
 const treePath = resolve(stagedFolder, 'tree.txt');
 const treeSections: string[] = [];
 const fileCountByRepo: Record<string, number> = {};
-for (const repoFolder of repoFolders) {
-  const trackedFiles = listTrackedFiles(repoFolder);
-  fileCountByRepo[repoFolder] = trackedFiles.length;
-  treeSections.push(`# ${repoFolder} (${trackedFiles.length} tracked files)\n${trackedFiles.join('\n')}`);
+for (const repo of repos) {
+  const trackedFiles = listTrackedFiles(repo);
+  fileCountByRepo[repo.folder] = trackedFiles.length;
+  treeSections.push(`# ${repo.folder} (${trackedFiles.length} tracked files)\n${trackedFiles.join('\n')}`);
 }
 
 writeFileSync(treePath, `${treeSections.join('\n\n')}\n`);
@@ -173,7 +188,7 @@ if (diffPath !== undefined) {
     `From \`git grep -w -F\` over the story's repos, at most ${maxHitsPerIdentifier} hits per identifier. Each hit's file is in manifest.txt, so you can read it.`,
   ];
   for (const identifier of identifiers.slice(0, maxIdentifiers)) {
-    const { hits, totalHitCount } = grepIdentifier(repoFolders, identifier);
+    const { hits, totalHitCount } = grepIdentifier(repos, identifier);
     identifierSummaries.push({ identifier, totalHitCount, shownHitCount: hits.length });
     usageSections.push('', `## ${identifier} (${totalHitCount} hits${totalHitCount > hits.length ? `, first ${hits.length} shown` : ''})`, '');
     for (const hit of hits) {
@@ -217,4 +232,4 @@ console.log(JSON.stringify({
   manifestPathsBefore: existingManifestPaths.length,
   manifestPathsAdded: addedPaths.length,
   milliseconds: Math.round(performance.now() - startedAt),
-}, null, 2));
+}));

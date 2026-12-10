@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { appendFile, lstat, mkdir, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { appendFile, lstat, mkdir, open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
 import * as diagnostics from './diagnostics.ts';
 import { parseState } from './stories.ts';
@@ -41,6 +41,7 @@ export const eventKinds = [
   'run_ended',
   'run_resumed',
   'slice_done',
+  'slice_cmd',
   'fix_applied',
   'access_granted',
   'restarted',
@@ -82,7 +83,10 @@ const stateFileName = 'state.md';
 const runLineSuffix = '.jsonl';
 const runLinePattern = /^Run:[ \t]*(\S.*)$/m;
 const runIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const runsByPath = new Map<string, { mtimeMs: number; size: number; events: RunEvent[] }>();
+const newlineByte = 0x0a;
+const runsFolderCheckMilliseconds = 60_000;
+const runsByPath = new Map<string, { mtimeMs: number; size: number; carried: Buffer; lineCount: number; events: RunEvent[] }>();
+const runsFolderCheckByStoryFolder = new Map<string, { checkedAt: number; storyRoot: string; realRunsFolder: string; isInsideStoryRoot: boolean }>();
 const agentLifecycleKinds = new Set(['agent_started', 'agent_resumed', 'agent_finished']);
 export const agentResumeSlackMilliseconds = 5000;
 
@@ -90,9 +94,26 @@ export function runLogPath(storyFolder: string, runId: string): string {
   return join(storyFolder, runsFolderName, `${runId}${runLineSuffix}`);
 }
 
-export async function readRunId(storyFolder: string): Promise<string> {
-  const statePath = join(storyFolder, stateFileName);
-  const runMatch = runLinePattern.exec(await readFile(statePath, 'utf8'));
+async function checkRunsFolder(storyFolder: string, isCreating: boolean): Promise<{ storyRoot: string; realRunsFolder: string; isInsideStoryRoot: boolean }> {
+  const cached = runsFolderCheckByStoryFolder.get(storyFolder);
+  if (cached !== undefined && Date.now() - cached.checkedAt < runsFolderCheckMilliseconds) {
+    return cached;
+  }
+
+  const runsFolder = join(storyFolder, runsFolderName);
+  if (isCreating) {
+    await mkdir(runsFolder, { recursive: true });
+  }
+
+  const storyRoot = await realpath(dirname(storyFolder));
+  const realRunsFolder = await realpath(runsFolder);
+  const check = { checkedAt: Date.now(), storyRoot, realRunsFolder, isInsideStoryRoot: realRunsFolder.startsWith(`${storyRoot}${sep}`) };
+  runsFolderCheckByStoryFolder.set(storyFolder, check);
+  return check;
+}
+
+function parseRunId(statePath: string, stateText: string): string {
+  const runMatch = runLinePattern.exec(stateText);
   if (runMatch === null) {
     throw new Error(`${statePath} has no "Run:" line, so there is no run to log to. The orchestrator writes "Run: <runId>" at step 0 before its first log.`);
   }
@@ -105,8 +126,9 @@ export async function readRunId(storyFolder: string): Promise<string> {
   return runId;
 }
 
-export async function readSessionId(storyFolder: string): Promise<string> {
-  return parseState(await readFile(join(storyFolder, stateFileName), 'utf8')).session;
+export async function readRunId(storyFolder: string): Promise<string> {
+  const statePath = join(storyFolder, stateFileName);
+  return parseRunId(statePath, await readFile(statePath, 'utf8'));
 }
 
 export async function appendRunEvent(storyFolder: string, event: RunEvent): Promise<LoggedRunEvent> {
@@ -157,10 +179,8 @@ export async function appendRunEvent(storyFolder: string, event: RunEvent): Prom
   }
 
   const runsFolder = join(storyFolder, runsFolderName);
-  await mkdir(runsFolder, { recursive: true });
-  const storyRoot = await realpath(dirname(storyFolder));
-  const realRunsFolder = await realpath(runsFolder);
-  if (!realRunsFolder.startsWith(`${storyRoot}${sep}`)) {
+  const { storyRoot, realRunsFolder, isInsideStoryRoot } = await checkRunsFolder(storyFolder, true);
+  if (!isInsideStoryRoot) {
     throw new Error(`${runsFolder} resolves to ${realRunsFolder}, outside the story root ${storyRoot}. Remove the junction or symlink at ${runsFolder} so run events stay inside the story root.`);
   }
 
@@ -182,8 +202,10 @@ const coreFieldNames = ['ts', 'runId', 'story', 'sessionId', 'source', 'kind'];
 // may name another session, as a handoff does for the session it replaces and a runner does for its parent.
 // Orchestrator events can never choose their session id.
 export async function logRunEvent(storyFolder: string, story: string, source: RunEventSource, kind: string, fields: Record<string, unknown>): Promise<LoggedRunEvent> {
-  const runId = await readRunId(storyFolder);
-  const stateSessionId = await readSessionId(storyFolder);
+  const statePath = join(storyFolder, stateFileName);
+  const stateText = await readFile(statePath, 'utf8');
+  const runId = parseRunId(statePath, stateText);
+  const stateSessionId = parseState(stateText).session;
   const isSessionOverrideAllowed = source !== 'orchestrator' && typeof fields.sessionId === 'string';
   const sessionId = isSessionOverrideAllowed ? (fields.sessionId as string) : stateSessionId;
   const extraFields = Object.fromEntries(Object.entries(fields).filter(([name]) => !coreFieldNames.includes(name)));
@@ -211,9 +233,8 @@ export async function readRunEvents(storyFolder: string): Promise<RunView[]> {
     return runs;
   }
 
-  const storyRoot = await realpath(dirname(storyFolder));
-  const realRunsFolder = await realpath(runsFolder);
-  if (!realRunsFolder.startsWith(`${storyRoot}${sep}`)) {
+  const { storyRoot, realRunsFolder, isInsideStoryRoot } = await checkRunsFolder(storyFolder, false);
+  if (!isInsideStoryRoot) {
     diagnostics.warn('run_log_folder_skipped', { runsFolder, realRunsFolder, storyRoot, reason: 'runs folder resolves outside the story root' });
     return runs;
   }
@@ -221,33 +242,80 @@ export async function readRunEvents(storyFolder: string): Promise<RunView[]> {
   const runFileNames = await readdir(runsFolder);
 
   for (const runFileName of runFileNames.filter(fileName => fileName.endsWith(runLineSuffix)).sort()) {
-    const path = join(runsFolder, runFileName);
-    const { mtimeMs, size } = await stat(path);
-    let cached = runsByPath.get(path);
-    if (cached === undefined || cached.mtimeMs !== mtimeMs || cached.size !== size) {
-      const text = await readFile(path, 'utf8');
-      const events: RunEvent[] = [];
-      for (const [lineIndex, line] of text.split('\n').entries()) {
-        if (line === '') {
-          continue;
-        }
-
-        try {
-          events.push(JSON.parse(line) as RunEvent);
-        } catch (error) {
-          diagnostics.warn('run_log_line_skipped', { path, lineNumber: lineIndex + 1, characters: line.length, reason: String(error), action: 'this line is skipped; the other lines of the run log are still read' });
-        }
-      }
-
-      cached = { mtimeMs, size, events };
-      runsByPath.set(path, cached);
-      diagnostics.detail('run_log_read', { path, bytes: size, eventCount: events.length });
-    }
-
-    runs.push({ runId: runFileName.slice(0, -runLineSuffix.length), events: cached.events });
+    runs.push({ runId: runFileName.slice(0, -runLineSuffix.length), events: await readRunFile(join(runsFolder, runFileName)) });
   }
 
   return runs;
+}
+
+export async function readRun(storyFolder: string, runId: string): Promise<RunView | undefined> {
+  const path = runLogPath(storyFolder, runId);
+  if (!existsSync(path)) {
+    return undefined;
+  }
+
+  const { storyRoot, realRunsFolder, isInsideStoryRoot } = await checkRunsFolder(storyFolder, false);
+  if (!isInsideStoryRoot) {
+    diagnostics.warn('run_log_folder_skipped', { runsFolder: join(storyFolder, runsFolderName), realRunsFolder, storyRoot, reason: 'runs folder resolves outside the story root' });
+    return undefined;
+  }
+
+  return { runId, events: await readRunFile(path) };
+}
+
+async function readRunFile(path: string): Promise<RunEvent[]> {
+  const { mtimeMs, size } = await stat(path);
+  const cached = runsByPath.get(path);
+  if (cached !== undefined && cached.size === size && cached.mtimeMs === mtimeMs) {
+    return cached.events;
+  }
+
+  const isIncremental = cached !== undefined && size > cached.size;
+  const rebuildReason = cached === undefined ? 'not cached' : size < cached.size ? 'file shrank' : 'mtime moved without growth';
+  const startOffset = isIncremental ? cached.size : 0;
+  const chunk = Buffer.alloc(size - startOffset);
+  const fileHandle = await open(path, 'r');
+  try {
+    await fileHandle.read(chunk, 0, chunk.length, startOffset);
+  } finally {
+    await fileHandle.close();
+  }
+
+  const buffer = isIncremental ? Buffer.concat([cached.carried, chunk]) : chunk;
+  const lastNewline = buffer.lastIndexOf(newlineByte);
+  const newEvents: RunEvent[] = [];
+  let lineCount = isIncremental ? cached.lineCount : 0;
+  if (lastNewline >= 0) {
+    for (const line of buffer.toString('utf8', 0, lastNewline).split('\n')) {
+      lineCount += 1;
+      if (line === '') {
+        continue;
+      }
+
+      try {
+        newEvents.push(JSON.parse(line) as RunEvent);
+      } catch (error) {
+        diagnostics.warn('run_log_line_skipped', { path, lineNumber: lineCount, characters: line.length, reason: String(error), action: 'this line is skipped; the other lines of the run log are still read' });
+      }
+    }
+  }
+
+  const events = isIncremental ? cached.events.concat(newEvents) : newEvents;
+  const carried = Buffer.from(buffer.subarray(lastNewline + 1));
+  runsByPath.set(path, { mtimeMs, size, carried, lineCount, events });
+  diagnostics.detail('run_log_read', {
+    path,
+    mode: isIncremental ? 'incremental' : 'full rebuild',
+    rebuildReason: isIncremental ? undefined : rebuildReason,
+    previousBytes: cached?.size,
+    fileBytes: size,
+    startOffset,
+    bytesRead: chunk.length,
+    newEventCount: newEvents.length,
+    eventCount: events.length,
+    carriedBytes: carried.length,
+  });
+  return events;
 }
 
 export function findLastAgentEvents(events: RunEvent[]): Map<string, RunEvent> {

@@ -754,6 +754,7 @@ function renderStoryStrip(session: SessionView | undefined): void {
     createElement('span', storyFieldClass, `phase: ${story.phase}`),
     createElement('span', storyFieldClass, `slice: ${story.slice}`),
     createElement('span', storyFieldClass, `gate: ${story.gate}`),
+    createSessionIdElement(story.session),
   );
   if (story.unparsedLines.length > 0) {
     storyStripElement.append(createElement('span', 'story-status', `unparsed state.md lines: ${story.unparsedLines.join(' | ')}`));
@@ -769,6 +770,17 @@ function renderStoryStrip(session: SessionView | undefined): void {
     findingsLink.target = '_blank';
     storyStripElement.append(findingsLink);
   }
+}
+
+function createSessionIdElement(sessionId: string): HTMLElement {
+  const sessionElement = createElement('span', storyFieldClass, `session: ${sessionId.slice(0, 8)}`);
+  sessionElement.classList.add('story-session');
+  sessionElement.title = sessionId;
+  sessionElement.addEventListener('click', () => {
+    navigator.clipboard.writeText(sessionId)
+      .catch(error => console.warn('AiHub story strip: clipboard write failed', error));
+  });
+  return sessionElement;
 }
 
 function describeTokens(tokens: TokenTotals): string {

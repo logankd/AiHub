@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as diagnostics from './diagnostics.ts';
+import { redactSecrets } from './redact.ts';
 import { slackSendToolName } from './slackSendHook.ts';
-import { claudeExecutable } from './sources/claudeSource.ts';
+import { claudeExecutablePath } from './sources/claudeSource.ts';
 
 export interface SlackSendExpectation {
   target: string;
@@ -163,7 +165,15 @@ export function checkSenderResult(stdout: string, exitCode: number | null, expec
   };
 }
 
-async function runSenderOnce(expectation: SlackSendExpectation, attempt: number): Promise<SlackSendResult> {
+function saveSenderStream(stdout: string, sendId: string, attempt: number): void {
+  const path = join(diagnostics.logFolder(), `slack-sender-${new Date().toISOString().slice(0, 10)}-${sendId}-attempt-${attempt}.jsonl`);
+  const redactedStdout = redactSecrets(stdout);
+  writeFileSync(path, redactedStdout);
+  diagnostics.log('slack_sender_stream_saved', { path, bytes: Buffer.byteLength(redactedStdout), stdoutBytes: Buffer.byteLength(stdout), attempt, sendId });
+}
+
+async function runSenderOnce(expectation: SlackSendExpectation, sendId: string, attempt: number): Promise<SlackSendResult> {
+  const claudeExecutable = claudeExecutablePath();
   const cwd = mkdtempSync(join(tmpdir(), 'aihub-slack-send-'));
   const planPath = join(cwd, 'plan.json');
   const logPath = join(cwd, 'hook-log.jsonl');
@@ -178,7 +188,7 @@ async function runSenderOnce(expectation: SlackSendExpectation, attempt: number)
   }
 
   const args = [...buildSlackSenderCommand(), ...buildSlackSenderSettingsArgs(settingsPath)];
-  diagnostics.log('slack_sender_spawn', { file: claudeExecutable, args, cwd, attempt, target: expectation.target, textCharacters: expectation.text.length, timeoutMilliseconds: senderTimeoutMilliseconds });
+  diagnostics.log('slack_sender_spawn', { file: claudeExecutable, args, cwd, sendId, attempt,target: expectation.target, textCharacters: expectation.text.length, timeoutMilliseconds: senderTimeoutMilliseconds });
   let timer: NodeJS.Timeout | undefined;
   try {
     const child = spawn(claudeExecutable, args, { cwd, env: childEnv, shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -205,6 +215,7 @@ async function runSenderOnce(expectation: SlackSendExpectation, attempt: number)
       child.once('close', code => resolve(code));
     });
 
+    saveSenderStream(stdout, sendId, attempt);
     const hookLog = existsSync(logPath) ? readFileSync(logPath, 'utf8') : '';
     const result = checkSenderResult(stdout, exitCode, expectation, hookLog);
     if (isTimedOut) {
@@ -213,6 +224,7 @@ async function runSenderOnce(expectation: SlackSendExpectation, attempt: number)
     }
 
     diagnostics.log('slack_sender_exit', {
+      sendId,
       attempt,
       exitCode,
       isTimedOut,
@@ -235,10 +247,11 @@ async function runSenderOnce(expectation: SlackSendExpectation, attempt: number)
 }
 
 export async function send(expectation: SlackSendExpectation): Promise<SlackSendResult> {
-  let result = await runSenderOnce(expectation, 1);
+  const sendId = randomUUID();
+  let result = await runSenderOnce(expectation, sendId, 1);
   for (let attempt = 2; attempt <= maximumSenderAttempts && !result.isSuccess && result.sendToolUseCount === 0; attempt++) {
-    diagnostics.warn('slack_sender_retry', { attempt, reasons: result.reasons, action: 'the run ended with no send tool call, so nothing was posted; trying once more' });
-    result = await runSenderOnce(expectation, attempt);
+    diagnostics.warn('slack_sender_retry', { sendId, attempt, reasons: result.reasons, action: 'the run ended with no send tool call, so nothing was posted; trying once more' });
+    result = await runSenderOnce(expectation, sendId, attempt);
   }
 
   return result;

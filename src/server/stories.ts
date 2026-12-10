@@ -24,6 +24,8 @@ export interface StoryState extends ParsedState {
 
 const storyIdPattern = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const parsedStateByPath = new Map<string, { mtimeMs: number; parsedState: ParsedState }>();
+const sharedStoriesMilliseconds = 1000;
+let sharedStories: { takenAt: number; promise: Promise<StoryState[]> } | undefined;
 
 export function isStoryId(value: string): boolean {
   return storyIdPattern.test(value);
@@ -73,7 +75,19 @@ export function parseState(text: string): ParsedState {
   };
 }
 
-export async function listStories(): Promise<StoryState[]> {
+export function listStories(): Promise<StoryState[]> {
+  if (sharedStories === undefined || Date.now() - sharedStories.takenAt >= sharedStoriesMilliseconds) {
+    sharedStories = { takenAt: Date.now(), promise: readStories() };
+  }
+
+  return sharedStories.promise;
+}
+
+export function clearSharedStories(): void {
+  sharedStories = undefined;
+}
+
+async function readStories(): Promise<StoryState[]> {
   const { config: currentConfig } = await config.readConfig();
   const stories: StoryState[] = [];
 
