@@ -18,6 +18,8 @@ export interface SessionSummary {
   pid: number;
   sessionId: string;
   name: string;
+  // The Claude Code peer name (`mcg-ai-xx`) other sessions use to message this one.
+  peerName?: string;
   cwd: string;
   startedAt: number;
   status: 'busy' | 'idle';

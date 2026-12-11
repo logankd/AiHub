@@ -7,8 +7,8 @@ import { createServer } from 'node:http';
 import type { IncomingMessage } from 'node:http';
 import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
-import { createServer as createViteServer } from 'vite';
 import { WebSocketServer } from 'ws';
+import { answerRun } from './answerRun.ts';
 import { agySource, agyTranscriptPath, isConversationId, lookUpAgyExecutable, readConversationTranscript } from './sources/agySource.ts';
 import { claudeExecutablePath, claudeSource, findTranscriptPath, isPidAlive, listSessionsShared, resolveClaudeExecutable, sessionIdPattern } from './sources/claudeSource.ts';
 import { CommsRefusedError, mapProgressByRowId, orchestratorName, panelName } from './agentComms.ts';
@@ -19,15 +19,24 @@ import type { AgentRecord, AgentStatus } from './agents.ts';
 import { calendarAdapter } from './calendarAdapter.ts';
 import * as config from './config.ts';
 import { connectorMaximumAttempts, connectorRun, connectorTimeoutMilliseconds, sweepStaleConnectorFolders } from './connectorRun.ts';
+import { createGmailAdapter } from './gmailAdapter.ts';
 import { createHubRefresh } from './hubRefresh.ts';
+import { meetingHistoryAdapter } from './meetingHistoryAdapter.ts';
 import { connectorStartDelayMilliseconds, killLiveHeadlessChildren } from './headlessRun.ts';
 import { registerHubRoutes } from './hubRoutes.ts';
 import { startHubScheduler } from './hubScheduler.ts';
-import { openHubStore } from './hubStore.ts';
+import { calendarSource, openHubStore } from './hubStore.ts';
 import type { HubStore } from './hubStore.ts';
 import * as hostedChats from './hostedChats.ts';
+import { runInboxSummary } from './inboxSummary.ts';
 import { readCost } from './cost.ts';
-import { readStoryCost } from './storyCost.ts';
+import { buildBriefText } from './brief.ts';
+import { startBriefScheduler } from './briefScheduler.ts';
+import * as slackSender from './slackSender.ts';
+import { readAgentCost, readStoryCost } from './storyCost.ts';
+import { buildTodaySummary } from './todaySummary.ts';
+import type { TodaySummaryDeps } from './todaySummary.ts';
+import { readWebMode, registerWebClient } from './webClient.ts';
 import type { TokenTotals } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
 import * as mcp from './mcp.ts';
@@ -49,6 +58,7 @@ interface RunDetail {
 
 const port = Number(process.env.AIHUB_PORT ?? 4317);
 const repoFolder = join(import.meta.dirname, '..', '..');
+const webMode = readWebMode(process.env.AIHUB_WEB);
 const notDirectoryError = 'cwd is not a directory';
 const missingFolderError = 'folder does not exist';
 const agentIdError = 'Agent id must match ^[A-Za-z0-9-]{1,64}$';
@@ -265,7 +275,10 @@ async function readHubSettingsNow() {
 }
 
 const hubLeaseMarginMilliseconds = 30000;
-const hubLeaseMilliseconds = connectorMaximumAttempts * (connectorTimeoutMilliseconds + connectorStartDelayMilliseconds) + hubLeaseMarginMilliseconds;
+const hubSummaryLeaseMilliseconds = 75000;
+const millisecondsPerMinute = 60 * 1000;
+const hubStageLeaseMilliseconds = connectorMaximumAttempts * (connectorTimeoutMilliseconds + connectorStartDelayMilliseconds) + hubLeaseMarginMilliseconds;
+const hubLeaseMilliseconds = 2 * hubStageLeaseMilliseconds + hubSummaryLeaseMilliseconds;
 const hubStoreHolder: { store: HubStore | undefined } = { store: undefined };
 let hubRefresh: ReturnType<typeof createHubRefresh> | undefined;
 try {
@@ -283,9 +296,20 @@ if (hubStoreHolder.store !== undefined) {
     diagnostics.warn('hub_runner_stubbed', { fakeClaudePath, action: 'hub refreshes run this script instead of the real claude executable, so no connector is called' });
   }
 
+  const hubIntervalMinutes = (await readHubSettingsNow()).intervalMinutes;
+  if (hubIntervalMinutes * millisecondsPerMinute <= hubLeaseMilliseconds) {
+    diagnostics.warn('hub_interval_not_longer_than_lease', { intervalMinutes: hubIntervalMinutes, leaseMilliseconds: hubLeaseMilliseconds, action: 'a timer tick can join the previous refresh instead of starting a new one' });
+  }
+
+  const hubInboxSettings = config.readHubInboxSettings(await readHubSettingsNow());
+  const gmailAdapter = createGmailAdapter(hubInboxSettings.accountAlias, hubInboxSettings.addresses);
+  const hubStore = hubStoreHolder.store;
+  const isHubSummaryOff = process.env.AIHUB_HUB_SUMMARY === 'off';
+  const fakeSummaryFixturePath = process.env.AIHUB_HUB_FAKE_SUMMARY_FIXTURE;
+  diagnostics.log('hub_summary_mode', { isHubSummaryOff, isStubbed: fakeClaudePath !== undefined, fakeSummaryFixturePath: fakeSummaryFixturePath ?? null, source: gmailAdapter.source });
   hubRefresh = createHubRefresh({
     store: hubStoreHolder.store,
-    adapters: [calendarAdapter],
+    adapters: [calendarAdapter, meetingHistoryAdapter, gmailAdapter],
     runConnector: ({ calls, runId }) => {
       if (fakeClaudePath !== undefined) {
         return connectorRun({ calls, runId, executable: process.execPath, executableArgs: [fakeClaudePath] });
@@ -305,6 +329,33 @@ if (hubStoreHolder.store !== undefined) {
     pid: process.pid,
     now: () => new Date(),
     leaseMilliseconds: hubLeaseMilliseconds,
+    summarize: async ({ runId, startedAt, retentionDays }) => {
+      if (isHubSummaryOff) {
+        diagnostics.log('hub_summary_skipped', { runId, reason: 'AIHUB_HUB_SUMMARY is off' });
+        return { costUsd: 0 };
+      }
+
+      if (fakeClaudePath !== undefined && fakeSummaryFixturePath === undefined) {
+        diagnostics.log('hub_summary_skipped', { runId, reason: 'AIHUB_HUB_FAKE_CLAUDE is set without AIHUB_HUB_FAKE_SUMMARY_FIXTURE, so no real summary run may start' });
+        return { costUsd: 0 };
+      }
+
+      return runInboxSummary({
+        store: hubStore,
+        source: gmailAdapter.source,
+        runId,
+        seenAt: startedAt,
+        retentionDays,
+        runSummary: prompt => {
+          if (fakeClaudePath !== undefined && fakeSummaryFixturePath !== undefined) {
+            return answerRun({ prompt, runId, executable: process.execPath, executableArgs: [fakeClaudePath], extraEnv: { AIHUB_FAKE_CLAUDE_FIXTURE: fakeSummaryFixturePath } });
+          }
+
+          return answerRun({ prompt, runId, executable: claudeExecutablePath() });
+        },
+        listOpenStoryIds: async () => (await stories.listStories()).filter(story => !story.isDone).map(story => story.id),
+      });
+    },
   });
 }
 
@@ -347,7 +398,7 @@ app.get('/api/config', async (_request, response) => {
 
 app.put('/api/config', async (request, response) => {
   if (!config.isConfig(request.body)) {
-    response.status(400).json({ error: 'Config must be { storyRoots: string[], prices: { <modelId>: { input, output, cacheWrite5m, cacheWrite1h, cacheRead } }, slack?: { isEnabled: boolean, target: Slack id like U0123ABC, delaySeconds: 0 to 3600 }, hub?: { isEnabled: boolean, intervalMinutes: 5 to 720, retentionDays: 1 to 365, workHours: { days: non-empty list of Mon to Sun, start: HH:MM before end, end: HH:MM, timeZone: IANA zone like Africa/Johannesburg } } } with non-negative numbers' });
+    response.status(400).json({ error: 'Config must be { storyRoots: string[], prices: { <modelId>: { input, output, cacheWrite5m, cacheWrite1h, cacheRead } }, slack?: { isEnabled: boolean, target: Slack id like U0123ABC, delaySeconds: 0 to 3600 }, hub?: { isEnabled: boolean, intervalMinutes: 5 to 720, retentionDays: 1 to 365, workHours: { days: non-empty list of Mon to Sun, start: HH:MM before end, end: HH:MM, timeZone: IANA zone like Africa/Johannesburg }, inbox?: { accountAlias?: 1 to 16 lowercase letters and digits, addresses?: string[], trackerSenders?: string[], people?: string[], each list at most 200 entries of 3 to 254 characters containing @ }, brief?: { isEnabled: boolean, time: HH:MM, days: non-empty list of Mon to Sun } } with non-negative numbers' });
     return;
   }
 
@@ -357,7 +408,7 @@ app.put('/api/config', async (request, response) => {
     return;
   }
 
-  await config.writeConfig({ ...request.body, slack: request.body.slack ?? diskRead.config.slack, hub: request.body.hub ?? diskRead.config.hub });
+  await config.writeConfig(config.mergeConfigForSave(request.body, diskRead.config));
   const { config: currentConfig, isInvalid } = await config.readConfig();
   response.json({ ...currentConfig, slack: config.readSlackSettings(currentConfig), hub: config.readHubSettings(currentConfig), isInvalid });
 });
@@ -812,6 +863,31 @@ app.get('/api/notifications', async (_request, response) => {
   response.json({ notifications: notifier.listNotifications() });
 });
 
+const todaySummaryDeps: TodaySummaryDeps = {
+  readSettings: readHubSettingsNow,
+  readNextMeeting: afterIso => hubStoreHolder.store?.readNextItem(calendarSource, afterIso),
+  readOpenEvents: async () => {
+    await notifier.runPassIfStale(mcp.agentCommsStore);
+    return notifier.listOpenEventsNow();
+  },
+  listStories: () => stories.listStories(),
+  listLiveSessionIds: async () => new Set((await listSessionsShared()).map(session => session.sessionId)),
+  listRunningAgentStoryIds: () => new Set(listRecords().filter(record => record.state === 'running').map(record => record.story)),
+  readRunViews: storyFolder => readRunEvents(storyFolder),
+  readPrices: async () => (await config.readConfig()).config.prices,
+  readStoryCostUsd: async (story, runEvents, prices) => (await readStoryCost({ id: story.id, folder: join(story.root, story.id) }, runEvents, story.session, prices)).costUsd,
+  readAgentCost: async (agentId, event, prices) => await readAgentCost(agentId, event, prices),
+};
+
+app.get('/api/today', async (_request, response) => {
+  response.json(await buildTodaySummary(todaySummaryDeps, new Date()));
+});
+
+app.get('/api/today/counts', async (_request, response) => {
+  await notifier.runPassIfStale(mcp.agentCommsStore);
+  response.json({ openGates: notifier.listOpenEventsNow().filter(event => event.kind === 'gate' || event.kind === 'request').length });
+});
+
 app.get('/api/hosted-chats', async (_request, response) => {
   response.json({ chats: await hostedChats.listChats() });
 });
@@ -941,6 +1017,11 @@ app.post('/api/shutdown', (request, response) => {
 httpServer.on('upgrade', (request, socket, head) => {
   const url = new URL(request.url ?? '', `http://${request.headers.host}`);
   if (url.pathname !== '/pty') {
+    if (webMode === 'dist') {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+    }
+
     return;
   }
 
@@ -962,20 +1043,9 @@ process.on('exit', exitCode => {
   diagnostics.stop(exitCode);
 });
 
-// Listen before Vite starts (it takes a few seconds), so an MCP client reconnecting after a restart reaches
-// the port sooner: /mcp and /api answer at once, and only the web page waits for Vite. Claude Code retries a
-// dropped HTTP server about 5 times over about 31 s, so a fast restart reconnects without /mcp reconnect.
-let isViteReady = false;
-app.use((_request, response, next) => {
-  if (isViteReady) {
-    next();
-    return;
-  }
-
-  response.status(503).set('Retry-After', '1').type('html').send('<!doctype html><meta http-equiv="refresh" content="1"><title>AiHub</title><p>AiHub is starting&hellip;</p>');
-});
-
 diagnostics.start(port, config.configPath);
+diagnostics.log('web_mode', { webMode, isFromEnvironment: process.env.AIHUB_WEB !== undefined });
+const webClientReady = registerWebClient(app, { mode: webMode, webRoot: join(import.meta.dirname, '..', 'web'), distFolder: join(repoFolder, 'dist', 'web'), port, httpServer, repoFolder });
 void lookUpAgyExecutable('startup');
 await Promise.all([hostedChats.loadChats(), resolveClaudeExecutable('startup')]);
 if (hubStoreHolder.store !== undefined && hubRefresh !== undefined) {
@@ -983,7 +1053,7 @@ if (hubStoreHolder.store !== undefined && hubRefresh !== undefined) {
 }
 
 httpServer.listen(port, '127.0.0.1', () => {
-  diagnostics.log('server_listening', { port, millisecondsSinceProcessStart: Math.round(performance.now()), meaning: 'the port accepts connections; Vite may still be starting' });
+  diagnostics.log('server_listening', { port, millisecondsSinceProcessStart: Math.round(performance.now()), meaning: 'the port accepts connections; the web client may still be starting' });
   // Re-adopt runs before the periodic binding starts: after a hard kill the remembered pids are dead, and binding
   // first could match a reused pid to an unrelated live session and overwrite the remembered session id.
   hostedChats.readoptAtBoot()
@@ -993,15 +1063,18 @@ httpServer.listen(port, '127.0.0.1', () => {
     .finally(() => hostedChats.startBinding());
 });
 
-const viteServer = await createViteServer({
-  root: join(import.meta.dirname, '..', 'web'),
-  appType: 'spa',
-  cacheDir: join(repoFolder, 'node_modules', `.vite-${port}`),
-  server: { middlewareMode: true, hmr: { server: httpServer } },
-});
-app.use(viteServer.middlewares);
-isViteReady = true;
-diagnostics.log('vite_ready', { millisecondsSinceProcessStart: Math.round(performance.now()) });
+const webClient = await webClientReady;
+mcp.setWebStatus({ mode: webMode, indexEtag: webClient.indexEtag ?? null });
 
 watcher.start();
+
+startBriefScheduler({
+  port,
+  dataFolder: join(repoFolder, 'data'),
+  isSlackStubbed: process.env.AIHUB_SLACK_FAKE_SEND !== undefined,
+  readHubSettings: readHubSettingsNow,
+  readSlackSettings: async () => config.readSlackSettings((await config.readConfig()).config),
+  buildText: async (now, timeZone) => buildBriefText(await buildTodaySummary(todaySummaryDeps, now), now, timeZone),
+  send: request => slackSender.send(request),
+});
 await startReconciler();

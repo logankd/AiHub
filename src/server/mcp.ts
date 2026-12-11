@@ -24,8 +24,14 @@ const port = Number(process.env.AIHUB_PORT ?? 4317);
 const serverInstructions = 'Only for /run-story. These tools let the run-story orchestrator log run events, check that AiHub is up and read the state of the agents of a story and exchange messages and access requests with them. The agent tools (report_progress, send_message, read_messages, list_agents, request_access) are for run-story agents that hold a token in their brief. Do not call them for any other task.';
 const storyIdError = 'must match ^[a-z0-9][a-z0-9-]{0,63}$';
 
+let webStatus: { mode: string; indexEtag: string | null } = { mode: 'unknown', indexEtag: null };
+
+export function setWebStatus(status: { mode: string; indexEtag: string | null }): void {
+  webStatus = status;
+}
+
 export function readAiHubStatus() {
-  return { isUp: true, version: serverVersion, port, startedAt };
+  return { isUp: true, version: serverVersion, port, startedAt, web: webStatus };
 }
 
 export const agentCommsStore = createFileStore({ dataFolder: join(import.meta.dirname, '..', '..', 'data'), port });

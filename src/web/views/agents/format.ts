@@ -1,0 +1,126 @@
+import { listPanelRequests } from '../../comms.ts';
+import { createElement } from '../../shared/dom.ts';
+import type { AgentSummary, HostedChatRow, SessionSummary, SessionView, StoryState, StoryStatus, TokenTotals, TranscriptView } from '../../shared/types.ts';
+import { agentsState, placeholderClass } from './state.ts';
+
+const agentHueSteps = 12;
+const headlessCardPrefix = 'headless:';
+const generalPurposeAgentType = 'general-purpose';
+const activityByTool: Record<string, string> = {
+  Read: 'Reading files',
+  Edit: 'Editing files',
+  Write: 'Writing files',
+  NotebookEdit: 'Editing a notebook',
+  Bash: 'Running a command',
+  PowerShell: 'Running a command',
+  Grep: 'Searching the code',
+  Glob: 'Looking for files',
+  WebFetch: 'Reading a web page',
+  WebSearch: 'Searching the web',
+  Agent: 'Handing work to another agent',
+  Skill: 'Following a skill',
+  ToolSearch: 'Loading tools',
+};
+
+export function createEntryElements(transcript: TranscriptView, entryCount: number): HTMLElement[] {
+  if (transcript.entries.length === 0 && transcript.isTailTooLarge) {
+    return [createElement('div', placeholderClass, 'latest entry too large to show')];
+  }
+
+  return transcript.entries
+    .slice(-entryCount)
+    .map(entry => createElement('div', `entry is-${entry.role} is-${entry.kind}`, entry.text));
+}
+
+export function describeChatStatus(session: SessionView | undefined, story: StoryState | undefined, chat: HostedChatRow | undefined, lostChats: HostedChatRow[]): StoryStatus | undefined {
+  if (session !== undefined) {
+    const waitingRequestCount = story === undefined ? 0 : listPanelRequests(agentsState.commsByStory.get(story.id)).length;
+    if (waitingRequestCount > 0) {
+      return { text: `${waitingRequestCount} access ${waitingRequestCount === 1 ? 'request' : 'requests'} waiting for you`, isAttention: true };
+    }
+
+    const runningRunCount = story === undefined ? 0 : agentsState.runs.filter(run => run.story === story.id && run.state === 'running').length;
+    const runningAgentCount = session.agents.filter(agent => !agent.isFinished).length + runningRunCount;
+    if (runningAgentCount > 0) {
+      return { text: `busy: ${runningAgentCount} agents`, isAttention: false };
+    }
+  }
+
+  if (story !== undefined && lostChats.some(lostChat => lostChat.story?.id === story.id)) {
+    return { text: `chat lost: ${story.gate}`, isAttention: true };
+  }
+
+  if (session === undefined || session.status !== 'idle') {
+    return undefined;
+  }
+
+  if (story?.isDone) {
+    return { text: 'done', isAttention: false, badge: 'done' };
+  }
+
+  if (story !== undefined && story.gate !== '' && story.gate !== '-') {
+    return { text: story.gate, isAttention: true };
+  }
+
+  if (chat?.lastLine === 'done') {
+    return { text: 'done', isAttention: false, badge: 'done' };
+  }
+
+  if (chat?.lastLine === 'waiting') {
+    return { text: 'waiting for you', isAttention: true, badge: 'waiting' };
+  }
+
+  return story === undefined ? undefined : { text: 'waiting for you', isAttention: false };
+}
+
+export function describeAgentCard(agent: AgentSummary): { title: string; subtitle: string } {
+  const typeLabel = humanizeAgentType(agent.agentType);
+  let title = typeLabel;
+  let detail = agent.description;
+  if (agent.roleName !== undefined) {
+    title = humanizeAgentType(agent.roleName);
+  } else if (agent.agentType === generalPurposeAgentType && agent.description) {
+    title = agent.description;
+    detail = typeLabel;
+  }
+
+  const subtitle = [detail, agent.model].filter(part => part !== undefined && part.length > 0).join(' · ');
+  return { title, subtitle };
+}
+
+export function humanizeAgentType(agentType: string): string {
+  const words = agentType.replace(/[-_]/g, ' ');
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+export function hueFor(agentId: string): number {
+  let hash = 0;
+  for (const character of agentId) {
+    hash = (hash * 31 + character.charCodeAt(0)) % agentHueSteps;
+  }
+
+  return hash * (360 / agentHueSteps);
+}
+
+export function describeActivity(transcript: TranscriptView): string {
+  const latestToolCall = transcript.entries.findLast(entry => entry.kind === 'tool_use');
+  if (latestToolCall === undefined) {
+    return 'Getting started';
+  }
+
+  const toolName = latestToolCall.text.split(' ')[0];
+  return activityByTool[toolName] ?? `Using ${toolName}`;
+}
+
+export function headlessCardId(headlessSession: SessionSummary): string {
+  return `${headlessCardPrefix}${headlessSession.sessionId}`;
+}
+
+export function describeUsage(tokens: TokenTotals | undefined, costUsd: number | undefined): string {
+  if (tokens === undefined) {
+    return 'tokens: not known yet';
+  }
+
+  const tokenText = `${tokens.input} in, ${tokens.output} out, ${tokens.cacheWrite5m + tokens.cacheWrite1h} cache write, ${tokens.cacheRead} cache read`;
+  return costUsd === undefined ? `tokens: ${tokenText} (cost: unpriced)` : `tokens: ${tokenText}, $${costUsd.toFixed(2)}`;
+}

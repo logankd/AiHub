@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { decideSlackHook } from '../src/server/slackSendHook.ts';
-import { buildSlackSenderCommand, buildSlackSenderSettingsArgs, checkSenderResult, slackSendTool } from '../src/server/slackSender.ts';
+import { buildSlackSenderCommand, buildSlackSenderSettingsArgs, checkSenderResult, send, slackSendTool } from '../src/server/slackSender.ts';
+import { useTempLogFolder } from './helpers/tempLogFolder.ts';
 
 const expectation = { target: 'U0SAMPLE01', text: 'AiHub · sample-story · gate: 3 plan approval' };
 
@@ -106,4 +109,22 @@ test('checkSenderResult_NoSendToolUse_FailsWithZeroSendCount', () => {
 
   assert.equal(result.isSuccess, false);
   assert.equal(result.sendToolUseCount, 0);
+});
+test('slackSender_FakeSendEnvSet_AppendsLineAndSkipsSender', async () => {
+  const tempLogFolder = await useTempLogFolder('aihub-slack-fake-send-test-');
+  const fakeSendPath = join(tempLogFolder.path, 'fake-send.jsonl');
+  process.env.AIHUB_SLACK_FAKE_SEND = fakeSendPath;
+  try {
+    const result = await send({ ...expectation, caller: 'sample-caller' });
+
+    const lines = readFileSync(fakeSendPath, 'utf8').trim().split('\n');
+    const sentLine = JSON.parse(lines[0]);
+    assert.equal(result.isSuccess, true);
+    assert.equal(lines.length, 1);
+    assert.deepEqual({ target: sentLine.target, text: sentLine.text, caller: sentLine.caller }, { ...expectation, caller: 'sample-caller' });
+    assert.equal(typeof sentLine.at, 'string');
+  } finally {
+    delete process.env.AIHUB_SLACK_FAKE_SEND;
+    await tempLogFolder.restore();
+  }
 });

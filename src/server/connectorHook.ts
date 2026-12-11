@@ -1,8 +1,12 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { ToolResultShape } from './toolResultText.ts';
+
 export interface ConnectorPlanCall {
   callId: string;
   source: string;
   tool: string;
   pinnedInput: Record<string, unknown>;
+  context?: Record<string, string>;
 }
 
 export interface ConnectorPlan {
@@ -16,11 +20,13 @@ export interface ConnectorPlan {
 export interface HookLogLine {
   event: 'pre' | 'post' | 'error';
   callId?: string;
+  toolUseId?: string;
   tool?: string;
   decision: string;
   isError?: boolean;
   characters?: number;
   failure?: string;
+  shape?: ToolResultShape;
 }
 
 export interface PreToolUseDecision {
@@ -44,9 +50,23 @@ export const readOnlyToolNames = [
   'mcp__claude_ai_Google_Drive__read_file_content',
 ];
 
-export function decidePreToolUse(toolName: string, plan: ConnectorPlan, hookLogLines: HookLogLine[]): PreToolUseDecision {
+function pickPlannedCall(candidateCalls: ConnectorPlanCall[], toolInput: Record<string, unknown> | undefined): ConnectorPlanCall | undefined {
+  if (toolInput !== undefined) {
+    const equalCall = candidateCalls.find(call => isDeepStrictEqual(call.pinnedInput, toolInput));
+    if (equalCall !== undefined) {
+      return equalCall;
+    }
+  }
+
+  return candidateCalls[0];
+}
+
+export function decidePreToolUse(toolName: string, plan: ConnectorPlan, hookLogLines: HookLogLine[], toolInput?: Record<string, unknown>): PreToolUseDecision {
   const allowedCallIds = new Set(hookLogLines.filter(hookLine => hookLine.event === 'pre' && hookLine.decision === 'allow').map(hookLine => hookLine.callId));
-  const plannedCall = plan.calls.find(call => call.tool === toolName && !allowedCallIds.has(call.callId));
+  const plannedCall = pickPlannedCall(
+    plan.calls.filter(call => call.tool === toolName && !allowedCallIds.has(call.callId)),
+    toolInput,
+  );
   if (plannedCall === undefined) {
     const reason = plan.calls.some(call => call.tool === toolName) ? 'every planned call of this tool already ran' : `${toolName} is not a planned call`;
     return { decision: 'deny', output: { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } } };
@@ -59,9 +79,19 @@ export function decidePreToolUse(toolName: string, plan: ConnectorPlan, hookLogL
   };
 }
 
-export function decidePostToolUse(hookInput: { tool_name: string }, plan: ConnectorPlan, hookLogLines: HookLogLine[]): PostToolUseDecision {
-  const doneCallIds = new Set(hookLogLines.filter(hookLine => hookLine.event === 'post').map(hookLine => hookLine.callId));
-  const plannedCall = plan.calls.find(call => call.tool === hookInput.tool_name && !doneCallIds.has(call.callId));
+export function decidePostToolUse(hookInput: { tool_name: string; tool_use_id?: string; tool_input?: Record<string, unknown> }, plan: ConnectorPlan, hookLogLines: HookLogLine[]): PostToolUseDecision {
+  const doneCallIds = new Set(hookLogLines.filter(hookLine => hookLine.event === 'post' && hookLine.callId !== undefined).map(hookLine => hookLine.callId));
+  let plannedCall: ConnectorPlanCall | undefined;
+  if (hookInput.tool_use_id !== undefined) {
+    const preLine = hookLogLines.find(hookLine => hookLine.event === 'pre' && hookLine.decision === 'allow' && hookLine.toolUseId === hookInput.tool_use_id);
+    plannedCall = plan.calls.find(call => call.callId === preLine?.callId && !doneCallIds.has(call.callId));
+  } else {
+    plannedCall = pickPlannedCall(
+      plan.calls.filter(call => call.tool === hookInput.tool_name && !doneCallIds.has(call.callId)),
+      hookInput.tool_input,
+    );
+  }
+
   if (plannedCall === undefined) {
     return { output: {} };
   }

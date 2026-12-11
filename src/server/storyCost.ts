@@ -31,19 +31,19 @@ function emptyTokens(): TokenTotals {
   return { input: 0, output: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: 0 };
 }
 
-function isTokenTotals(value: unknown): value is TokenTotals {
+export function isTokenTotals(value: unknown): value is TokenTotals {
   const tokens = value as Record<string, unknown> | undefined;
   return tokens !== undefined && tokens !== null && ['input', 'output', 'cacheWrite5m', 'cacheWrite1h', 'cacheRead'].every(name => typeof tokens[name] === 'number');
 }
 
-interface AgentCostRead {
+export interface AgentCostRead {
   tokens: TokenTotals;
   costUsd: number | undefined;
   unpricedModels: string[];
   source: 'agent_finished event' | 'subagent transcript';
 }
 
-async function readAgentCost(agentId: string, event: RunEvent & Record<string, unknown>, prices: Record<string, ModelPrice>): Promise<AgentCostRead> {
+export async function readAgentCost(agentId: string, event: RunEvent & Record<string, unknown>, prices: Record<string, ModelPrice>): Promise<AgentCostRead> {
   const eventCostUsd = typeof event.costUsd === 'number' ? event.costUsd : undefined;
   const eventCost: AgentCostRead = {
     tokens: event.tokens as TokenTotals,

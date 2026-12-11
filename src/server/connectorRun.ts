@@ -6,6 +6,7 @@ import type { ConnectorPlan, ConnectorPlanCall, HookLogLine } from './connectorH
 import * as diagnostics from './diagnostics.ts';
 import { buildSessionStartWaitHook, headlessBaseArgs, parseStream, runHeadlessClaude, toShellPath } from './headlessRun.ts';
 import { redactSecrets } from './redact.ts';
+import { describeToolResultShape, readToolResultText } from './toolResultText.ts';
 
 export interface ConnectorRunOptions {
   calls: ConnectorPlanCall[];
@@ -58,7 +59,7 @@ function projectStreamLine(line: string): Record<string, unknown> {
   if (message.type === 'user') {
     return {
       type: 'user',
-      toolResults: content.filter(block => block.type === 'tool_result').map(block => ({ tool_use_id: block.tool_use_id, is_error: block.is_error === true, characters: String(block.content ?? '').length })),
+      toolResults: content.filter(block => block.type === 'tool_result').map(block => ({ tool_use_id: block.tool_use_id, is_error: block.is_error === true, characters: (describeToolResultShape(block.content) === 'object' ? JSON.stringify(block.content) : readToolResultText(block.content)).length })),
     };
   }
 
@@ -110,7 +111,7 @@ function buildConnectorArgs(calls: ConnectorPlanCall[]): string[] {
 
 function buildConnectorPrompt(calls: ConnectorPlanCall[]): string {
   const callLines = calls.map((call, index) => `${index + 1}. ${call.tool} with arguments ${JSON.stringify(call.pinnedInput)}`);
-  return `Call these tools once each, in this order, with exactly these arguments:\n${callLines.join('\n')}\nCall no other tool.`;
+  return `Call these tools once each, in this order, with exactly these arguments:\n${callLines.join('\n')}\nMake one tool call per message and wait for its result.\nCall no other tool.`;
 }
 
 export function sweepStaleConnectorFolders(now: Date, leaseMilliseconds: number): number {

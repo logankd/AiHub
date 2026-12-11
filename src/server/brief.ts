@@ -1,0 +1,44 @@
+import type { TodaySummary } from './todaySummary.ts';
+
+const maximumRowsPerSlot = 5;
+const maximumRowCharacters = 160;
+const maximumBriefCharacters = 3000;
+const nothingWaitingLine = 'Nothing is waiting.';
+
+function squeezeRow(rowText: string): string {
+  const singleLine = rowText.replace(/\s+/g, ' ').trim();
+  return singleLine.length > maximumRowCharacters ? `${singleLine.slice(0, maximumRowCharacters - 1)}…` : singleLine;
+}
+
+function joinRows(rowTexts: string[]): string {
+  const shownRows = rowTexts.slice(0, maximumRowsPerSlot).map(squeezeRow);
+  const hiddenCount = rowTexts.length - shownRows.length;
+  return (hiddenCount > 0 ? [...shownRows, `+${hiddenCount} more`] : shownRows).join('; ');
+}
+
+export function buildBriefText(summary: TodaySummary, now: Date, timeZone: string): string {
+  const dateText = new Intl.DateTimeFormat('en-GB', { timeZone, weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }).format(now);
+  const slotLines: string[] = [];
+
+  if (summary.nextMeeting.meeting !== null) {
+    const startText = new Intl.DateTimeFormat('en-GB', { timeZone, weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(summary.nextMeeting.meeting.start));
+    slotLines.push(`Next meeting: ${startText} ${squeezeRow(summary.nextMeeting.meeting.title)}`);
+  }
+
+  if (summary.openGates.length > 0) {
+    slotLines.push(`Open gates (${summary.openGates.length}): ${joinRows(summary.openGates.map(gate => `${gate.story ?? 'chat'}: ${gate.text}`))}`);
+  }
+
+  if (summary.runningStories.length > 0) {
+    const storyRows = summary.runningStories.map(story => `${story.id} ${story.phase} ${story.slice}${story.costUsd === null ? '' : ` $${story.costUsd.toFixed(2)}`}`);
+    slotLines.push(`Running stories (${summary.runningStories.length}): ${joinRows(storyRows)}`);
+  }
+
+  if (summary.yesterdaySpend.agentCount > 0) {
+    slotLines.push(`Yesterday ${summary.yesterdaySpend.label}: $${summary.yesterdaySpend.costUsd.toFixed(2)} across ${summary.yesterdaySpend.agentCount} ${summary.yesterdaySpend.agentCount === 1 ? 'agent' : 'agents'}`);
+  }
+
+  const headerLine = `AiHub brief, ${dateText}`;
+  const briefText = [headerLine, ...(slotLines.length === 0 ? [nothingWaitingLine] : slotLines)].join('\n');
+  return briefText.length > maximumBriefCharacters ? `${briefText.slice(0, maximumBriefCharacters - 1)}…` : briefText;
+}

@@ -1,6 +1,7 @@
 import type { HubSettings } from './config.ts';
 import * as diagnostics from './diagnostics.ts';
 import type { HubRefresh } from './hubRefresh.ts';
+import { meetingSources, minimumMeetingRetentionDays } from './hubStore.ts';
 import type { HubStore } from './hubStore.ts';
 import { isRefreshDue } from './workHours.ts';
 
@@ -33,6 +34,17 @@ export function startHubScheduler(options: HubSchedulerOptions): HubScheduler {
     const clearedCount = options.store.clearExpiredText(tickAt, settings.retentionDays);
     if (clearedCount > 0) {
       diagnostics.log('hub_retention_cleared', { clearedCount, retentionDays: settings.retentionDays });
+    }
+
+    const meetingRetentionDays = Math.max(settings.retentionDays, minimumMeetingRetentionDays);
+    const deletedCount = options.store.deleteExpiredItems(tickAt, meetingRetentionDays, meetingSources);
+    if (deletedCount > 0) {
+      diagnostics.log('hub_items_deleted_expired', { deletedCount, sources: meetingSources, retentionDays: meetingRetentionDays });
+    }
+
+    const wokenCount = options.store.wakeSnoozedItems(tickAt);
+    if (wokenCount > 0) {
+      diagnostics.log('hub_snooze_woken', { wokenCount });
     }
 
     if (!isTimerPort) {

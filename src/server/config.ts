@@ -27,11 +27,26 @@ export interface HubWorkHours {
   timeZone: string;
 }
 
+interface HubBrief {
+  isEnabled: boolean;
+  time: string;
+  days: string[];
+}
+
 export interface HubSettings {
   isEnabled: boolean;
   intervalMinutes: number;
   retentionDays: number;
   workHours: HubWorkHours;
+  inbox?: Partial<HubInboxSettings>;
+  brief?: HubBrief;
+}
+
+export interface HubInboxSettings {
+  accountAlias: string;
+  addresses: string[];
+  trackerSenders: string[];
+  people: string[];
 }
 
 export interface AiHubConfig {
@@ -62,6 +77,18 @@ export const defaultHubSettings: HubSettings = {
   intervalMinutes: 20,
   retentionDays: 30,
   workHours: { days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], start: '10:00', end: '22:30', timeZone: 'Africa/Johannesburg' },
+};
+
+const defaultHubBrief: HubBrief = { isEnabled: false, time: '10:00', days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'] };
+
+const hubInboxAliasPattern = /^[a-z0-9]{1,16}$/;
+const maximumHubInboxListLength = 200;
+
+const defaultHubInboxSettings: HubInboxSettings = {
+  accountAlias: 'd2d',
+  addresses: [],
+  trackerSenders: ['azuredevops@microsoft.com'],
+  people: [],
 };
 
 export const configPath = process.env.AIHUB_CONFIG ?? join(import.meta.dirname, '..', '..', 'aihub.config.json');
@@ -142,6 +169,40 @@ function isTimeZone(value: unknown): boolean {
   }
 }
 
+function isHubInboxAddressList(value: unknown): boolean {
+  return (
+    Array.isArray(value) &&
+    value.length <= maximumHubInboxListLength &&
+    value.every(address => typeof address === 'string' && address.length >= 3 && address.length <= 254 && address.includes('@'))
+  );
+}
+
+function isHubInboxSettings(value: unknown): boolean {
+  if (!isRecord(value)) {
+    return false;
+  }
+
+  return (
+    (value.accountAlias === undefined || (typeof value.accountAlias === 'string' && hubInboxAliasPattern.test(value.accountAlias))) &&
+    (value.addresses === undefined || isHubInboxAddressList(value.addresses)) &&
+    (value.trackerSenders === undefined || isHubInboxAddressList(value.trackerSenders)) &&
+    (value.people === undefined || isHubInboxAddressList(value.people))
+  );
+}
+
+function isHubBrief(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.isEnabled === 'boolean' &&
+    typeof value.time === 'string' &&
+    hubTimePattern.test(value.time) &&
+    Array.isArray(value.days) &&
+    value.days.length > 0 &&
+    new Set(value.days).size === value.days.length &&
+    value.days.every(day => hubWeekdays.includes(day))
+  );
+}
+
 function isHubSettings(value: unknown): boolean {
   if (!isRecord(value) || !isRecord(value.workHours)) {
     return false;
@@ -149,6 +210,8 @@ function isHubSettings(value: unknown): boolean {
 
   const workHours = value.workHours;
   return (
+    (value.inbox === undefined || isHubInboxSettings(value.inbox)) &&
+    (value.brief === undefined || isHubBrief(value.brief)) &&
     typeof value.isEnabled === 'boolean' &&
     typeof value.intervalMinutes === 'number' &&
     Number.isInteger(value.intervalMinutes) &&
@@ -214,7 +277,21 @@ export function readSlackSettings(config: AiHubConfig): SlackSettings {
 }
 
 export function readHubSettings(config: AiHubConfig): HubSettings {
-  return config.hub ?? defaultHubSettings;
+  return { ...(config.hub ?? defaultHubSettings), brief: config.hub?.brief ?? defaultHubBrief };
+}
+
+export function mergeConfigForSave(body: AiHubConfig, diskConfig: AiHubConfig): AiHubConfig {
+  const hub = body.hub === undefined ? diskConfig.hub : { ...body.hub, brief: body.hub.brief ?? diskConfig.hub?.brief };
+  return { ...body, slack: body.slack ?? diskConfig.slack, hub };
+}
+
+export function readHubInboxSettings(settings: HubSettings): HubInboxSettings {
+  return {
+    accountAlias: settings.inbox?.accountAlias ?? defaultHubInboxSettings.accountAlias,
+    addresses: settings.inbox?.addresses ?? defaultHubInboxSettings.addresses,
+    trackerSenders: settings.inbox?.trackerSenders ?? defaultHubInboxSettings.trackerSenders,
+    people: settings.inbox?.people ?? defaultHubInboxSettings.people,
+  };
 }
 
 let lastConfigReadKey: string | undefined;
@@ -276,10 +353,25 @@ export async function writeConfig(config: AiHubConfig): Promise<void> {
           intervalMinutes: config.hub.intervalMinutes,
           retentionDays: config.hub.retentionDays,
           workHours: { days: config.hub.workHours.days, start: config.hub.workHours.start, end: config.hub.workHours.end, timeZone: config.hub.workHours.timeZone },
+          inbox:
+            config.hub.inbox === undefined
+              ? undefined
+              : { accountAlias: config.hub.inbox.accountAlias, addresses: config.hub.inbox.addresses, trackerSenders: config.hub.inbox.trackerSenders, people: config.hub.inbox.people },
+          brief: config.hub.brief === undefined ? undefined : { isEnabled: config.hub.brief.isEnabled, time: config.hub.brief.time, days: config.hub.brief.days },
+        };
+  const hubLog =
+    hub === undefined
+      ? undefined
+      : {
+          ...hub,
+          inbox:
+            hub.inbox === undefined
+              ? undefined
+              : { accountAlias: hub.inbox.accountAlias, addressCount: hub.inbox.addresses?.length, trackerSenderCount: hub.inbox.trackerSenders?.length, peopleCount: hub.inbox.people?.length },
         };
   await writeFile(temporaryPath, JSON.stringify({ storyRoots: config.storyRoots, prices: config.prices, slack, hub }, null, 2));
   await rename(temporaryPath, configPath);
   cachedConfigRead = undefined;
   clearSharedStories();
-  diagnostics.log('config_write', { configPath, temporaryPath, storyRoots: config.storyRoots, priceModels: Object.keys(config.prices), slack, hub });
+  diagnostics.log('config_write', { configPath, temporaryPath, storyRoots: config.storyRoots, priceModels: Object.keys(config.prices), slack, hub: hubLog });
 }

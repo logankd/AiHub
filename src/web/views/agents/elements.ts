@@ -1,0 +1,9 @@
+export const tabsElement = document.querySelector<HTMLElement>('#tabs')!;
+export const agentsElement = document.querySelector<HTMLElement>('#agents')!;
+export const centreElement = document.querySelector<HTMLElement>('#centre')!;
+export const agentsResizerElement = document.querySelector<HTMLElement>('#agents-resizer')!;
+export const shellElement = document.querySelector<HTMLElement>('#shell')!;
+export const shellResizerElement = document.querySelector<HTMLElement>('#shell-resizer')!;
+export const shellToggleElement = document.querySelector<HTMLButtonElement>('#shell-toggle')!;
+export const storyStripElement = document.querySelector<HTMLElement>('#story-strip')!;
+export const lostChatsElement = document.querySelector<HTMLElement>('#lost-chats')!;

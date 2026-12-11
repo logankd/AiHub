@@ -64,6 +64,7 @@ let passChain: Promise<unknown> = Promise.resolve();
 let lastPassEndedAt = 0;
 let isSlackSending = false;
 let openViews: NotificationView[] = [];
+let latestOpenEvents: OpenEvent[] = [];
 
 function hashText(text: string): string {
   return sha256Hex(text).slice(0, hashCharacters);
@@ -146,7 +147,7 @@ async function sendSlackMessage(slackPlan: SlackPlan, target: string, storyById:
   const storyIds = [...new Set(slackPlan.eventsToSend.flatMap(event => (event.story === undefined ? [] : [event.story])))];
   let result: SlackSendResult;
   try {
-    result = await slackSender.send({ target, text });
+    result = await slackSender.send({ target, text, caller: 'notifier' });
   } catch (error) {
     result = { isSuccess: false, reasons: [`the sender could not run: ${String(error)}`] };
   }
@@ -216,6 +217,7 @@ async function runPassNow(commsStore: AgentCommsStore, sessionLostInputs: Sessio
   }
 
   const openEvents = listOpenEvents({ gates, chatRows, requests });
+  latestOpenEvents = openEvents;
   const sessionLostEvents = [...sessionLostByStory.values()];
   const nowIso = new Date().toISOString();
 
@@ -291,6 +293,10 @@ export async function runPassIfStale(commsStore: AgentCommsStore): Promise<void>
   if (Date.now() - lastPassEndedAt > staleGapMilliseconds) {
     await runPass(commsStore);
   }
+}
+
+export function listOpenEventsNow(): OpenEvent[] {
+  return latestOpenEvents;
 }
 
 export function listNotifications(): NotificationView[] {

@@ -45,9 +45,10 @@ interface SnapshotRecord {
   serverOutputPath: string;
   serverLogFolder: string;
   startedAt: string;
+  webMode: string;
 }
 
-const usage = 'Usage: node scripts/snapshot.ts start [--source <folder>] [--port <n>] [--story <id>] [--synthetic-home] [--no-diagnostics] [--summary-window-ms <n>] [--log-dir <path>] | stop <pid> [--remove]';
+const usage = 'Usage: node scripts/snapshot.ts start [--source <folder>] [--port <n>] [--story <id>] [--synthetic-home] [--no-diagnostics] [--summary-window-ms <n>] [--log-dir <path>] [--web dev|dist] | stop <pid> [--remove]';
 const livePort = 4317;
 const firstSnapshotPort = 4318;
 const lastSnapshotPort = 4399;
@@ -165,7 +166,12 @@ async function start(): Promise<void> {
   const isDiagnosticsEnabled = !process.argv.includes('--no-diagnostics');
   const summaryWindowText = readOption('--summary-window-ms');
   const logDirText = readOption('--log-dir');
-  log('snapshot_start_requested', { argv: process.argv.slice(2), sourceFolder, story, isSyntheticHome, isDiagnosticsEnabled, summaryWindowText: summaryWindowText ?? null, logDirText: logDirText ?? null });
+  const webMode = readOption('--web') ?? 'dev';
+  log('snapshot_start_requested', { argv: process.argv.slice(2), sourceFolder, story, isSyntheticHome, isDiagnosticsEnabled, summaryWindowText: summaryWindowText ?? null, logDirText: logDirText ?? null, webMode });
+
+  if (webMode !== 'dev' && webMode !== 'dist') {
+    fail(`--web ${webMode} is not dev or dist. ${usage}`);
+  }
 
   if (!storyIdPattern.test(story)) {
     fail(`--story "${story}" is not a story id (lower-case letters, digits and dashes, starting with a letter or digit, at most 64 characters).`);
@@ -249,7 +255,18 @@ async function start(): Promise<void> {
     log('snapshot_home_written', { homeFolder, sessionFile, transcriptPath: join(transcriptFolder, `${syntheticSessionId}.jsonl`), subagentsFolder: join(transcriptFolder, syntheticSessionId, 'subagents'), meaning: 'HOME and USERPROFILE point here; pid 4 is the Windows System process, so the session always counts as alive; add subagents/agent-<id>.meta.json and .jsonl files to fake subagent rows' });
   }
 
-  const childEnv: NodeJS.ProcessEnv = { ...process.env, AIHUB_PORT: String(port), AIHUB_CONFIG: configPath };
+  if (webMode === 'dist') {
+    const viteCliPath = join(realNodeModulesFolder, 'vite', 'bin', 'vite.js');
+    try {
+      execFileSync(process.execPath, [viteCliPath, 'build', join('src', 'web'), '--outDir', join('..', '..', 'dist', 'web'), '--emptyOutDir'], { cwd: codeFolder, encoding: 'utf8', stdio: 'pipe' });
+    } catch (error) {
+      fail('The web client build in the snapshot copy failed, so the snapshot was not started.', { codeFolder, viteCliPath, output: String((error as { stdout?: string; stderr?: string }).stdout ?? '') + String((error as { stderr?: string }).stderr ?? '') });
+    }
+
+    log('snapshot_web_built', { codeFolder, distFolder: join(codeFolder, 'dist', 'web') });
+  }
+
+  const childEnv: NodeJS.ProcessEnv = { ...process.env, AIHUB_PORT: String(port), AIHUB_CONFIG: configPath, AIHUB_WEB: webMode };
   if (isDiagnosticsEnabled) {
     childEnv.AIHUB_DIAGNOSTICS = '1';
   } else {
@@ -313,7 +330,7 @@ async function start(): Promise<void> {
     fail(`The snapshot process ${pid} is ${probe.status} right after the start.`, { probe, serverOutputTail: readOutputTail(serverOutputPath) });
   }
 
-  log('snapshot_process_started', { targetPid: pid, startTime: probe.startTime, command: [process.execPath, tsxCliPath, 'src/server/main.ts'], cwd: codeFolder, env: { AIHUB_PORT: String(port), AIHUB_CONFIG: configPath, AIHUB_DIAGNOSTICS: childEnv.AIHUB_DIAGNOSTICS, AIHUB_LOG_DIR: childEnv.AIHUB_LOG_DIR, AIHUB_SUMMARY_WINDOW_MS: childEnv.AIHUB_SUMMARY_WINDOW_MS, HOME: childEnv.HOME, USERPROFILE: childEnv.USERPROFILE }, serverOutputPath });
+  log('snapshot_process_started', { webMode, targetPid: pid, startTime: probe.startTime, command: [process.execPath, tsxCliPath, 'src/server/main.ts'], cwd: codeFolder, env: { AIHUB_PORT: String(port), AIHUB_CONFIG: configPath, AIHUB_WEB: webMode, AIHUB_DIAGNOSTICS: childEnv.AIHUB_DIAGNOSTICS, AIHUB_LOG_DIR: childEnv.AIHUB_LOG_DIR, AIHUB_SUMMARY_WINDOW_MS: childEnv.AIHUB_SUMMARY_WINDOW_MS, HOME: childEnv.HOME, USERPROFILE: childEnv.USERPROFILE }, serverOutputPath });
 
   const record: SnapshotRecord = {
     pid,
@@ -331,6 +348,7 @@ async function start(): Promise<void> {
     serverOutputPath,
     serverLogFolder: childEnv.AIHUB_LOG_DIR || join(codeFolder, 'logs'),
     startedAt: new Date().toISOString(),
+    webMode,
   };
   writeFileSync(recordPath(pid), JSON.stringify(record, null, 2));
   writeFileSync(join(folder, 'snapshot.json'), JSON.stringify(record, null, 2));

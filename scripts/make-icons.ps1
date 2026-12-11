@@ -1,5 +1,5 @@
 # Draws the AiHub app icon (a hub with five linked nodes on a blue-violet tile) at the sizes Chrome needs to install the app.
-param([string] $OutputFolder = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src/web/icons'))
+param([string] $OutputFolder = (Join-Path (Split-Path -Parent $PSScriptRoot) 'src/web/public/icons'))
 
 Add-Type -AssemblyName System.Drawing
 

@@ -509,6 +509,7 @@ export const claudeSource: SessionSource = {
         pid: sessionFile.pid,
         sessionId: sessionFile.sessionId,
         name,
+        peerName: typeof sessionFile.name === 'string' ? sessionFile.name : undefined,
         cwd: sessionFile.cwd,
         startedAt: sessionFile.startedAt,
         status: sessionFile.status,

@@ -1,3 +1,7 @@
+import { desktopNotificationsStorageKey } from './shared/storage.ts';
+import { navigate } from './shell/router.ts';
+import { openStoryTab } from './views/agents/actions.ts';
+
 export interface NotificationItem {
   key: string;
   kind: 'gate' | 'request' | 'session_lost';
@@ -8,7 +12,7 @@ export interface NotificationItem {
 }
 
 export interface FocusContext {
-  isShowingStories: boolean;
+  isAgentsViewActive: boolean;
   selectedSessionId: string | undefined;
 }
 
@@ -52,7 +56,12 @@ export async function fetchNotifications(): Promise<NotificationItem[] | undefin
   return body.notifications;
 }
 
-export function renderToasts(notifications: NotificationItem[], focusContext: FocusContext, openSession: (sessionId: string) => void): void {
+function openSession(sessionId: string): void {
+  navigate('agents');
+  void openStoryTab(sessionId);
+}
+
+export function renderToasts(notifications: NotificationItem[], focusContext: FocusContext): void {
   const isWindowFocused = document.hasFocus();
   const dismissedKeys = new Set(readKeyList(dismissedKeysStorageKey));
   const desktopNotifiedKeys = new Set(readKeyList(desktopNotifiedKeysStorageKey));
@@ -62,7 +71,7 @@ export function renderToasts(notifications: NotificationItem[], focusContext: Fo
       continue;
     }
 
-    const isInFocus = isWindowFocused && !focusContext.isShowingStories && focusContext.selectedSessionId === notification.sessionId;
+    const isInFocus = isWindowFocused && focusContext.isAgentsViewActive && focusContext.selectedSessionId === notification.sessionId;
     if (isInFocus) {
       addKey(dismissedKeysStorageKey, notification.key);
       addKey(desktopNotifiedKeysStorageKey, notification.key);
@@ -70,7 +79,7 @@ export function renderToasts(notifications: NotificationItem[], focusContext: Fo
     }
 
     toastNotifications.push(notification);
-    if (Notification.permission === 'granted' && !desktopNotifiedKeys.has(notification.key)) {
+    if (localStorage.getItem(desktopNotificationsStorageKey) !== 'false' && Notification.permission === 'granted' && !desktopNotifiedKeys.has(notification.key)) {
       addKey(desktopNotifiedKeysStorageKey, notification.key);
       const desktopNotification = new Notification(`AiHub · ${notification.story ?? noStoryLabel}`, { body: notification.text, tag: notification.key });
       desktopNotification.onclick = () => {

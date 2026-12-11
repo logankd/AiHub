@@ -69,6 +69,33 @@ test('connectorRun_StreamHasTitleAndBody_SavedProjectionHasNeither', async () =>
   assert.equal(savedStream.includes('tool_use_result'), false);
 });
 
+test('connectorRun_StreamHoldsPersistedOutputWrapper_ReturnsHookText', async () => {
+  process.env.AIHUB_FAKE_CLAUDE_FIXTURE = join(import.meta.dirname, 'fixtures', 'persisted-output-stream.jsonl');
+
+  const result = await connectorRun({ calls: sampleCalls, runId: 'sample-run-wrapper', executable: process.execPath, executableArgs: [fakeClaudePath] });
+
+  assert.deepEqual(result.missingCallIds, []);
+  assert.match(result.results.get('call-1') ?? '', /sample-event-1/);
+  assert.equal((result.results.get('call-1') ?? '').includes('persisted-output'), false);
+});
+
+test('connectorRun_AfterRun_RemovesRunFolder', async () => {
+  const savedTemp = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR };
+  const isolatedTemp = await mkdtemp(join(tmpdir(), 'aihub-connector-run-temp-'));
+  process.env.TEMP = isolatedTemp;
+  process.env.TMP = isolatedTemp;
+  process.env.TMPDIR = isolatedTemp;
+  try {
+    await connectorRun({ calls: sampleCalls, runId: 'sample-run-folder', executable: process.execPath, executableArgs: [fakeClaudePath] });
+
+    assert.deepEqual((await readdir(isolatedTemp)).filter(name => name.startsWith('aihub-connector-')), []);
+  } finally {
+    restoreEnv('TEMP', savedTemp.TEMP);
+    restoreEnv('TMP', savedTemp.TMP);
+    restoreEnv('TMPDIR', savedTemp.TMPDIR);
+  }
+});
+
 test('sweepStaleConnectorFolders_FolderOlderThanLease_RemovesIt', async () => {
   const staleFolder = await mkdtemp(join(tmpdir(), 'aihub-connector-'));
   const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000);

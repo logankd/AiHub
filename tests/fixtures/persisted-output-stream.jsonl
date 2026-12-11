@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","model":"sample-model","tools":[]}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sample_1","name":"mcp__claude_ai_Google_Calendar__list_events","input":{"timeZone":"UTC"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sample_1","content":"<persisted-output>Output too large. Full output saved to: sample-path/sample-output.txt\nPreview: {\"events\":[</persisted-output>"}]},"hook_tool_response":"{\"events\":[{\"id\":\"sample-event-1\",\"summary\":\"Synthetic Sample Title\"}]}"}
+{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":2,"total_cost_usd":0.012,"duration_ms":2000,"result":"done","permission_denials":[]}

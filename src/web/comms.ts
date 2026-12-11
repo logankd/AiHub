@@ -1,4 +1,5 @@
 import type { CommsItem, ProgressRecord, RequestView } from '../server/agentComms.ts';
+import { showAlert } from './shared/dialog.ts';
 
 export interface CommsData {
   items: CommsItem[];
@@ -70,7 +71,7 @@ async function answerRequest(storyId: string, requestId: string, decision: 'appr
   }
 
   const failure = (response.headers.get('content-type') ?? '').includes('application/json') ? (await response.json()).error : response.statusText;
-  alert(failure);
+  await showAlert(failure);
   return false;
 }
 

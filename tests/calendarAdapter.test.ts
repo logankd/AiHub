@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { calendarAdapter } from '../src/server/calendarAdapter.ts';
+import { useTempLogFolder } from './helpers/tempLogFolder.ts';
 
 const sampleTimeZone = 'Africa/Johannesburg';
 
@@ -40,4 +41,37 @@ test('toItems_ResultNotJson_ThrowsWithoutQuotingInput', () => {
     () => calendarAdapter.toItems('sample secret words that are not json', sampleTimeZone),
     error => error instanceof Error && error.message === 'not_json',
   );
+});
+
+test('toItems_WithPlannedCallContext_ReturnsReplaceWindowFromPinnedRange', () => {
+  const now = new Date('2026-12-14T08:00:00.000Z');
+  const call = calendarAdapter.planCalls(now, now, sampleTimeZone)[0];
+
+  const result = calendarAdapter.toItems(JSON.stringify({ events: [] }), sampleTimeZone, { call });
+
+  assert.deepEqual(result.replaceWindow, { source: 'calendar', fromTime: '2026-12-13T22:00:00.000Z', untilTime: '2026-12-21T22:00:00.000Z' });
+});
+
+test('planCalls_Now_EndsAtLocalMidnightEightDaysAhead', () => {
+  const now = new Date('2026-12-14T08:00:00.000Z');
+
+  const call = calendarAdapter.planCalls(now, now, sampleTimeZone)[0];
+
+  assert.equal(call.pinnedInput.startTime, '2026-12-14T00:00:00');
+  assert.equal(call.pinnedInput.endTime, '2026-12-22T00:00:00');
+});
+
+test('toItems_UpcomingEventWithoutTitle_SkipsItAndKeepsOthers', async () => {
+  const tempLogFolder = await useTempLogFolder('aihub-calendar-adapter-test-');
+  const rawResult = JSON.stringify({
+    events: [
+      { id: 'sample-untitled-1', start: { dateTime: '2026-12-14T10:00:00+02:00' }, end: { dateTime: '2026-12-14T11:00:00+02:00' } },
+      { id: 'sample-titled-1', summary: 'Sample meeting', start: { dateTime: '2026-12-14T12:00:00+02:00' }, end: { dateTime: '2026-12-14T13:00:00+02:00' } },
+    ],
+  });
+
+  const result = calendarAdapter.toItems(rawResult, sampleTimeZone);
+  await tempLogFolder.restore();
+
+  assert.deepEqual(result.items.map(item => item.externalId), ['sample-titled-1']);
 });

@@ -10,7 +10,13 @@ if (delayMilliseconds > 0) {
   await new Promise(resolve => setTimeout(resolve, delayMilliseconds));
 }
 
-const fixturePath = process.env.AIHUB_FAKE_CLAUDE_FIXTURE ?? join(import.meta.dirname, '..', 'fixtures', 'calendar-stream.jsonl');
+const allowedToolsIndex = args.indexOf('--allowedTools');
+const argumentsAfterAllowedTools = allowedToolsIndex === -1 ? [] : args.slice(allowedToolsIndex + 1);
+const nextFlagIndex = argumentsAfterAllowedTools.findIndex(argument => argument.startsWith('-'));
+const allowedToolNames = nextFlagIndex === -1 ? argumentsAfterAllowedTools : argumentsAfterAllowedTools.slice(0, nextFlagIndex);
+const fixturesByTool: Record<string, string> = JSON.parse(process.env.AIHUB_FAKE_CLAUDE_FIXTURES ?? '{}');
+const mappedToolName = allowedToolNames.find(toolName => fixturesByTool[toolName] !== undefined);
+const fixturePath = (mappedToolName === undefined ? undefined : fixturesByTool[mappedToolName]) ?? process.env.AIHUB_FAKE_CLAUDE_FIXTURE ?? join(import.meta.dirname, '..', 'fixtures', 'calendar-stream.jsonl');
 
 function runHook(eventName: string, input: Record<string, unknown>): { exitCode: number | null; output: Record<string, any> } {
   const command: string = settings.hooks[eventName][0].hooks[0].command;
@@ -23,6 +29,7 @@ function emit(message: object): void {
 }
 
 const toolNamesById = new Map<string, string>();
+const toolInputsById = new Map<string, unknown>();
 const deniedToolUseIds = new Set<string>();
 const permissionDenials: { tool_name: string }[] = [];
 let isStopped = false;
@@ -40,7 +47,8 @@ for (const message of fixtureMessages.filter(fixtureMessage => fixtureMessage.ty
   if (message.type === 'assistant') {
     for (const block of content.filter(contentBlock => contentBlock.type === 'tool_use')) {
       toolNamesById.set(block.id, block.name);
-      const preResult = runHook('PreToolUse', { tool_name: block.name, tool_input: block.input });
+      toolInputsById.set(block.id, block.input);
+      const preResult = runHook('PreToolUse', { tool_name: block.name, tool_use_id: block.id, tool_input: block.input });
       if (preResult.exitCode === 2 || preResult.output.hookSpecificOutput?.permissionDecision === 'deny') {
         deniedToolUseIds.add(block.id);
         permissionDenials.push({ tool_name: block.name });
@@ -51,7 +59,12 @@ for (const message of fixtureMessages.filter(fixtureMessage => fixtureMessage.ty
 
   if (message.type === 'user') {
     for (const block of content.filter(contentBlock => contentBlock.type === 'tool_result' && !deniedToolUseIds.has(contentBlock.tool_use_id))) {
-      const postResult = runHook('PostToolUse', { tool_name: toolNamesById.get(block.tool_use_id), tool_response: block.content });
+      const postResult = runHook('PostToolUse', {
+        tool_name: toolNamesById.get(block.tool_use_id),
+        tool_use_id: block.tool_use_id,
+        tool_input: toolInputsById.get(block.tool_use_id),
+        tool_response: message.hook_tool_response ?? block.content,
+      });
       if (postResult.output.continue === false) {
         isStopped = true;
       }

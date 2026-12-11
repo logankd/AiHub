@@ -1,16 +1,21 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import * as diagnostics from './diagnostics.ts';
 import { buildSessionStartWaitHook, headlessBaseArgs, runHeadlessClaude, toShellPath } from './headlessRun.ts';
 import { redactSecrets } from './redact.ts';
 import { slackSendToolName } from './slackSendHook.ts';
 import { claudeExecutablePath } from './sources/claudeSource.ts';
+import { readToolResultText } from './toolResultText.ts';
 
 export interface SlackSendExpectation {
   target: string;
   text: string;
+}
+
+export interface SlackSendRequest extends SlackSendExpectation {
+  caller: string;
 }
 
 export interface SlackSendResult {
@@ -50,7 +55,7 @@ export function buildSlackSenderPrompt(): string {
 }
 
 function readSentIds(content: unknown): { channelId?: string; messageTs?: string } {
-  const text = typeof content === 'string' ? content : Array.isArray(content) ? content.map((block: Record<string, any>) => String(block.text ?? '')).join('') : '';
+  const text = readToolResultText(content);
   try {
     const parsed = JSON.parse(text);
     return { channelId: parsed.message_context?.channel_id, messageTs: parsed.message_context?.message_ts };
@@ -205,7 +210,16 @@ async function runSenderOnce(expectation: SlackSendExpectation, sendId: string, 
   }
 }
 
-export async function send(expectation: SlackSendExpectation): Promise<SlackSendResult> {
+export async function send(request: SlackSendRequest): Promise<SlackSendResult> {
+  const expectation = { target: request.target, text: request.text };
+  const fakeSendPath = process.env.AIHUB_SLACK_FAKE_SEND;
+  if (fakeSendPath !== undefined) {
+    mkdirSync(dirname(fakeSendPath), { recursive: true });
+    appendFileSync(fakeSendPath, `${JSON.stringify({ target: request.target, text: request.text, at: new Date().toISOString(), caller: request.caller })}\n`);
+    diagnostics.warn('slack_sender_stubbed', { fakeSendPath, caller: request.caller, target: request.target, textCharacters: request.text.length, action: 'the line was appended to the file and no Slack message was sent' });
+    return { isSuccess: true, reasons: [] };
+  }
+
   const sendId = randomUUID();
   let result = await runSenderOnce(expectation, sendId, 1);
   for (let attempt = 2; attempt <= maximumSenderAttempts && !result.isSuccess && result.sendToolUseCount === 0; attempt++) {

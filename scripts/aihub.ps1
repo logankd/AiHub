@@ -100,11 +100,28 @@ function Stop-AiHub {
     return $true
 }
 
+function Build-WebClient {
+    Write-LauncherLog 'Building the web client: npm run build.'
+    Push-Location $repoFolder
+    try {
+        $buildOutput = (npm run build 2>&1 | Out-String)
+        $buildExitCode = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+
+    Write-LauncherLog "npm run build finished with exit code $buildExitCode. Output:$([Environment]::NewLine)$buildOutput"
+    if ($buildExitCode -ne 0) {
+        throw "npm run build failed with exit code $buildExitCode; see '$launcherLogPath'. The running AiHub, if any, was left alone."
+    }
+}
+
 $parentProcessId = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId
 $parentProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $parentProcessId"
 Write-LauncherLog "Launcher started: command '$Command', port $port, repo '$repoFolder', NoBrowser $NoBrowser, Diagnostics $Diagnostics, parent process '$($parentProcess.Name)' (pid $parentProcessId), log '$launcherLogPath'."
 
 $restartTimer = $null
+$isWebBuilt = $false
 if ($Command -eq 'stop') {
     Stop-AiHub | Out-Null
     return
@@ -112,6 +129,8 @@ if ($Command -eq 'stop') {
 
 if ($Command -eq 'restart') {
     $restartTimer = [Diagnostics.Stopwatch]::StartNew()
+    Build-WebClient
+    $isWebBuilt = $true
     if (-not (Stop-AiHub)) {
         Write-LauncherLog 'Restart cancelled; AiHub keeps running.'
         return
@@ -141,6 +160,11 @@ if (-not $isRunning) {
         npm install
         Pop-Location
         Write-LauncherLog "npm install finished with exit code $LASTEXITCODE."
+    }
+
+    if (-not $isWebBuilt) {
+        Build-WebClient
+        $isWebBuilt = $true
     }
 
     $previousDiagnostics = $env:AIHUB_DIAGNOSTICS

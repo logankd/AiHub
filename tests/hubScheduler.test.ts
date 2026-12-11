@@ -33,7 +33,7 @@ function buildScheduler(port: number, name: string, now: Date) {
     },
     whenIdle: async () => undefined,
   } satisfies HubRefresh;
-  startHubScheduler({
+  const scheduler = startHubScheduler({
     port,
     store,
     hubRefresh,
@@ -44,7 +44,7 @@ function buildScheduler(port: number, name: string, now: Date) {
     },
     now: () => now,
   });
-  return { store, triggers, intervals };
+  return { store, triggers, intervals, scheduler };
 }
 
 function waitForStartupTick(): Promise<void> {
@@ -77,5 +77,40 @@ test('startHubScheduler_OtherPort_StartsNoFetchTimer', async () => {
 
   assert.deepEqual(intervals, [60000]);
   assert.deepEqual(triggers, []);
+  store.close();
+});
+
+test('tick_OtherPortWithExpiredSnooze_WakesItemToNew', async () => {
+  const { store, scheduler } = buildScheduler(4999, 'port-other-snooze', insideWorkHours);
+  await waitForStartupTick();
+  store.upsertItems([
+    { source: 'gmail:d2d', externalId: 'due', title: 'Due thread', kind: 'ask', fetchedAt: '2026-12-14T07:00:00.000Z' },
+    { source: 'gmail:d2d', externalId: 'later', title: 'Later thread', kind: 'ask', fetchedAt: '2026-12-14T07:00:00.000Z' },
+  ]);
+  store.patchItem('gmail:d2d', 'due', { state: 'snoozed', snoozeUntil: '2026-12-14T08:00:00.000Z' });
+  store.patchItem('gmail:d2d', 'later', { state: 'snoozed', snoozeUntil: '2026-12-15T08:00:00.000Z' });
+
+  await scheduler.tick();
+
+  assert.equal(store.readItem('gmail:d2d', 'due')?.state, 'new');
+  assert.equal(store.readItem('gmail:d2d', 'due')?.snoozeUntil, null);
+  assert.equal(store.readItem('gmail:d2d', 'later')?.state, 'snoozed');
+  store.close();
+});
+
+test('tick_ExpiredCalendarItem_IsDeleted', async () => {
+  const { store, scheduler } = buildScheduler(4999, 'port-other-expired', insideWorkHours);
+  await waitForStartupTick();
+  store.upsertItems([
+    { source: 'calendar', externalId: 'old-event', title: 'Old event', kind: 'event', time: '2026-10-01T08:00:00.000Z', fetchedAt: '2026-12-14T07:00:00.000Z' },
+    { source: 'calendar', externalId: 'recent-event', title: 'Recent event', kind: 'event', time: '2026-12-13T08:00:00.000Z', fetchedAt: '2026-12-14T07:00:00.000Z' },
+    { source: 'gmail:d2d', externalId: 'old-thread', title: 'Old thread', kind: 'ask', time: '2026-10-01T08:00:00.000Z', fetchedAt: '2026-12-14T07:00:00.000Z' },
+  ]);
+
+  await scheduler.tick();
+
+  assert.equal(store.readItem('calendar', 'old-event'), undefined);
+  assert.equal(store.readItem('calendar', 'recent-event')?.title, 'Recent event');
+  assert.equal(store.readItem('gmail:d2d', 'old-thread')?.title, 'Old thread');
   store.close();
 });

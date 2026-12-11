@@ -1,0 +1,8 @@
+{"type":"system","subtype":"init","model":"sample-model","tools":[]}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sample_1","name":"mcp__claude_ai_Google_Calendar__list_events","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sample_1","content":"{\"events\":[]}"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sample_2","name":"mcp__claude_ai_Google_Calendar__list_events","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sample_2","content":"{\"events\":[{\"id\":\"past-event-1\",\"summary\":\"Synthetic Planning Review\",\"start\":{\"dateTime\":\"2026-12-10T10:00:00+02:00\"},\"end\":{\"dateTime\":\"2026-12-10T11:00:00+02:00\"},\"attachments\":[{\"title\":\"Notes by Gemini\",\"fileUrl\":\"https://docs.google.com/document/d/sample-doc-1/edit?usp=meet_tnfm_calendar\"}]}]}"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sample_3","name":"mcp__claude_ai_Google_Drive__search_files","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sample_3","content":"{\"files\":[{\"id\":\"sample-doc-1\",\"title\":\"Synthetic Planning Review - 2026/12/10 10:00 SAST - Notes by Gemini\",\"mimeType\":\"application/vnd.google-apps.document\",\"modifiedTime\":\"2026-12-10T11:30:00.000Z\"}]}"}]}}
+{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":4,"total_cost_usd":0.03,"duration_ms":4000,"result":"done","permission_denials":[]}
