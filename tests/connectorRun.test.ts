@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readdir, readFile, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, test } from 'node:test';
+import { connectorRun, sweepStaleConnectorFolders } from '../src/server/connectorRun.ts';
+import { useTempLogFolder } from './helpers/tempLogFolder.ts';
+import type { TempLogFolder } from './helpers/tempLogFolder.ts';
+
+const calendarTool = 'mcp__claude_ai_Google_Calendar__list_events';
+const fakeClaudePath = join(import.meta.dirname, 'helpers', 'fakeClaude.ts');
+const sampleCalls = [{ callId: 'call-1', source: 'sample', tool: calendarTool, pinnedInput: { timeZone: 'UTC' } }];
+const syntheticTitle = 'Synthetic Sample Title';
+
+let tempLogFolder: TempLogFolder;
+let logFolder: string;
+let savedFixture: string | undefined;
+
+beforeEach(async () => {
+  tempLogFolder = await useTempLogFolder('aihub-connector-run-test-');
+  logFolder = tempLogFolder.path;
+  savedFixture = process.env.AIHUB_FAKE_CLAUDE_FIXTURE;
+});
+
+afterEach(async () => {
+  restoreEnv('AIHUB_FAKE_CLAUDE_FIXTURE', savedFixture);
+  await tempLogFolder.restore();
+});
+
+function restoreEnv(name: string, value: string | undefined): void {
+  if (value === undefined) {
+    delete process.env[name];
+  } else {
+    process.env[name] = value;
+  }
+}
+
+test('connectorRun_FakeClaudeReplaysOneCall_ReturnsRawResultAndCost', async () => {
+  const result = await connectorRun({ calls: sampleCalls, runId: 'sample-run-one', executable: process.execPath, executableArgs: [fakeClaudePath] });
+
+  assert.equal(result.attempts, 1);
+  assert.deepEqual(result.missingCallIds, []);
+  assert.equal(result.costUsd, 0.012);
+  assert.equal(result.terminalReason, 'hook_stopped');
+  assert.match(result.results.get('call-1') ?? '', /sample-event-1/);
+});
+
+test('connectorRun_FakeClaudeNeverCalls_RetriesOnceAndReportsMissing', async () => {
+  const fixturePath = join(logFolder, 'no-call-stream.jsonl');
+  await writeFile(fixturePath, `${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, terminal_reason: 'completed', total_cost_usd: 0.001 })}\n`);
+  process.env.AIHUB_FAKE_CLAUDE_FIXTURE = fixturePath;
+
+  const result = await connectorRun({ calls: sampleCalls, runId: 'sample-run-two', executable: process.execPath, executableArgs: [fakeClaudePath] });
+
+  assert.equal(result.attempts, 2);
+  assert.deepEqual(result.missingCallIds, ['call-1']);
+  assert.deepEqual(result.failures, [{ callId: 'call-1', failure: 'hook_missing' }]);
+});
+
+test('connectorRun_StreamHasTitleAndBody_SavedProjectionHasNeither', async () => {
+  await connectorRun({ calls: sampleCalls, runId: 'sample-run-three', executable: process.execPath, executableArgs: [fakeClaudePath] });
+
+  const streamNames = (await readdir(logFolder)).filter(name => name.startsWith('connector-run-'));
+  assert.equal(streamNames.length, 1);
+  const savedStream = await readFile(join(logFolder, streamNames[0]), 'utf8');
+  assert.equal(savedStream.includes(syntheticTitle), false);
+  assert.equal(savedStream.includes('sample-event-1'), false);
+  assert.equal(savedStream.includes('tool_use_result'), false);
+});
+
+test('sweepStaleConnectorFolders_FolderOlderThanLease_RemovesIt', async () => {
+  const staleFolder = await mkdtemp(join(tmpdir(), 'aihub-connector-'));
+  const oldTime = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  await utimes(staleFolder, oldTime, oldTime);
+
+  sweepStaleConnectorFolders(new Date(), 60 * 60 * 1000);
+
+  assert.equal(existsSync(staleFolder), false);
+});

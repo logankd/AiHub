@@ -6,7 +6,7 @@ const codeFolder = join(import.meta.dirname, '..', '..');
 const keepDays = 7;
 const millisecondsPerDay = 24 * 60 * 60 * 1000;
 const maxDetailBytes = 50 * 1024 * 1024;
-const dayLogPattern = /^(?:server-(\d{4}-\d{2}-\d{2})\.log|slack-sender-(\d{4}-\d{2}-\d{2})-[A-Za-z0-9-]+\.jsonl)$/;
+const dayLogPattern = /^(?:server-(\d{4}-\d{2}-\d{2})\.log|slack-sender-(\d{4}-\d{2}-\d{2})-[A-Za-z0-9-]+\.jsonl|connector-run-(\d{4}-\d{2}-\d{2})-[A-Za-z0-9-]+\.jsonl)$/;
 const lagCheckMilliseconds = 1000;
 const lagWarningMilliseconds = 2000;
 // The watchdog runs on its own thread, so it can write while the main thread is stuck. The lag check above
@@ -124,7 +124,7 @@ export function pruneOldLogs(folder: string, now: Date): void {
       continue;
     }
 
-    const dayStart = Date.parse(`${dayMatch[1] ?? dayMatch[2]}T00:00:00Z`);
+    const dayStart = Date.parse(`${dayMatch[1] ?? dayMatch[2] ?? dayMatch[3]}T00:00:00Z`);
     if (now.getTime() - dayStart > keepDays * millisecondsPerDay) {
       unlinkSync(join(folder, name));
       prunedNames.push(name);

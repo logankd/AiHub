@@ -20,10 +20,25 @@ export interface SlackSettings {
   delaySeconds: number;
 }
 
+export interface HubWorkHours {
+  days: string[];
+  start: string;
+  end: string;
+  timeZone: string;
+}
+
+export interface HubSettings {
+  isEnabled: boolean;
+  intervalMinutes: number;
+  retentionDays: number;
+  workHours: HubWorkHours;
+}
+
 export interface AiHubConfig {
   storyRoots: string[];
   prices: Record<string, ModelPrice>;
   slack?: SlackSettings;
+  hub?: HubSettings;
 }
 
 export interface ConfigReadResult {
@@ -38,6 +53,16 @@ const reservedModelIds = ['__proto__', 'constructor', 'prototype'];
 const slackTargetPattern = /^[UCD][A-Z0-9]{6,}$/;
 const maximumSlackDelaySeconds = 3600;
 const defaultSlackSettings: SlackSettings = { isEnabled: false, target: 'U0C5CEC1H1C', delaySeconds: 120 };
+
+const hubWeekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const hubTimePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+export const defaultHubSettings: HubSettings = {
+  isEnabled: false,
+  intervalMinutes: 20,
+  retentionDays: 30,
+  workHours: { days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], start: '10:00', end: '22:30', timeZone: 'Africa/Johannesburg' },
+};
 
 export const configPath = process.env.AIHUB_CONFIG ?? join(import.meta.dirname, '..', '..', 'aihub.config.json');
 const isExplicitConfig = process.env.AIHUB_CONFIG !== undefined;
@@ -104,6 +129,48 @@ function isStoryRoot(value: unknown): boolean {
   );
 }
 
+function isTimeZone(value: unknown): boolean {
+  if (typeof value !== 'string') {
+    return false;
+  }
+
+  try {
+    new Intl.DateTimeFormat('en-GB', { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isHubSettings(value: unknown): boolean {
+  if (!isRecord(value) || !isRecord(value.workHours)) {
+    return false;
+  }
+
+  const workHours = value.workHours;
+  return (
+    typeof value.isEnabled === 'boolean' &&
+    typeof value.intervalMinutes === 'number' &&
+    Number.isInteger(value.intervalMinutes) &&
+    value.intervalMinutes >= 5 &&
+    value.intervalMinutes <= 720 &&
+    typeof value.retentionDays === 'number' &&
+    Number.isInteger(value.retentionDays) &&
+    value.retentionDays >= 1 &&
+    value.retentionDays <= 365 &&
+    Array.isArray(workHours.days) &&
+    workHours.days.length > 0 &&
+    new Set(workHours.days).size === workHours.days.length &&
+    workHours.days.every(day => hubWeekdays.includes(day)) &&
+    typeof workHours.start === 'string' &&
+    hubTimePattern.test(workHours.start) &&
+    typeof workHours.end === 'string' &&
+    hubTimePattern.test(workHours.end) &&
+    workHours.start < workHours.end &&
+    isTimeZone(workHours.timeZone)
+  );
+}
+
 export function isConfig(value: unknown): value is AiHubConfig {
   if (!isRecord(value) || !Array.isArray(value.storyRoots) || !isRecord(value.prices)) {
     return false;
@@ -133,6 +200,10 @@ export function isConfig(value: unknown): value is AiHubConfig {
     }
   }
 
+  if (value.hub !== undefined && !isHubSettings(value.hub)) {
+    return false;
+  }
+
   return Object.values(value.prices).every(
     price => isRecord(price) && priceFields.every(field => typeof price[field] === 'number' && Number.isFinite(price[field]) && price[field] >= 0),
   );
@@ -140,6 +211,10 @@ export function isConfig(value: unknown): value is AiHubConfig {
 
 export function readSlackSettings(config: AiHubConfig): SlackSettings {
   return config.slack ?? defaultSlackSettings;
+}
+
+export function readHubSettings(config: AiHubConfig): HubSettings {
+  return config.hub ?? defaultHubSettings;
 }
 
 let lastConfigReadKey: string | undefined;
@@ -193,9 +268,18 @@ export async function readConfig(): Promise<ConfigReadResult> {
 export async function writeConfig(config: AiHubConfig): Promise<void> {
   const temporaryPath = `${configPath}.${randomUUID()}.tmp`;
   const slack = config.slack === undefined ? undefined : { isEnabled: config.slack.isEnabled, target: config.slack.target, delaySeconds: config.slack.delaySeconds };
-  await writeFile(temporaryPath, JSON.stringify({ storyRoots: config.storyRoots, prices: config.prices, slack }, null, 2));
+  const hub =
+    config.hub === undefined
+      ? undefined
+      : {
+          isEnabled: config.hub.isEnabled,
+          intervalMinutes: config.hub.intervalMinutes,
+          retentionDays: config.hub.retentionDays,
+          workHours: { days: config.hub.workHours.days, start: config.hub.workHours.start, end: config.hub.workHours.end, timeZone: config.hub.workHours.timeZone },
+        };
+  await writeFile(temporaryPath, JSON.stringify({ storyRoots: config.storyRoots, prices: config.prices, slack, hub }, null, 2));
   await rename(temporaryPath, configPath);
   cachedConfigRead = undefined;
   clearSharedStories();
-  diagnostics.log('config_write', { configPath, temporaryPath, storyRoots: config.storyRoots, priceModels: Object.keys(config.prices), slack });
+  diagnostics.log('config_write', { configPath, temporaryPath, storyRoots: config.storyRoots, priceModels: Object.keys(config.prices), slack, hub });
 }
