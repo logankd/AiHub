@@ -3,6 +3,7 @@ import * as diagnostics from './diagnostics.ts';
 import type { HubRefresh } from './hubRefresh.ts';
 import { meetingSources, minimumMeetingRetentionDays } from './hubStore.ts';
 import type { HubStore } from './hubStore.ts';
+import { slackSourcePrefix } from './slackAdapter.ts';
 import { isRefreshDue } from './workHours.ts';
 
 export const timerPort = 4317;
@@ -40,6 +41,14 @@ export function startHubScheduler(options: HubSchedulerOptions): HubScheduler {
     const deletedCount = options.store.deleteExpiredItems(tickAt, meetingRetentionDays, meetingSources);
     if (deletedCount > 0) {
       diagnostics.log('hub_items_deleted_expired', { deletedCount, sources: meetingSources, retentionDays: meetingRetentionDays });
+    }
+
+    const slackSources = options.hubRefresh.sourceNames.filter(sourceName => sourceName.startsWith(slackSourcePrefix));
+    if (slackSources.length > 0) {
+      const deletedSlackCount = options.store.deleteExpiredItems(tickAt, settings.retentionDays, slackSources);
+      if (deletedSlackCount > 0) {
+        diagnostics.log('hub_items_deleted_expired', { deletedCount: deletedSlackCount, sources: slackSources, retentionDays: settings.retentionDays });
+      }
     }
 
     const wokenCount = options.store.wakeSnoozedItems(tickAt);

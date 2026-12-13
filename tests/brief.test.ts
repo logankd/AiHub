@@ -13,7 +13,7 @@ const emptySummary: TodaySummary = {
   openGates: [],
   runningStories: [],
   yesterdaySpend: { dayText: '2026-12-10', label: 'agent spend', costUsd: 0, agentCount: 0 },
-  newAsks: { items: [], note: 'New asks arrive with Inbox and Slack' },
+  newAsks: [],
 };
 
 test('buildBriefText_AllSlotsFilled_ListsSlotsInOrder', () => {
@@ -49,4 +49,32 @@ test('buildBriefText_EverySlotEmpty_SaysNothingIsWaiting', () => {
   assert.match(lines[0], /^AiHub brief, .*2026$/);
   assert.equal(lines[1], 'Nothing is waiting.');
   assert.equal(lines.length, 2);
+});
+
+test('buildBriefText_TwoAsksWaiting_AddsLineWithNames', () => {
+  const summary: TodaySummary = {
+    ...emptySummary,
+    openGates: [{ kind: 'gate', story: 'sample-story', sessionId: 'sample-session', text: '3 plan approval' }],
+    newAsks: [
+      {
+        source: 'slack:sample',
+        count: 2,
+        items: [
+          { title: 'Sample older', sender: 'Sample <Person>', time: '2026-12-11T06:00:00Z', url: null },
+          { title: 'Sample newer', sender: 'Sample Other', time: '2026-12-11T07:00:00Z', url: null },
+        ],
+      },
+    ],
+  };
+
+  const lines = buildBriefText(summary, now, timeZone).split('\n');
+
+  assert.match(lines[1], /^Open gates/);
+  assert.equal(lines[2], '2 asks waiting: Sample Other, Sample &lt;Person&gt;');
+});
+
+test('buildBriefText_NoAsks_HasNoAsksLine', () => {
+  const brief = buildBriefText(emptySummary, now, timeZone);
+
+  assert.doesNotMatch(brief, /waiting:/);
 });

@@ -21,12 +21,12 @@ after(async () => {
   await tempLogFolder.restore();
 });
 
-function buildScheduler(port: number, name: string, now: Date) {
+function buildScheduler(port: number, name: string, now: Date, sourceNames: string[] = ['calendar']) {
   const store = openHubStore(join(tempLogFolder.path, `${name}.sqlite`), { isPidAlive: () => true });
   const triggers: string[] = [];
   const intervals: number[] = [];
   const hubRefresh = {
-    sourceNames: ['calendar'],
+    sourceNames,
     refresh: request => {
       triggers.push(request.trigger);
       return { runId: 'sample-run', isJoined: false, sources: ['calendar'] };
@@ -112,5 +112,20 @@ test('tick_ExpiredCalendarItem_IsDeleted', async () => {
   assert.equal(store.readItem('calendar', 'old-event'), undefined);
   assert.equal(store.readItem('calendar', 'recent-event')?.title, 'Recent event');
   assert.equal(store.readItem('gmail:d2d', 'old-thread')?.title, 'Old thread');
+  store.close();
+});
+
+test('tick_ExpiredSlackItem_IsDeleted', async () => {
+  const { store, scheduler } = buildScheduler(4999, 'port-other-expired-slack', insideWorkHours, ['calendar', 'slack:sample']);
+  await waitForStartupTick();
+  store.upsertItems([
+    { source: 'slack:sample', externalId: 'C0SAMPLE01:1790841600.000100', title: 'Old message', kind: 'fyi', time: '2026-10-01T08:00:00.000Z', fetchedAt: '2026-12-14T07:00:00.000Z' },
+    { source: 'slack:sample', externalId: 'C0SAMPLE01:1797231600.000100', title: 'Recent message', kind: 'fyi', time: '2026-12-13T08:00:00.000Z', fetchedAt: '2026-12-14T07:00:00.000Z' },
+  ]);
+
+  await scheduler.tick();
+
+  assert.equal(store.readItem('slack:sample', 'C0SAMPLE01:1790841600.000100'), undefined);
+  assert.equal(store.readItem('slack:sample', 'C0SAMPLE01:1797231600.000100')?.title, 'Recent message');
   store.close();
 });

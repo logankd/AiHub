@@ -1,6 +1,5 @@
 import type { HubSettings } from './config.ts';
 import type { ConnectorPlanCall } from './connectorHook.ts';
-import type { ConnectorRunResult } from './connectorRun.ts';
 import type { HubStore, ReplaceWindow } from './hubStore.ts';
 
 export type RawResult = string;
@@ -19,10 +18,17 @@ export interface HubItem {
   details?: Record<string, unknown>;
 }
 
+export interface ResumeRange {
+  after: string;
+  before: string;
+  failCount?: number;
+}
+
 export interface ToItemsResult {
   items: HubItem[];
   hasNextPage: boolean;
   replaceWindow?: ReplaceWindow;
+  resumeRange?: ResumeRange;
 }
 
 export interface ToItemsContext {
@@ -38,15 +44,8 @@ interface FollowUpContext {
   listItems: HubStore['listItems'];
 }
 
-export interface FetchContext {
-  now: Date;
-  timeZone: string;
-  runConnector: (calls: ConnectorPlanCall[]) => Promise<ConnectorRunResult>;
-}
-
 export interface SourceAdapter {
   source: string;
-  fetchSince(since: Date, context: FetchContext): Promise<RawResult[]>;
   toItems(rawResult: RawResult, timeZone: string, context?: ToItemsContext): ToItemsResult;
 }
 
@@ -74,10 +73,5 @@ export function createConnectorAdapter(definition: ConnectorAdapterDefinition): 
     toFollowUpFailureItem: definition.toFollowUpFailureItem,
     planCalls: definition.planCalls,
     toItems: definition.toItems,
-    async fetchSince(since, context) {
-      const calls = definition.planCalls(since, context.now, context.timeZone);
-      const run = await context.runConnector(calls);
-      return calls.flatMap(call => run.results.get(call.callId) ?? []);
-    },
   };
 }

@@ -39,7 +39,14 @@ export interface HubSettings {
   retentionDays: number;
   workHours: HubWorkHours;
   inbox?: Partial<HubInboxSettings>;
+  slack?: Partial<HubSlackSettings>;
   brief?: HubBrief;
+}
+
+export interface HubSlackSettings {
+  workspaceAlias: string;
+  userId: string;
+  channels: string[];
 }
 
 export interface HubInboxSettings {
@@ -89,6 +96,16 @@ const defaultHubInboxSettings: HubInboxSettings = {
   addresses: [],
   trackerSenders: ['azuredevops@microsoft.com'],
   people: [],
+};
+
+const hubSlackUserIdPattern = /^[UW][A-Z0-9]{6,}$/;
+const hubSlackChannelPattern = /^[a-z0-9][a-z0-9._-]{0,79}$/;
+const maximumHubSlackChannels = 10;
+
+export const defaultHubSlackSettings: HubSlackSettings = {
+  workspaceAlias: 'd2d',
+  userId: 'U0C5CEC1H1C',
+  channels: ['mcg-internal-discussion', 'digital2dna_mcg_collaboration'],
 };
 
 export const configPath = process.env.AIHUB_CONFIG ?? join(import.meta.dirname, '..', '..', 'aihub.config.json');
@@ -190,6 +207,22 @@ function isHubInboxSettings(value: unknown): boolean {
   );
 }
 
+function isHubSlackSettings(value: unknown): boolean {
+  if (!isRecord(value)) {
+    return false;
+  }
+
+  return (
+    (value.workspaceAlias === undefined || (typeof value.workspaceAlias === 'string' && hubInboxAliasPattern.test(value.workspaceAlias))) &&
+    (value.userId === undefined || (typeof value.userId === 'string' && hubSlackUserIdPattern.test(value.userId))) &&
+    (value.channels === undefined ||
+      (Array.isArray(value.channels) &&
+        value.channels.length <= maximumHubSlackChannels &&
+        new Set(value.channels).size === value.channels.length &&
+        value.channels.every(channelName => typeof channelName === 'string' && hubSlackChannelPattern.test(channelName))))
+  );
+}
+
 function isHubBrief(value: unknown): boolean {
   return (
     isRecord(value) &&
@@ -211,6 +244,7 @@ function isHubSettings(value: unknown): boolean {
   const workHours = value.workHours;
   return (
     (value.inbox === undefined || isHubInboxSettings(value.inbox)) &&
+    (value.slack === undefined || isHubSlackSettings(value.slack)) &&
     (value.brief === undefined || isHubBrief(value.brief)) &&
     typeof value.isEnabled === 'boolean' &&
     typeof value.intervalMinutes === 'number' &&
@@ -277,11 +311,12 @@ export function readSlackSettings(config: AiHubConfig): SlackSettings {
 }
 
 export function readHubSettings(config: AiHubConfig): HubSettings {
-  return { ...(config.hub ?? defaultHubSettings), brief: config.hub?.brief ?? defaultHubBrief };
+  const hub = config.hub ?? defaultHubSettings;
+  return { ...hub, brief: config.hub?.brief ?? defaultHubBrief, slack: readHubSlackSettings(hub) };
 }
 
 export function mergeConfigForSave(body: AiHubConfig, diskConfig: AiHubConfig): AiHubConfig {
-  const hub = body.hub === undefined ? diskConfig.hub : { ...body.hub, brief: body.hub.brief ?? diskConfig.hub?.brief };
+  const hub = body.hub === undefined ? diskConfig.hub : { ...body.hub, brief: body.hub.brief ?? diskConfig.hub?.brief, slack: body.hub.slack ?? diskConfig.hub?.slack };
   return { ...body, slack: body.slack ?? diskConfig.slack, hub };
 }
 
@@ -291,6 +326,14 @@ export function readHubInboxSettings(settings: HubSettings): HubInboxSettings {
     addresses: settings.inbox?.addresses ?? defaultHubInboxSettings.addresses,
     trackerSenders: settings.inbox?.trackerSenders ?? defaultHubInboxSettings.trackerSenders,
     people: settings.inbox?.people ?? defaultHubInboxSettings.people,
+  };
+}
+
+export function readHubSlackSettings(settings: HubSettings): HubSlackSettings {
+  return {
+    workspaceAlias: settings.slack?.workspaceAlias ?? defaultHubSlackSettings.workspaceAlias,
+    userId: settings.slack?.userId ?? defaultHubSlackSettings.userId,
+    channels: settings.slack?.channels ?? [...defaultHubSlackSettings.channels],
   };
 }
 
@@ -357,6 +400,10 @@ export async function writeConfig(config: AiHubConfig): Promise<void> {
             config.hub.inbox === undefined
               ? undefined
               : { accountAlias: config.hub.inbox.accountAlias, addresses: config.hub.inbox.addresses, trackerSenders: config.hub.inbox.trackerSenders, people: config.hub.inbox.people },
+          slack:
+            config.hub.slack === undefined
+              ? undefined
+              : { workspaceAlias: config.hub.slack.workspaceAlias, userId: config.hub.slack.userId, channels: config.hub.slack.channels },
           brief: config.hub.brief === undefined ? undefined : { isEnabled: config.hub.brief.isEnabled, time: config.hub.brief.time, days: config.hub.brief.days },
         };
   const hubLog =
@@ -368,6 +415,7 @@ export async function writeConfig(config: AiHubConfig): Promise<void> {
             hub.inbox === undefined
               ? undefined
               : { accountAlias: hub.inbox.accountAlias, addressCount: hub.inbox.addresses?.length, trackerSenderCount: hub.inbox.trackerSenders?.length, peopleCount: hub.inbox.people?.length },
+          slack: hub.slack === undefined ? undefined : { workspaceAlias: hub.slack.workspaceAlias, channelCount: hub.slack.channels?.length },
         };
   await writeFile(temporaryPath, JSON.stringify({ storyRoots: config.storyRoots, prices: config.prices, slack, hub }, null, 2));
   await rename(temporaryPath, configPath);

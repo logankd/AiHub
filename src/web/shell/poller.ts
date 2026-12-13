@@ -1,6 +1,7 @@
 import { fetchNotifications, renderToasts } from '../notifications.ts';
 import { fetchJsonIfAvailable } from '../shared/api.ts';
 import { appState, updateAppState } from '../shared/appState.ts';
+import { slackSourcePrefix } from '../shared/slackSource.ts';
 import type { FocusRequest, HostedChatRow, SessionsResponse, StoryState } from '../shared/types.ts';
 import { processPendingResumes } from '../views/agents/actions.ts';
 import { processFocusRequest } from '../views/agents/focus.ts';
@@ -19,6 +20,11 @@ interface PollLoop {
 
 let firstStartedAt: string | undefined;
 let latestTodayCounts: { openGates: number } | undefined;
+let latestSlackAskCount = 0;
+
+interface HubCounts {
+  newAsks: { source: string; count: number }[];
+}
 
 export function createPollLoop(task: () => Promise<void>, intervalMilliseconds: number): PollLoop {
   let isStopped = true;
@@ -97,6 +103,15 @@ function updateBadges(): void {
   setBadge('today', latestTodayCounts?.openGates ?? openGateCount + requestCount);
   setBadge('agents', runningRunCount + unfinishedAgentCount);
   setBadge('stories', openGateCount);
+  setBadge('slack', latestSlackAskCount);
+}
+
+function rememberSlackAskCount(hubCounts: HubCounts | undefined): void {
+  if (hubCounts === undefined || !Array.isArray(hubCounts.newAsks)) {
+    return;
+  }
+
+  latestSlackAskCount = hubCounts.newAsks.filter(askCount => askCount.source.startsWith(slackSourcePrefix)).reduce((total, askCount) => total + askCount.count, 0);
 }
 
 function showToasts(): void {
@@ -114,15 +129,17 @@ async function resumePendingChatsQuietly(): Promise<void> {
 
 async function runBadgeTask(): Promise<void> {
   await reloadWhenServerRestarted();
-  const [stories, notifications, sessionsSummary, hostedChats, focusRequest, todayCounts] = await Promise.all([
+  const [stories, notifications, sessionsSummary, hostedChats, focusRequest, todayCounts, hubCounts] = await Promise.all([
     fetchJsonIfAvailable<StoryState[]>('/api/stories'),
     fetchNotifications(),
     fetchJsonIfAvailable<SessionsResponse>('/api/sessions'),
     fetchJsonIfAvailable<{ chats: HostedChatRow[] }>('/api/hosted-chats'),
     fetchJsonIfAvailable<FocusRequest>('/api/focus'),
     fetchJsonIfAvailable<{ openGates: number }>('/api/today/counts'),
+    fetchJsonIfAvailable<HubCounts>('/api/hub/counts'),
   ]);
   latestTodayCounts = todayCounts;
+  rememberSlackAskCount(hubCounts);
   updateAppState({
     stories: stories ?? appState.stories,
     notifications: notifications ?? appState.notifications,
@@ -140,8 +157,13 @@ async function runBadgeTask(): Promise<void> {
 
 async function runHiddenTask(): Promise<void> {
   await reloadWhenServerRestarted();
-  const [notifications, todayCounts] = await Promise.all([fetchNotifications(), fetchJsonIfAvailable<{ openGates: number }>('/api/today/counts')]);
+  const [notifications, todayCounts, hubCounts] = await Promise.all([
+    fetchNotifications(),
+    fetchJsonIfAvailable<{ openGates: number }>('/api/today/counts'),
+    fetchJsonIfAvailable<HubCounts>('/api/hub/counts'),
+  ]);
   latestTodayCounts = todayCounts;
+  rememberSlackAskCount(hubCounts);
   if (notifications !== undefined) {
     updateAppState({ notifications });
   }

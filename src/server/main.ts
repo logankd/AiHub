@@ -22,6 +22,7 @@ import { connectorMaximumAttempts, connectorRun, connectorTimeoutMilliseconds, s
 import { createGmailAdapter } from './gmailAdapter.ts';
 import { createHubRefresh } from './hubRefresh.ts';
 import { meetingHistoryAdapter } from './meetingHistoryAdapter.ts';
+import { baseSlackCallCount, createSlackAdapter, pickSlackWindow } from './slackAdapter.ts';
 import { connectorStartDelayMilliseconds, killLiveHeadlessChildren } from './headlessRun.ts';
 import { registerHubRoutes } from './hubRoutes.ts';
 import { startHubScheduler } from './hubScheduler.ts';
@@ -277,6 +278,7 @@ async function readHubSettingsNow() {
 const hubLeaseMarginMilliseconds = 30000;
 const hubSummaryLeaseMilliseconds = 75000;
 const millisecondsPerMinute = 60 * 1000;
+const slackWatermarkLookbackMilliseconds = 7 * 24 * 60 * millisecondsPerMinute;
 const hubStageLeaseMilliseconds = connectorMaximumAttempts * (connectorTimeoutMilliseconds + connectorStartDelayMilliseconds) + hubLeaseMarginMilliseconds;
 const hubLeaseMilliseconds = 2 * hubStageLeaseMilliseconds + hubSummaryLeaseMilliseconds;
 const hubStoreHolder: { store: HubStore | undefined } = { store: undefined };
@@ -288,7 +290,8 @@ try {
 }
 
 if (hubStoreHolder.store !== undefined) {
-  const closedRunCount = hubStoreHolder.store.closeStaleRuns(new Date());
+  const hubStore = hubStoreHolder.store;
+  const closedRunCount = hubStore.closeStaleRuns(new Date());
   const sweptFolderCount = sweepStaleConnectorFolders(new Date(), hubLeaseMilliseconds + hubLeaseMarginMilliseconds);
   diagnostics.log('hub_store_ready', { closedRunCount, sweptFolderCount });
   const fakeClaudePath = process.env.AIHUB_HUB_FAKE_CLAUDE;
@@ -296,20 +299,26 @@ if (hubStoreHolder.store !== undefined) {
     diagnostics.warn('hub_runner_stubbed', { fakeClaudePath, action: 'hub refreshes run this script instead of the real claude executable, so no connector is called' });
   }
 
-  const hubIntervalMinutes = (await readHubSettingsNow()).intervalMinutes;
+  const hubSettings = await readHubSettingsNow();
+  const hubIntervalMinutes = hubSettings.intervalMinutes;
   if (hubIntervalMinutes * millisecondsPerMinute <= hubLeaseMilliseconds) {
     diagnostics.warn('hub_interval_not_longer_than_lease', { intervalMinutes: hubIntervalMinutes, leaseMilliseconds: hubLeaseMilliseconds, action: 'a timer tick can join the previous refresh instead of starting a new one' });
   }
 
-  const hubInboxSettings = config.readHubInboxSettings(await readHubSettingsNow());
+  const hubInboxSettings = config.readHubInboxSettings(hubSettings);
   const gmailAdapter = createGmailAdapter(hubInboxSettings.accountAlias, hubInboxSettings.addresses);
-  const hubStore = hubStoreHolder.store;
+  const hubSlackSettings = config.readHubSlackSettings(hubSettings);
+  const slackAdapter = createSlackAdapter(hubSlackSettings, {
+    readSlackWindow: () => pickSlackWindow(hubStore.listRunsWithSourceSince(slackAdapter.source, new Date(Date.now() - slackWatermarkLookbackMilliseconds).toISOString()), slackAdapter.source),
+    retentionDays: hubSettings.retentionDays,
+  });
+  diagnostics.log('hub_slack_adapter', { source: slackAdapter.source, channelCount: hubSlackSettings.channels.length, callCount: baseSlackCallCount + hubSlackSettings.channels.length });
   const isHubSummaryOff = process.env.AIHUB_HUB_SUMMARY === 'off';
   const fakeSummaryFixturePath = process.env.AIHUB_HUB_FAKE_SUMMARY_FIXTURE;
   diagnostics.log('hub_summary_mode', { isHubSummaryOff, isStubbed: fakeClaudePath !== undefined, fakeSummaryFixturePath: fakeSummaryFixturePath ?? null, source: gmailAdapter.source });
   hubRefresh = createHubRefresh({
     store: hubStoreHolder.store,
-    adapters: [calendarAdapter, meetingHistoryAdapter, gmailAdapter],
+    adapters: [calendarAdapter, meetingHistoryAdapter, gmailAdapter, slackAdapter],
     runConnector: ({ calls, runId }) => {
       if (fakeClaudePath !== undefined) {
         return connectorRun({ calls, runId, executable: process.execPath, executableArgs: [fakeClaudePath] });
@@ -398,7 +407,7 @@ app.get('/api/config', async (_request, response) => {
 
 app.put('/api/config', async (request, response) => {
   if (!config.isConfig(request.body)) {
-    response.status(400).json({ error: 'Config must be { storyRoots: string[], prices: { <modelId>: { input, output, cacheWrite5m, cacheWrite1h, cacheRead } }, slack?: { isEnabled: boolean, target: Slack id like U0123ABC, delaySeconds: 0 to 3600 }, hub?: { isEnabled: boolean, intervalMinutes: 5 to 720, retentionDays: 1 to 365, workHours: { days: non-empty list of Mon to Sun, start: HH:MM before end, end: HH:MM, timeZone: IANA zone like Africa/Johannesburg }, inbox?: { accountAlias?: 1 to 16 lowercase letters and digits, addresses?: string[], trackerSenders?: string[], people?: string[], each list at most 200 entries of 3 to 254 characters containing @ }, brief?: { isEnabled: boolean, time: HH:MM, days: non-empty list of Mon to Sun } } with non-negative numbers' });
+    response.status(400).json({ error: 'Config must be { storyRoots: string[], prices: { <modelId>: { input, output, cacheWrite5m, cacheWrite1h, cacheRead } }, slack?: { isEnabled: boolean, target: Slack id like U0123ABC, delaySeconds: 0 to 3600 }, hub?: { isEnabled: boolean, intervalMinutes: 5 to 720, retentionDays: 1 to 365, workHours: { days: non-empty list of Mon to Sun, start: HH:MM before end, end: HH:MM, timeZone: IANA zone like Africa/Johannesburg }, inbox?: { accountAlias?: 1 to 16 lowercase letters and digits, addresses?: string[], trackerSenders?: string[], people?: string[], each list at most 200 entries of 3 to 254 characters containing @ }, slack?: { workspaceAlias?: 1 to 16 lowercase letters and digits, userId?: Slack user id like U0123ABC, channels?: at most 10 unique channel names without #, each 1 to 80 lowercase letters, digits, dots, underscores or hyphens }, brief?: { isEnabled: boolean, time: HH:MM, days: non-empty list of Mon to Sun } } with non-negative numbers' });
     return;
   }
 
@@ -866,6 +875,8 @@ app.get('/api/notifications', async (_request, response) => {
 const todaySummaryDeps: TodaySummaryDeps = {
   readSettings: readHubSettingsNow,
   readNextMeeting: afterIso => hubStoreHolder.store?.readNextItem(calendarSource, afterIso),
+  countNewAsks: () => hubStoreHolder.store?.countNewAsks() ?? [],
+  listNewAsks: (source, limit) => hubStoreHolder.store?.listItems({ source, state: 'new', kind: 'ask', limit }) ?? [],
   readOpenEvents: async () => {
     await notifier.runPassIfStale(mcp.agentCommsStore);
     return notifier.listOpenEventsNow();

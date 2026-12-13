@@ -10,7 +10,13 @@ interface TodaySummary {
   openGates: { kind: string; story: string | null; sessionId: string; text: string }[];
   runningStories: { id: string; phase: string; slice: string; sessionId: string; costUsd: number | null }[];
   yesterdaySpend: { dayText: string; label: string; costUsd: number; agentCount: number };
-  newAsks: { items: unknown[]; note: string };
+  newAsks: TodayAskGroup[] | { items: unknown[]; note: string };
+}
+
+interface TodayAskGroup {
+  source: string;
+  count: number;
+  items: { title: string; sender: string | null; time: string; url: string | null }[];
 }
 
 interface HubRunView {
@@ -163,8 +169,39 @@ function createSpendSlot(summary: TodaySummary): HTMLElement {
   return createSlot(title, [createElement('div', 'today-row-text', `$${spend.costUsd.toFixed(2)} across ${spend.agentCount} ${spend.agentCount === 1 ? 'agent' : 'agents'} (${spend.dayText})`)]);
 }
 
-function createAsksSlot(summary: TodaySummary): HTMLElement {
-  return createSlot('New asks', [createEmptyLine(summary.newAsks.note)]);
+function createAskRow(summary: TodaySummary, ask: TodayAskGroup['items'][number]): HTMLElement {
+  const rowElement = createElement('div', 'today-row');
+  const timeText = new Intl.DateTimeFormat('en-GB', { timeZone: summary.timeZone, day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(ask.time));
+  const isLinkSafe = ask.url !== null && ask.url.startsWith('https://');
+  const titleElement = isLinkSafe ? createElement('a', 'today-link', ask.title) : createElement('span', 'today-row-text', ask.title);
+  if (isLinkSafe) {
+    const linkElement = titleElement as HTMLAnchorElement;
+    linkElement.href = ask.url!;
+    linkElement.target = '_blank';
+    linkElement.rel = 'noopener noreferrer';
+  }
+
+  rowElement.append(createElement('span', 'today-row-time', timeText), titleElement);
+  if (ask.sender !== null) {
+    rowElement.append(createElement('span', 'today-row-text', ask.sender));
+  }
+
+  return rowElement;
+}
+
+function createAsksSlot(summary: TodaySummary): HTMLElement[] {
+  if (!Array.isArray(summary.newAsks)) {
+    return [createSlot('New asks', [createEmptyLine(summary.newAsks.note)])];
+  }
+
+  if (summary.newAsks.length === 0) {
+    return [createSlot('New asks', [createEmptyLine('No new asks')])];
+  }
+
+  return summary.newAsks.map(askGroup => {
+    const countText = askGroup.count > askGroup.items.length ? `${askGroup.count} new, newest ${askGroup.items.length} shown` : `${askGroup.count} new`;
+    return createSlot(`New asks: ${askGroup.source}`, askGroup.items.map(ask => createAskRow(summary, ask)), countText);
+  });
 }
 
 async function load(): Promise<void> {
@@ -183,7 +220,7 @@ async function load(): Promise<void> {
   }
 
   const slotsElement = createElement('div', 'today-slots');
-  slotsElement.append(createMeetingSlot(summary), createGatesSlot(summary), createStoriesSlot(summary), createSpendSlot(summary), createAsksSlot(summary));
+  slotsElement.append(createMeetingSlot(summary), createGatesSlot(summary), createStoriesSlot(summary), createSpendSlot(summary), ...createAsksSlot(summary));
   const checklistElement = createChecklist(buildChecklistRows(config, runs ?? []));
   contentElement.replaceChildren(...(checklistElement === undefined ? [] : [checklistElement]), slotsElement);
 }

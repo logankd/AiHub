@@ -3,13 +3,15 @@ import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { useTempLogFolder } from './helpers/tempLogFolder.ts';
 import type { TempLogFolder } from './helpers/tempLogFolder.ts';
-import type { AiHubConfig, HubInboxSettings, HubSettings } from '../src/server/config.ts';
+import type { AiHubConfig, HubInboxSettings, HubSettings, HubSlackSettings } from '../src/server/config.ts';
 
 let tempLogFolder: TempLogFolder;
 let isConfig: (value: unknown) => boolean;
 let defaultHubSettings: HubSettings;
+let defaultHubSlackSettings: HubSlackSettings;
 let readHubInboxSettings: (settings: HubSettings) => HubInboxSettings;
 let readHubSettings: (config: AiHubConfig) => HubSettings;
+let readHubSlackSettings: (settings: HubSettings) => HubSlackSettings;
 let mergeConfigForSave: (body: AiHubConfig, diskConfig: AiHubConfig) => AiHubConfig;
 let writeConfig: (config: AiHubConfig) => Promise<void>;
 let readConfig: () => Promise<{ config: AiHubConfig; isInvalid: boolean }>;
@@ -17,7 +19,7 @@ let readConfig: () => Promise<{ config: AiHubConfig; isInvalid: boolean }>;
 before(async () => {
   tempLogFolder = await useTempLogFolder('aihub-hub-config-test-');
   process.env.AIHUB_CONFIG = join(tempLogFolder.path, 'aihub.config.json');
-  ({ isConfig, defaultHubSettings, readHubInboxSettings, readHubSettings, mergeConfigForSave, writeConfig, readConfig } = await import('../src/server/config.ts'));
+  ({ isConfig, defaultHubSettings, defaultHubSlackSettings, readHubInboxSettings, readHubSettings, readHubSlackSettings, mergeConfigForSave, writeConfig, readConfig } = await import('../src/server/config.ts'));
 });
 
 after(async () => {
@@ -83,4 +85,53 @@ test('mergeConfigForSave_BodyHubWithoutBrief_KeepsBriefFromDisk', () => {
   const diskConfig = buildConfig({ ...defaultHubSettings, brief }) as AiHubConfig;
   const body = buildConfig(defaultHubSettings) as AiHubConfig;
   assert.deepEqual(mergeConfigForSave(body, diskConfig).hub?.brief, brief);
+});
+
+test('readHubSlackSettings_HubWithoutSlack_ReturnsDefaults', () => {
+  assert.deepEqual(readHubSlackSettings(defaultHubSettings), defaultHubSlackSettings);
+});
+
+test('readHubSettings_HubWithoutSlack_FillsSlackDefaults', () => {
+  const config = buildConfig(defaultHubSettings) as AiHubConfig;
+  assert.deepEqual(readHubSettings(config).slack, readHubSlackSettings(defaultHubSettings));
+});
+
+test('isConfig_ValidSlack_ReturnsTrue', () => {
+  const hub = { ...defaultHubSettings, slack: { workspaceAlias: 'sample', userId: 'U0SAMPLE01', channels: ['sample-channel-one', 'sample-channel-two'] } };
+  assert.equal(isConfig(buildConfig(hub)), true);
+});
+
+test('isConfig_SlackBadUserId_ReturnsFalse', () => {
+  const hub = { ...defaultHubSettings, slack: { userId: 'sample-user' } };
+  assert.equal(isConfig(buildConfig(hub)), false);
+});
+
+test('isConfig_SlackChannelWithHashPrefix_ReturnsFalse', () => {
+  const hub = { ...defaultHubSettings, slack: { channels: ['#sample-channel-one'] } };
+  assert.equal(isConfig(buildConfig(hub)), false);
+});
+
+test('isConfig_SlackDuplicateChannels_ReturnsFalse', () => {
+  const hub = { ...defaultHubSettings, slack: { channels: ['sample-channel-one', 'sample-channel-one'] } };
+  assert.equal(isConfig(buildConfig(hub)), false);
+});
+
+test('isConfig_SlackMoreThanTenChannels_ReturnsFalse', () => {
+  const channels = Array.from({ length: 11 }, (_, index) => `sample-channel-${index}`);
+  const hub = { ...defaultHubSettings, slack: { channels } };
+  assert.equal(isConfig(buildConfig(hub)), false);
+});
+
+test('writeConfig_HubWithSlack_RoundTripsSlack', async () => {
+  const slack = { workspaceAlias: 'sample', userId: 'U0SAMPLE01', channels: ['sample-channel-one'] };
+  await writeConfig(buildConfig({ ...defaultHubSettings, slack }) as AiHubConfig);
+  const { config } = await readConfig();
+  assert.deepEqual(config.hub?.slack, slack);
+});
+
+test('mergeConfigForSave_BodyHubWithoutSlack_KeepsSlackFromDisk', () => {
+  const slack = { workspaceAlias: 'sample', userId: 'U0SAMPLE01', channels: ['sample-channel-one'] };
+  const diskConfig = buildConfig({ ...defaultHubSettings, slack }) as AiHubConfig;
+  const body = buildConfig(defaultHubSettings) as AiHubConfig;
+  assert.deepEqual(mergeConfigForSave(body, diskConfig).hub?.slack, slack);
 });

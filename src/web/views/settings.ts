@@ -36,6 +36,9 @@ let desktopNotificationsInputElement: HTMLInputElement;
 let slackEnabledInputElement: HTMLInputElement;
 let slackTargetInputElement: HTMLInputElement;
 let slackDelayInputElement: HTMLInputElement;
+let hubSlackAliasInputElement: HTMLInputElement;
+let hubSlackUserInputElement: HTMLInputElement;
+let hubSlackChannelsInputElement: HTMLTextAreaElement;
 let saveButtonElement: HTMLButtonElement;
 let statusElement: HTMLElement;
 
@@ -140,6 +143,13 @@ function fillForm(config: ConfigView): void {
   slackEnabledInputElement.checked = config.slack.isEnabled;
   slackTargetInputElement.value = config.slack.target;
   slackDelayInputElement.value = String(config.slack.delaySeconds);
+  const hubSlack = config.hub.slack;
+  hubSlackAliasInputElement.value = hubSlack?.workspaceAlias ?? '';
+  hubSlackUserInputElement.value = hubSlack?.userId ?? '';
+  hubSlackChannelsInputElement.value = (hubSlack?.channels ?? []).join('\n');
+  hubSlackAliasInputElement.disabled = hubSlack === undefined;
+  hubSlackUserInputElement.disabled = hubSlack === undefined;
+  hubSlackChannelsInputElement.disabled = hubSlack === undefined;
   desktopNotificationsInputElement.checked = localStorage.getItem(desktopNotificationsStorageKey) !== 'false';
   configBannerElement.hidden = !config.isInvalid;
   updateBriefTarget();
@@ -189,6 +199,14 @@ function readCheckedDays(dayInputElements: HTMLInputElement[]): string[] {
   return dayInputElements.filter(dayInputElement => dayInputElement.checked).map(dayInputElement => dayInputElement.value);
 }
 
+function readHubSlack(): { workspaceAlias: string; userId: string; channels: string[] } {
+  const channels = hubSlackChannelsInputElement.value
+    .split(/\r?\n/)
+    .map(channel => channel.trim().replace(/^#/, ''))
+    .filter(channel => channel !== '');
+  return { workspaceAlias: hubSlackAliasInputElement.value.trim(), userId: hubSlackUserInputElement.value.trim(), channels };
+}
+
 async function saveConfig(): Promise<void> {
   const { prices, error } = readPrices();
   if (prices === undefined) {
@@ -206,6 +224,7 @@ async function saveConfig(): Promise<void> {
     retentionDays: Number(retentionInputElement.value),
     workHours: { days: readCheckedDays(workDayInputElements), start: workStartInputElement.value, end: workEndInputElement.value, timeZone: timeZoneInputElement.value.trim() },
     inbox: loadedConfig!.hub.inbox,
+    slack: loadedConfig!.hub.slack === undefined ? undefined : readHubSlack(),
     brief: { isEnabled: briefEnabledInputElement.checked, time: briefTimeInputElement.value, days: readCheckedDays(briefDayInputElements) },
   };
   const slack = { isEnabled: slackEnabledInputElement.checked, target: slackTargetInputElement.value.trim(), delaySeconds: Number(slackDelayInputElement.value) };
@@ -215,8 +234,8 @@ async function saveConfig(): Promise<void> {
     return;
   }
 
-  await loadConfig();
-  statusElement.textContent = 'Saved';
+  const savedConfig = await loadConfig();
+  statusElement.textContent = savedConfig.hub.slack === undefined ? 'Saved, but the Slack section needs the restarted AiHub' : 'Saved';
 }
 
 async function submitSettings(): Promise<void> {
@@ -277,6 +296,18 @@ function buildForm(): HTMLFormElement {
   timeZoneInputElement = timeZone.inputElement;
   hubSection.append(hubEnabled.labelElement, sourcesElement, interval.labelElement, retention.labelElement, createElement('div', 'settings-note', 'Work days'), workDays.containerElement, workStart.labelElement, workEnd.labelElement, timeZone.labelElement);
 
+  const slackSection = createSection('Slack');
+  const hubSlackAlias = createLabeledInput('Workspace alias (lowercase letters and digits)', 'text');
+  hubSlackAliasInputElement = hubSlackAlias.inputElement;
+  const hubSlackUser = createLabeledInput('Your Slack user id', 'text');
+  hubSlackUserInputElement = hubSlackUser.inputElement;
+  const hubSlackChannelsLabelElement = createElement('label', 'settings-field');
+  hubSlackChannelsLabelElement.append('Channels to follow, one name per line, at most 10');
+  hubSlackChannelsInputElement = document.createElement('textarea');
+  hubSlackChannelsInputElement.rows = 3;
+  hubSlackChannelsLabelElement.append(hubSlackChannelsInputElement);
+  slackSection.append(hubSlackAlias.labelElement, hubSlackUser.labelElement, hubSlackChannelsLabelElement, createElement('div', 'settings-note', 'Read-only: AiHub lists mentions, direct messages, your threads and these channels, and never sends to Slack from here.'));
+
   const briefSection = createSection('Daily brief');
   const briefEnabled = createSwitch('Send the daily brief');
   briefEnabledInputElement = briefEnabled.inputElement;
@@ -310,7 +341,7 @@ function buildForm(): HTMLFormElement {
   const saveRowElement = createElement('div', 'settings-save');
   saveRowElement.append(saveButtonElement, statusElement);
 
-  formElement.append(rootsSection, pricesSection, hubSection, briefSection, notificationsSection, profilesSection, saveRowElement);
+  formElement.append(rootsSection, pricesSection, hubSection, slackSection, briefSection, notificationsSection, profilesSection, saveRowElement);
   formElement.addEventListener('input', () => {
     isFormDirty = true;
   });

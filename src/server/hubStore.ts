@@ -133,7 +133,16 @@ export interface FinishRunInput {
   costUsd?: number;
   durationMs?: number;
   itemCounts: Record<string, number>;
-  error?: { source: string; failure: string }[];
+  error?: HubRunFailure[];
+}
+
+export interface HubRunFailure {
+  source: string;
+  failure: string;
+  callId?: string;
+  after?: string;
+  before?: string;
+  failCount?: number;
 }
 
 export interface HubRunRow {
@@ -147,7 +156,7 @@ export interface HubRunRow {
   costUsd: number | null;
   durationMs: number | null;
   itemCounts: Record<string, number>;
-  error: { source: string; failure: string }[] | null;
+  error: HubRunFailure[] | null;
 }
 
 export interface AcquireLockInput {
@@ -167,6 +176,8 @@ export interface HubStore {
   readItem(source: string, externalId: string): HubItemRow | undefined;
   readNextItem(source: string, afterIso: string): HubItemRow | undefined;
   patchItem(source: string, externalId: string, patch: PatchItemInput): HubItemRow | undefined;
+  patchThread(source: string, threadId: string, patch: { state: string; snoozeUntil: string | null }, untilTime: string): number;
+  countNewAsks(): { source: string; count: number }[];
   wakeSnoozedItems(now: Date): number;
   readLastFetchedAt(source: string): Date | undefined;
   countInsertedEligible(query: { source: string; seenAt: string }): number;
@@ -240,6 +251,8 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
   const readItemStatement = database.prepare('SELECT * FROM items WHERE source = ? AND external_id = ?');
   const readNextItemStatement = database.prepare('SELECT * FROM items WHERE source = ? AND time > ? ORDER BY time ASC LIMIT 1');
   const patchItemStatement = database.prepare('UPDATE items SET state = ?, snooze_until = ?, kind_override = ? WHERE source = ? AND external_id = ?');
+  const patchThreadStatement = database.prepare("UPDATE items SET state = ?, snooze_until = ? WHERE source = ? AND thread_id = ? AND time <= ? AND (? = 0 OR state <> 'done')");
+  const countNewAsksStatement = database.prepare("SELECT source, COUNT(*) AS ask_count FROM items WHERE state = 'new' AND COALESCE(kind_override, kind) = 'ask' GROUP BY source ORDER BY source");
   const wakeSnoozedStatement = database.prepare("UPDATE items SET state = 'new', snooze_until = NULL WHERE state = 'snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?");
   const readLastFetchedAtStatement = database.prepare('SELECT MAX(fetched_at) AS last_fetched_at FROM items WHERE source = ?');
   const eligibleKindsSql = "COALESCE(kind_override, kind) IN ('ask', 'meeting', 'fyi')";
@@ -288,7 +301,7 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
       costUsd: row.cost_usd as number | null,
       durationMs: row.duration_ms as number | null,
       itemCounts: JSON.parse(row.item_counts as string) as Record<string, number>,
-      error: row.error === null ? null : (JSON.parse(row.error as string) as { source: string; failure: string }[]),
+      error: row.error === null ? null : (JSON.parse(row.error as string) as HubRunFailure[]),
     };
   }
 
@@ -420,6 +433,17 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
         );
         return toItemRow(readItemStatement.get(source, externalId) as Record<string, unknown>);
       });
+    },
+
+    patchThread(source, threadId, patch, untilTime) {
+      const isSnooze = patch.state === 'snoozed' ? 1 : 0;
+      const result = patchThreadStatement.run(patch.state, patch.snoozeUntil, source, threadId, untilTime, isSnooze);
+      return Number(result.changes);
+    },
+
+    countNewAsks() {
+      const rows = countNewAsksStatement.all() as { source: string; ask_count: number }[];
+      return rows.map(row => ({ source: row.source, count: row.ask_count }));
     },
 
     wakeSnoozedItems(now) {

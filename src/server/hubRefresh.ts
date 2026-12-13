@@ -3,7 +3,7 @@ import type { ConnectorRunResult } from './connectorRun.ts';
 import type { HubSettings } from './config.ts';
 import * as diagnostics from './diagnostics.ts';
 import { calendarSource, meetingSources, minimumMeetingRetentionDays } from './hubStore.ts';
-import type { HubItemInput, HubStore, ReplaceWindow } from './hubStore.ts';
+import type { HubItemInput, HubRunFailure, HubStore, ReplaceWindow } from './hubStore.ts';
 import type { ConnectorPlanCall } from './connectorHook.ts';
 import type { ConnectorSourceAdapter } from './sourceAdapter.ts';
 
@@ -36,10 +36,7 @@ export interface HubRefresh {
   whenIdle(): Promise<void>;
 }
 
-interface SourceFailure {
-  source: string;
-  failure: string;
-}
+type SourceFailure = HubRunFailure;
 
 interface CallResult {
   call: ConnectorPlanCall;
@@ -99,15 +96,37 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
       return stageRun;
     }
 
+    function keepResumeRange(source: string, call: ConnectorPlanCall, failure: string, resumeAfter: string, resumeBefore: string): SourceFailure {
+      const failCount = Number(call.context?.resumeFailCount ?? 0) + 1;
+      diagnostics.warn('hub_slack_backfill_failed', {
+        runId,
+        source,
+        callId: call.callId,
+        failure,
+        failCount,
+        after: resumeAfter,
+        before: resumeBefore,
+        action: 'the planned range is stored again as truncated with a higher failCount, so the source stays clean and its watermark moves; the range is dropped after 3 failures',
+      });
+      return { source, failure: 'truncated', callId: call.callId, after: resumeAfter, before: resumeBefore, failCount };
+    }
+
     function parseStage(stageCalls: ConnectorPlanCall[], stageRun: ConnectorRunResult, timeZone: string, settings: HubSettings, storedMeetingTitles: string[]): ParsedStage {
       const parsed: ParsedStage = { items: [], replaceWindows: [], returnedCalls: [], failures: [], missingCalls: [] };
       for (const adapter of adapters) {
         for (const call of stageCalls.filter(plannedCall => plannedCall.source === adapter.source)) {
+          const resumeAfter = call.context?.resumeAfter;
+          const resumeBefore = call.context?.resumeBefore;
           const rawResult = stageRun.results.get(call.callId);
           if (rawResult === undefined) {
             const callFailure = stageRun.failures.find(candidate => candidate.callId === call.callId)?.failure ?? 'no_result';
             const failure = stageRun.terminalReason === 'timed_out' ? 'timed_out' : callFailure;
-            parsed.failures.push({ source: adapter.source, failure });
+            if (resumeAfter !== undefined && resumeBefore !== undefined && failure !== 'timed_out') {
+              parsed.failures.push(keepResumeRange(adapter.source, call, failure, resumeAfter, resumeBefore));
+            } else {
+              parsed.failures.push({ source: adapter.source, failure });
+            }
+
             parsed.missingCalls.push({ call, failure });
             continue;
           }
@@ -117,14 +136,21 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
             const meetingTitles = [...storedMeetingTitles, ...parsed.items.filter(item => item.source === calendarSource).map(item => item.title)];
             parsedResult = adapter.toItems(rawResult, timeZone, { call, settings, meetingTitles });
           } catch (error) {
-            parsed.failures.push({ source: adapter.source, failure: error instanceof SyntaxError ? 'not_json' : 'bad_shape' });
+            const failure = error instanceof SyntaxError ? 'not_json' : 'bad_shape';
+            if (resumeAfter !== undefined && resumeBefore !== undefined) {
+              parsed.failures.push(keepResumeRange(adapter.source, call, failure, resumeAfter, resumeBefore));
+            } else {
+              parsed.failures.push({ source: adapter.source, failure });
+            }
+
             continue;
           }
 
           parsed.returnedCalls.push({ call, rawResult });
           if (parsedResult.hasNextPage) {
-            diagnostics.log('hub_source_truncated', { runId, source: adapter.source, hasNextPage: true });
-            parsed.failures.push({ source: adapter.source, failure: 'truncated' });
+            const resumeEntry = parsedResult.resumeRange === undefined ? {} : { callId: call.callId, ...parsedResult.resumeRange };
+            diagnostics.log('hub_source_truncated', { runId, source: adapter.source, hasNextPage: true, callId: call.callId, resumeRange: parsedResult.resumeRange ?? null });
+            parsed.failures.push({ source: adapter.source, failure: 'truncated', ...resumeEntry });
           } else if (parsedResult.replaceWindow !== undefined) {
             parsed.replaceWindows.push(parsedResult.replaceWindow);
           }

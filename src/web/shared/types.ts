@@ -97,6 +97,7 @@ export interface ConfigView {
     retentionDays: number;
     workHours: { days: string[]; start: string; end: string; timeZone: string };
     inbox?: object;
+    slack?: { workspaceAlias: string; userId: string; channels: string[] };
     brief: { isEnabled: boolean; time: string; days: string[] };
   };
   isInvalid: boolean;

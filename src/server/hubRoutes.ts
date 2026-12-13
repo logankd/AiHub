@@ -269,4 +269,58 @@ export function registerHubRoutes(app: Express, options: HubRoutesOptions): void
 
     response.json(store.listRuns(limit));
   });
+
+  app.get('/api/hub/counts', async (_request, response) => {
+    const store = options.storeHolder.store;
+    if (store === undefined) {
+      response.status(503).json({ error: unavailableError });
+      return;
+    }
+
+    if (!(await options.readSettings()).isEnabled) {
+      response.json({ newAsks: [] });
+      return;
+    }
+
+    response.json({ newAsks: store.countNewAsks() });
+  });
+
+  app.patch('/api/hub/threads/:source/:threadId', (request, response) => {
+    const store = options.storeHolder.store;
+    if (store === undefined) {
+      response.status(503).json({ error: unavailableError });
+      return;
+    }
+
+    const body = request.body;
+    if (typeof body === 'object' && body !== null && !Array.isArray(body) && (body as Record<string, unknown>).kindOverride !== undefined) {
+      response.status(400).json({ error: 'Body kindOverride is not allowed on a thread' });
+      return;
+    }
+
+    const validation = validatePatch(body, (options.now ?? (() => new Date()))());
+    if ('error' in validation) {
+      response.status(400).json({ error: validation.error });
+      return;
+    }
+
+    if (validation.patch.state === undefined) {
+      response.status(400).json({ error: 'Body state is required' });
+      return;
+    }
+
+    const untilTime = typeof body.untilTime === 'string' ? new Date(body.untilTime) : new Date(Number.NaN);
+    if (Number.isNaN(untilTime.getTime())) {
+      response.status(400).json({ error: 'Body untilTime must be an ISO date time' });
+      return;
+    }
+
+    const updatedCount = store.patchThread(
+      request.params.source,
+      request.params.threadId,
+      { state: validation.patch.state, snoozeUntil: validation.patch.snoozeUntil ?? null },
+      untilTime.toISOString(),
+    );
+    response.json({ updatedCount });
+  });
 }

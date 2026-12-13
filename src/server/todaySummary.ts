@@ -13,8 +13,7 @@ import type { AgentCostRead } from './storyCost.ts';
 import type { StoryState } from './stories.ts';
 import { readZonedParts } from './workHours.ts';
 
-const newAsksNote = 'New asks arrive with Inbox and Slack';
-
+const newAsksPerSource = 5;
 const millisecondsPerDay = 24 * 60 * 60 * 1000;
 const meetingWindowMilliseconds = 7 * millisecondsPerDay;
 const storyCostCacheMilliseconds = 30 * 1000;
@@ -47,6 +46,12 @@ interface AgentSpend {
   agentCount: number;
 }
 
+export interface TodayAskGroup {
+  source: string;
+  count: number;
+  items: { title: string; sender: string | null; time: string; url: string | null }[];
+}
+
 export interface TodaySummary {
   now: string;
   timeZone: string;
@@ -54,12 +59,14 @@ export interface TodaySummary {
   openGates: TodayGate[];
   runningStories: TodayRunningStory[];
   yesterdaySpend: { dayText: string; label: string; costUsd: number; agentCount: number };
-  newAsks: { items: never[]; note: string };
+  newAsks: TodayAskGroup[];
 }
 
 export interface TodaySummaryDeps {
   readSettings: () => Promise<HubSettings>;
   readNextMeeting: (afterIso: string) => HubItemRow | undefined;
+  countNewAsks: () => { source: string; count: number }[];
+  listNewAsks: (source: string, limit: number) => HubItemRow[];
   readOpenEvents: () => Promise<OpenEvent[]>;
   listStories: () => Promise<StoryState[]>;
   listLiveSessionIds: () => Promise<Set<string>>;
@@ -130,6 +137,14 @@ function subtractOneDay(dayText: string): string {
   return new Date(Date.parse(`${dayText}T00:00:00Z`) - millisecondsPerDay).toISOString().slice(0, 10);
 }
 
+export function buildNewAsks(deps: Pick<TodaySummaryDeps, 'countNewAsks' | 'listNewAsks'>): TodayAskGroup[] {
+  return deps.countNewAsks().map(askCount => ({
+    source: askCount.source,
+    count: askCount.count,
+    items: deps.listNewAsks(askCount.source, newAsksPerSource).map(row => ({ title: row.title, sender: row.sender, time: row.time, url: row.url })),
+  }));
+}
+
 export async function buildTodaySummary(deps: TodaySummaryDeps, now: Date): Promise<TodaySummary> {
   const settings = await deps.readSettings();
   const timeZone = settings.workHours.timeZone;
@@ -187,6 +202,6 @@ export async function buildTodaySummary(deps: TodaySummaryDeps, now: Date): Prom
     openGates,
     runningStories,
     yesterdaySpend: { dayText: yesterdayText, label: 'agent spend', costUsd: yesterdayCache.spend.costUsd, agentCount: yesterdayCache.spend.agentCount },
-    newAsks: { items: [], note: newAsksNote },
+    newAsks: settings.isEnabled ? buildNewAsks(deps) : [],
   };
 }

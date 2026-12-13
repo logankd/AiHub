@@ -29,6 +29,16 @@ export function buildBriefText(summary: TodaySummary, now: Date, timeZone: strin
     slotLines.push(`Open gates (${summary.openGates.length}): ${joinRows(summary.openGates.map(gate => `${gate.story ?? 'chat'}: ${gate.text}`))}`);
   }
 
+  const askCount = summary.newAsks.reduce((total, askGroup) => total + askGroup.count, 0);
+  if (askCount > 0) {
+    const askNames = [...new Set(summary.newAsks
+      .flatMap(askGroup => askGroup.items)
+      .sort((leftItem, rightItem) => rightItem.time.localeCompare(leftItem.time))
+      .map(askItem => askItem.sender ?? 'unknown')
+      .map(senderName => senderName.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')))];
+    slotLines.push(`${askCount} ${askCount === 1 ? 'ask' : 'asks'} waiting: ${askNames.join(', ')}`);
+  }
+
   if (summary.runningStories.length > 0) {
     const storyRows = summary.runningStories.map(story => `${story.id} ${story.phase} ${story.slice}${story.costUsd === null ? '' : ` $${story.costUsd.toFixed(2)}`}`);
     slotLines.push(`Running stories (${summary.runningStories.length}): ${joinRows(storyRows)}`);
