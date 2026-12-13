@@ -5,6 +5,7 @@ import { listRecords } from './agents.ts';
 import * as config from './config.ts';
 import { readCost } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
+import { dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from './idleCaches.ts';
 import * as mcp from './mcp.ts';
 import * as notifier from './notifier.ts';
 import { agentResumeSlackMilliseconds, findLastAgentEvents, isResumedAfterFinish, logEvidence, logRunEvent, readRun, readRunId } from './runLog.ts';
@@ -25,20 +26,91 @@ const sessionLostKind = 'session_lost';
 const sessionGoneTickLimit = 3;
 const endCheckSilenceMilliseconds = 30_000;
 const stoppedEndStatuses = new Set(['killed', 'stopped', 'failed']);
-const missingSessionTicksByStory = new Map<string, number>();
+const missingSessionTicksByStory = new Map<string, { ticks: number; lastMissingAt: number }>();
 const endCheckParentMtimeByAgentId = new Map<string, number>();
 const silenceStartByAgentId = new Map<string, number>();
+
+// After run_ended the story is skipped, so its count is never cleared; one not counted for an hour is dropped.
+registerIdleCachePruner('watcher.missingSessionTicksByStory', nowMilliseconds => dropIdleEntries(
+  missingSessionTicksByStory,
+  missing => nowMilliseconds - missing.lastMissingAt > idleCacheMilliseconds,
+  'session not counted missing in the last hour',
+));
+// The value is the parent transcript mtime of the last end check: a parent unwritten for an hour belongs to a gone or
+// idle session. A dropped agent is checked once more on its next tick, which only reads the indexed end status.
+registerIdleCachePruner('watcher.endCheckParentMtimeByAgentId', nowMilliseconds => dropIdleEntries(
+  endCheckParentMtimeByAgentId,
+  parentMtimeMilliseconds => nowMilliseconds - parentMtimeMilliseconds > idleCacheMilliseconds,
+  'parent transcript not written in the last hour',
+));
 let summaryWindowStartedAt = Date.now();
 let summaryTickCount = 0;
 let summaryTotalMilliseconds = 0;
 let summaryMaxMilliseconds = 0;
 let summaryLoggedEventCount = 0;
 let summaryFailedCount = 0;
+const slowTickMilliseconds = 1000;
+const tickPhases = ['stories', 'sessions', 'config', 'runEvents', 'endChecks', 'costReads', 'notifier'] as const;
 
-async function tick(): Promise<number> {
-  const [storyList, sessions] = await Promise.all([stories.listStories(), listSessionsShared()]);
+type TickPhase = typeof tickPhases[number];
+
+// Time spent and calls made per phase of one tick, logged as watcher_tick_slow when the tick runs over a second.
+interface TickPhaseTimings {
+  milliseconds: Record<TickPhase, number>;
+  calls: Record<TickPhase, number>;
+}
+
+function createTickPhaseTimings(): TickPhaseTimings {
+  const milliseconds = {} as Record<TickPhase, number>;
+  const calls = {} as Record<TickPhase, number>;
+  for (const phase of tickPhases) {
+    milliseconds[phase] = 0;
+    calls[phase] = 0;
+  }
+
+  return { milliseconds, calls };
+}
+
+async function timePhase<T>(phaseTimings: TickPhaseTimings, phase: TickPhase, work: () => Promise<T>): Promise<T> {
+  const startedAt = performance.now();
+  try {
+    return await work();
+  } finally {
+    phaseTimings.milliseconds[phase] += performance.now() - startedAt;
+    phaseTimings.calls[phase] += 1;
+  }
+}
+
+function logSlowTick(phaseTimings: TickPhaseTimings, elapsedMilliseconds: number, isFailed: boolean, loggedEventCount: number): void {
+  const phaseMilliseconds: Record<string, number> = {};
+  let timedMilliseconds = 0;
+  for (const phase of tickPhases) {
+    phaseMilliseconds[phase] = Math.round(phaseTimings.milliseconds[phase]);
+    timedMilliseconds += phaseTimings.milliseconds[phase];
+  }
+
+  // stories and sessions run side by side, so the timed phases can add up to more than the tick.
+  const slowestPhase = tickPhases.reduce((slowest, phase) => phaseTimings.milliseconds[phase] > phaseTimings.milliseconds[slowest] ? phase : slowest);
+  diagnostics.warn('watcher_tick_slow', {
+    milliseconds: Math.round(elapsedMilliseconds),
+    slowTickMilliseconds,
+    slowestPhase,
+    phaseMilliseconds,
+    phaseCalls: { ...phaseTimings.calls },
+    untimedMilliseconds: Math.max(0, Math.round(elapsedMilliseconds - timedMilliseconds)),
+    isFailed,
+    loggedEventCount,
+    reason: 'the watcher tick ran over a second; the phase times name what held the event loop (untimedMilliseconds is the rest: transcript stats, run log writes, evidence writes)',
+  });
+}
+
+async function tick(phaseTimings: TickPhaseTimings): Promise<number> {
+  const [storyList, sessions] = await Promise.all([
+    timePhase(phaseTimings, 'stories', () => stories.listStories()),
+    timePhase(phaseTimings, 'sessions', () => listSessionsShared()),
+  ]);
   const sessionsById = new Map(sessions.map(session => [session.sessionId, session]));
-  const { config: currentConfig } = await config.readConfig();
+  const { config: currentConfig } = await timePhase(phaseTimings, 'config', () => config.readConfig());
   const loggedKinds: string[] = [];
   const runningAgentIds = new Set<string>();
   const sessionLostInputs: notifier.SessionLostInput[] = [];
@@ -53,7 +125,7 @@ async function tick(): Promise<number> {
     const storyFolder = join(story.root, story.id);
     let runId: string;
     try {
-      runId = await readRunId(storyFolder);
+      runId = await timePhase(phaseTimings, 'runEvents', () => readRunId(storyFolder));
     } catch (error) {
       diagnostics.warnRepeating(`watcher_story_skipped:${story.id}`, 'watcher_story_skipped', { story: story.id, storyFolder, reason: String(error) });
       isPruneSkipped = true;
@@ -63,7 +135,7 @@ async function tick(): Promise<number> {
     diagnostics.clearRepeating(`watcher_story_skipped:${story.id}`);
     let isStoryFailed = false;
     try {
-      const run = await readRun(storyFolder, runId);
+      const run = await timePhase(phaseTimings, 'runEvents', () => readRun(storyFolder, runId));
       if (run === undefined) {
         continue;
       }
@@ -94,8 +166,8 @@ async function tick(): Promise<number> {
       const finishedAgentIds = new Set(run.events.filter(event => event.kind === agentFinishedKind).map(event => event.agentId));
 
       if (session === undefined) {
-        const missingTicks = (missingSessionTicksByStory.get(story.id) ?? 0) + 1;
-        missingSessionTicksByStory.set(story.id, missingTicks);
+        const missingTicks = (missingSessionTicksByStory.get(story.id)?.ticks ?? 0) + 1;
+        missingSessionTicksByStory.set(story.id, { ticks: missingTicks, lastMissingAt: Date.now() });
         if (missingTicks < sessionGoneTickLimit) {
           isPruneSkipped = true;
           diagnostics.detail('watcher_session_missing', { story: story.id, sessionId: story.session, missingTicks, sessionGoneTickLimit, liveSessionCount: sessions.length, action: 'run_ended is only logged after the session is missing for the whole limit, so a brief gap in the session list does not end the run' });
@@ -199,7 +271,7 @@ async function tick(): Promise<number> {
           }
 
           endCheckParentMtimeByAgentId.set(agent.agentId, parentMtimeMilliseconds);
-          const end = await readSubagentEndStatus(session.sessionId, agent.agentId, agent.toolUseId);
+          const end = await timePhase(phaseTimings, 'endChecks', () => readSubagentEndStatus(session.sessionId, agent.agentId, agent.toolUseId));
           const runStartedAt = String(lastEvent.kind === agentResumedKind ? lastEvent.previousFinishedAt : (lastEvent.startedAt ?? lastEvent.ts));
           const isEndOfThisRun = end.endStatus !== 'unknown' && end.endedAt !== undefined && Date.parse(end.endedAt) > Date.parse(runStartedAt);
           diagnostics.detail('watcher_subagent_end_checked', { story: story.id, sessionId: session.sessionId, agentId: agent.agentId, toolUseId: agent.toolUseId, lastEventKind: lastEvent.kind, runStartedAt, endStatus: end.endStatus, endedAt: end.endedAt, matchedLineCount: end.matchedLineCount, silentSeconds: Math.round(silentMilliseconds / 1000), endCheckSilenceSeconds: endCheckSilenceMilliseconds / 1000, isEndOfThisRun, reason: isEndOfThisRun ? 'the parent transcript has an end notification for this agent after this run started, so agent_finished is logged although the metadata still says not finished (Claude Code does not set it back after TaskStop on a resumed agent)' : 'no end notification for this run yet; checked again when the parent transcript changes' });
@@ -210,7 +282,7 @@ async function tick(): Promise<number> {
           notifiedEnd = end;
         }
 
-        const cost = await readCost(transcriptPath, 'claude', currentConfig.prices);
+        const cost = await timePhase(phaseTimings, 'costReads', () => readCost(transcriptPath, 'claude', currentConfig.prices));
         const transcriptModel = cost.models[0]?.model;
         if (lastEvent === undefined) {
           await logRunEvent(storyFolder, story.id, 'aihub', agentStartedKind, {
@@ -227,7 +299,7 @@ async function tick(): Promise<number> {
         }
 
         if (agent.isFinished || notifiedEnd !== undefined) {
-          const end = notifiedEnd ?? await readSubagentEndStatus(session.sessionId, agent.agentId, agent.toolUseId);
+          const end = notifiedEnd ?? await timePhase(phaseTimings, 'endChecks', () => readSubagentEndStatus(session.sessionId, agent.agentId, agent.toolUseId));
           const endSource = notifiedEnd === undefined ? 'metadata finished flag' : 'parent transcript notification';
           const state = stoppedEndStatuses.has(end.endStatus) ? 'failed' : 'finished';
           endCheckParentMtimeByAgentId.delete(agent.agentId);
@@ -281,7 +353,7 @@ async function tick(): Promise<number> {
   }
 
   try {
-    await notifier.runPass(mcp.agentCommsStore, sessionLostInputs);
+    await timePhase(phaseTimings, 'notifier', () => notifier.runPass(mcp.agentCommsStore, sessionLostInputs));
     diagnostics.clearRepeating('notifier_pass_failed');
   } catch (error) {
     diagnostics.warnRepeating('notifier_pass_failed', 'notifier_pass_failed', { error: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'no notification this tick; the next tick runs the pass again' });
@@ -295,14 +367,19 @@ async function runTick(): Promise<void> {
   const startedAt = performance.now();
   let isFailed = false;
   let loggedEventCount = 0;
+  const phaseTimings = createTickPhaseTimings();
   try {
-    loggedEventCount = await tick();
+    loggedEventCount = await tick(phaseTimings);
   } catch (error) {
     isFailed = true;
     diagnostics.warnRepeating('watcher_tick_failed', 'watcher_tick_failed', { error: String(error), stack: error instanceof Error ? error.stack : undefined });
   }
 
   const elapsedMilliseconds = performance.now() - startedAt;
+  if (elapsedMilliseconds > slowTickMilliseconds) {
+    logSlowTick(phaseTimings, elapsedMilliseconds, isFailed, loggedEventCount);
+  }
+
   summaryTickCount += 1;
   summaryTotalMilliseconds += elapsedMilliseconds;
   summaryMaxMilliseconds = Math.max(summaryMaxMilliseconds, elapsedMilliseconds);

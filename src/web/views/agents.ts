@@ -3,7 +3,7 @@ import { appState } from '../shared/appState.ts';
 import type { SessionsResponse, View } from '../shared/types.ts';
 import { createPollLoop } from '../shell/poller.ts';
 import { agentsListKeys } from './agents/listKeys.ts';
-import { refresh } from './agents/refresh.ts';
+import { expireAgentTranscripts, refresh } from './agents/refresh.ts';
 import { setUpShell } from './agents/shell.ts';
 import { agentsState } from './agents/state.ts';
 
@@ -37,6 +37,7 @@ export const agentsView: View = {
     }
 
     agentsState.isActive = true;
+    expireAgentTranscripts();
     refreshLoop.start();
   },
   hide() {

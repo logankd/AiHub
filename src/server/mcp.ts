@@ -34,7 +34,11 @@ export function readAiHubStatus() {
   return { isUp: true, version: serverVersion, port, startedAt, web: webStatus };
 }
 
-export const agentCommsStore = createFileStore({ dataFolder: join(import.meta.dirname, '..', '..', 'data'), port });
+async function readDoneStoryIds(): Promise<Set<string>> {
+  return new Set((await listStories()).filter(storyState => storyState.isDone).map(storyState => storyState.id));
+}
+
+export const agentCommsStore = createFileStore({ dataFolder: join(import.meta.dirname, '..', '..', 'data'), port, readDoneStoryIds });
 
 async function readStoryState(story: string) {
   const storyState = (await listStories()).find(candidate => candidate.id === story);

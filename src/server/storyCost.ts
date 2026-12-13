@@ -4,11 +4,20 @@ import { readCost } from './cost.ts';
 import type { ModelPrice } from './config.ts';
 import type { TokenTotals } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
+import { dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from './idleCaches.ts';
 import { agentResumeSlackMilliseconds, logEvidence } from './runLog.ts';
 import type { RunEvent } from './runLog.ts';
 import { findTranscriptPath } from './sources/claudeSource.ts';
 
-const lastShapeKeyByStoryFolder = new Map<string, string>();
+const lastShapeKeyByStoryFolder = new Map<string, { shapeKey: string; lastUsedAt: number }>();
+
+// Dropping a story's key logs story_cost_read once more on its next read, so only stories whose cost nobody read
+// for an hour are dropped; a story still on screen keeps its key and adds no evidence line.
+registerIdleCachePruner('storyCost.lastShapeKeyByStoryFolder', nowMilliseconds => dropIdleEntries(
+  lastShapeKeyByStoryFolder,
+  entry => nowMilliseconds - entry.lastUsedAt > idleCacheMilliseconds,
+  'story cost not read in the last hour',
+));
 
 export interface StoryCostPart {
   kind: 'session' | 'agent';
@@ -129,8 +138,9 @@ export async function readStoryCost(story: { id: string; folder: string }, runEv
   }
 
   const shapeKey = JSON.stringify([[...sessionIds].sort(), parts.filter(part => part.kind === 'agent').map(part => part.id).sort(), [...missingSessionIds].sort(), [...unpricedModels].sort()]);
-  if (lastShapeKeyByStoryFolder.get(story.folder) !== shapeKey) {
-    lastShapeKeyByStoryFolder.set(story.folder, shapeKey);
+  const lastShape = lastShapeKeyByStoryFolder.get(story.folder);
+  lastShapeKeyByStoryFolder.set(story.folder, { shapeKey, lastUsedAt: Date.now() });
+  if (lastShape?.shapeKey !== shapeKey) {
     const costDetails = {
       sessionIds,
       missingSessionIds,

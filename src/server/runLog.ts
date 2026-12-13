@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { appendFile, lstat, mkdir, open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
 import * as diagnostics from './diagnostics.ts';
+import { dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from './idleCaches.ts';
 import { parseState } from './stories.ts';
 
 export type RunEventSource = 'aihub' | 'orchestrator' | 'logger';
@@ -85,10 +86,23 @@ const runLinePattern = /^Run:[ \t]*(\S.*)$/m;
 const runIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const newlineByte = 0x0a;
 const runsFolderCheckMilliseconds = 60_000;
-const runsByPath = new Map<string, { mtimeMs: number; size: number; carried: Buffer; lineCount: number; events: RunEvent[] }>();
+const runsByPath = new Map<string, { mtimeMs: number; size: number; carried: Buffer; lineCount: number; events: RunEvent[]; lastUsedAt: number }>();
 const runsFolderCheckByStoryFolder = new Map<string, { checkedAt: number; storyRoot: string; realRunsFolder: string; isInsideStoryRoot: boolean }>();
 const agentLifecycleKinds = new Set(['agent_started', 'agent_resumed', 'agent_finished']);
 export const agentResumeSlackMilliseconds = 5000;
+
+// A run log neither written nor read within the hour is dropped; the next read rebuilds it from offset 0.
+registerIdleCachePruner('runLog.runsByPath', nowMilliseconds => dropIdleEntries(
+  runsByPath,
+  run => nowMilliseconds - Math.max(run.mtimeMs, run.lastUsedAt) > idleCacheMilliseconds,
+  'run log not written and not read in the last hour',
+));
+// Each check is only trusted for a minute, so one older than an hour is never used again.
+registerIdleCachePruner('runLog.runsFolderCheckByStoryFolder', nowMilliseconds => dropIdleEntries(
+  runsFolderCheckByStoryFolder,
+  check => nowMilliseconds - check.checkedAt > idleCacheMilliseconds,
+  'runs folder check older than an hour',
+));
 
 export function runLogPath(storyFolder: string, runId: string): string {
   return join(storyFolder, runsFolderName, `${runId}${runLineSuffix}`);
@@ -267,6 +281,7 @@ async function readRunFile(path: string): Promise<RunEvent[]> {
   const { mtimeMs, size } = await stat(path);
   const cached = runsByPath.get(path);
   if (cached !== undefined && cached.size === size && cached.mtimeMs === mtimeMs) {
+    cached.lastUsedAt = Date.now();
     return cached.events;
   }
 
@@ -302,7 +317,7 @@ async function readRunFile(path: string): Promise<RunEvent[]> {
 
   const events = isIncremental ? cached.events.concat(newEvents) : newEvents;
   const carried = Buffer.from(buffer.subarray(lastNewline + 1));
-  runsByPath.set(path, { mtimeMs, size, carried, lineCount, events });
+  runsByPath.set(path, { mtimeMs, size, carried, lineCount, events, lastUsedAt: Date.now() });
   diagnostics.detail('run_log_read', {
     path,
     mode: isIncremental ? 'incremental' : 'full rebuild',

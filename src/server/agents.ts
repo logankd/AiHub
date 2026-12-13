@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { assertRealPathUnder, buildVisibleArgs, checkLaunchRequest, findResponseProblems, isAgentId, isProcessId, isProcessStartTime, parseAgentResult, resolveOutputPath, roleProfiles, writeOutputFile } from './agentProfiles.ts';
 import type { LaunchRequest } from './agentProfiles.ts';
 import * as config from './config.ts';
-import { readCost } from './cost.ts';
+import { checkpointCostCache, readCost } from './cost.ts';
+import { pruneIdleCaches } from './idleCaches.ts';
 import * as diagnostics from './diagnostics.ts';
 import { isSameStartTime, killTree, readProcessLiveness, readProcessStartTime, readProcessStartTimes, startTimeToleranceMilliseconds } from './processes.ts';
 import type { KillOutcome, ProcessProbe } from './processes.ts';
@@ -872,6 +873,11 @@ async function reconcileAll(isBoot: boolean): Promise<void> {
   try {
     if (Date.now() - lastPruneMilliseconds >= pruneEveryMilliseconds) {
       await pruneFinishedRecords('hourly tick');
+      // Boot already checkpoints in openCostCacheAtBoot, and a slow cache open must not hold up the reconcile pass.
+      if (!isBoot) {
+        void checkpointCostCache('hourly tick');
+      }
+      pruneIdleCaches('hourly tick');
     }
 
     const runningRecords = listRecords().filter(candidate => candidate.state === 'running');

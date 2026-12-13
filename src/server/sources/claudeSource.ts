@@ -3,8 +3,10 @@ import { existsSync } from 'node:fs';
 import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import * as diagnostics from '../diagnostics.ts';
+import { capInsertionOrder, dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from '../idleCaches.ts';
 import type { AgentSummary, SessionSource, SessionSummary, TranscriptEntry, TranscriptView } from './sessionSource.ts';
 
 const claudeFolder = join(homedir(), '.claude');
@@ -46,6 +48,7 @@ const cache = new Map<string, CacheEntry>();
 const sessionTitles = new Map<string, SessionTitles>();
 // The first prompt of an agent never changes, so the role found in it is kept for good. Null means no role file was named.
 const agentRoleNames = new Map<string, string | null>();
+const agentRoleNamesMaximumCount = 2000;
 const transcriptPaths = new Map<string, string>();
 const lastMissingScans = new Map<string, number>();
 const sharedSessionsMilliseconds = 1000;
@@ -128,6 +131,9 @@ async function readAgentRoleName(agentId: string, agentTranscriptPath: string): 
   diagnostics.detail('agent_role_detected', { agentId, roleName: roleName ?? null, headLength: head.length });
   return roleName;
 }
+
+// The agent id carries no time; a dropped role is read again from the transcript head on its next use.
+registerIdleCachePruner('claudeSource.agentRoleNames', () => capInsertionOrder(agentRoleNames, agentRoleNamesMaximumCount, `newest ${agentRoleNamesMaximumCount} agent ids in insertion order`));
 
 // Turns a model id such as claude-sonnet-5-5 into its family name; anything else is returned as it is.
 function shortModelName(model: unknown): string | undefined {
@@ -297,7 +303,7 @@ export function findLastAssistantText(lines: string[]): string | undefined {
   return undefined;
 }
 
-const lastAssistantTexts = new Map<string, { mtimeMs: number; size: number; text: string | undefined }>();
+const lastAssistantTexts = new Map<string, { mtimeMs: number; size: number; text: string | undefined; lastUsedAt: number }>();
 
 export async function readLastAssistantText(sessionId: string): Promise<string | undefined> {
   const transcriptPath = await findTranscriptPath(sessionId);
@@ -308,14 +314,22 @@ export async function readLastAssistantText(sessionId: string): Promise<string |
   const fileStat = await stat(transcriptPath);
   const cached = lastAssistantTexts.get(transcriptPath);
   if (cached && cached.mtimeMs === fileStat.mtimeMs && cached.size === fileStat.size) {
+    cached.lastUsedAt = Date.now();
     return cached.text;
   }
 
   const { lines } = await readCompleteLines(transcriptPath, true);
   const text = findLastAssistantText(lines);
-  lastAssistantTexts.set(transcriptPath, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, text });
+  lastAssistantTexts.set(transcriptPath, { mtimeMs: fileStat.mtimeMs, size: fileStat.size, text, lastUsedAt: Date.now() });
   return text;
 }
+
+// A transcript that is neither written nor asked for within the hour is dropped; the next ask reads its tail again.
+registerIdleCachePruner('claudeSource.lastAssistantTexts', nowMilliseconds => dropIdleEntries(
+  lastAssistantTexts,
+  entry => nowMilliseconds - Math.max(entry.mtimeMs, entry.lastUsedAt) > idleCacheMilliseconds,
+  'transcript not written and not asked for in the last hour',
+));
 
 export const sessionIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const agentIdPattern = /^[A-Za-z0-9-]{1,64}$/;
@@ -385,7 +399,9 @@ const lineTimestampPattern = /"timestamp":"([^"]+)"/;
 // with the tool_result of the Agent tool call, whose is_error is true when it failed. 'unknown' when neither is
 // found yet. endedAt is the timestamp of the first line of the last unbroken stretch of lines with the final
 // status, so a notification the parent read late does not move the end later.
-export async function readSubagentEndStatus(parentSessionId: string, agentId: string, toolUseId: string | undefined): Promise<SubagentEnd> {
+// This whole-file version is no longer called: it is kept as the oracle that readSubagentEndStatus (the incremental
+// index below) is compared against on real transcripts.
+export async function readSubagentEndStatusFullScan(parentSessionId: string, agentId: string, toolUseId: string | undefined): Promise<SubagentEnd> {
   const parentTranscriptPath = await findTranscriptPath(parentSessionId);
   if (parentTranscriptPath === undefined || !agentIdPattern.test(agentId)) {
     return { endStatus: 'unknown', endedAt: undefined, matchedLineCount: 0 };
@@ -427,6 +443,236 @@ export async function readSubagentEndStatus(parentSessionId: string, agentId: st
   }
 
   return { endStatus, endedAt, matchedLineCount };
+}
+
+// One line that names an agent. status is undefined when the line names the agent's tag but has no known <status>
+// after it: such a line still hides the lower-priority markers of the same line, as in the full scan.
+interface EndStatusLineMatch {
+  lineNumber: number;
+  timestamp: string;
+  status: SubagentEndStatus | undefined;
+}
+
+interface EndStatusMatches {
+  byTaskId: Map<string, EndStatusLineMatch[]>;
+  byToolUseIdTag: Map<string, EndStatusLineMatch[]>;
+  failedByToolResultId: Map<string, EndStatusLineMatch[]>;
+}
+
+// The end-status index of one parent transcript, read from the last offset only. carried holds the bytes of a last
+// line that has no newline yet.
+interface ParentEndStatusIndex {
+  offset: number;
+  carried: Buffer;
+  lineCount: number;
+  matches: EndStatusMatches;
+  lastUsedAt: number;
+  advancing: Promise<void>;
+}
+
+const endStatusIndexChunkBytes = 1024 * 1024;
+const endStatusIndexIdleMilliseconds = 60 * 60 * 1000;
+const newlineByte = 10;
+const taskIdTagPattern = /<task-id>([^<]*)<\/task-id>/g;
+const toolUseIdTagPattern = /<tool-use-id>([^<]*)<\/tool-use-id>/g;
+const toolResultIdPattern = /"tool_use_id":"([^"]*)"/g;
+const toolResultErrorMarker = '"is_error":true';
+const endStatusIndexes = new Map<string, ParentEndStatusIndex>();
+
+function createEndStatusMatches(): EndStatusMatches {
+  return { byTaskId: new Map(), byToolUseIdTag: new Map(), failedByToolResultId: new Map() };
+}
+
+function createParentEndStatusIndex(): ParentEndStatusIndex {
+  return { offset: 0, carried: Buffer.alloc(0), lineCount: 0, matches: createEndStatusMatches(), lastUsedAt: Date.now(), advancing: Promise.resolve() };
+}
+
+function addLineMatch(matchesByKey: Map<string, EndStatusLineMatch[]>, key: string, match: EndStatusLineMatch): void {
+  const keyMatches = matchesByKey.get(key);
+  if (keyMatches === undefined) {
+    matchesByKey.set(key, [match]);
+  } else {
+    keyMatches.push(match);
+  }
+}
+
+// The first index of each distinct value the pattern captures in the line, as indexOf of that value's tag would give.
+function findFirstTagIndexes(line: string, tagPattern: RegExp): Map<string, number> {
+  const firstIndexByValue = new Map<string, number>();
+  for (const tagMatch of line.matchAll(tagPattern)) {
+    if (!firstIndexByValue.has(tagMatch[1])) {
+      firstIndexByValue.set(tagMatch[1], tagMatch.index);
+    }
+  }
+
+  return firstIndexByValue;
+}
+
+function readStatusAfter(line: string, tagIndex: number): SubagentEndStatus | undefined {
+  const statusText = line.slice(tagIndex).match(endStatusPattern)?.[1];
+  return statusText !== undefined && knownEndStatuses.has(statusText) ? statusText as SubagentEndStatus : undefined;
+}
+
+// Records every agent this line could end, for all agents at once, with the same tests the full scan makes per agent.
+function indexEndStatusLine(matches: EndStatusMatches, line: string, lineNumber: number): void {
+  const timestamp = line.match(lineTimestampPattern)?.[1];
+  if (timestamp === undefined) {
+    return;
+  }
+
+  for (const [taskId, tagIndex] of findFirstTagIndexes(line, taskIdTagPattern)) {
+    addLineMatch(matches.byTaskId, taskId, { lineNumber, timestamp, status: readStatusAfter(line, tagIndex) });
+  }
+
+  for (const [toolUseId, tagIndex] of findFirstTagIndexes(line, toolUseIdTagPattern)) {
+    addLineMatch(matches.byToolUseIdTag, toolUseId, { lineNumber, timestamp, status: readStatusAfter(line, tagIndex) });
+  }
+
+  if (line.includes(toolResultErrorMarker)) {
+    for (const toolResultId of findFirstTagIndexes(line, toolResultIdPattern).keys()) {
+      addLineMatch(matches.failedByToolResultId, toolResultId, { lineNumber, timestamp, status: 'failed' });
+    }
+  }
+}
+
+// Per line, the task-id tag wins over the tool-use-id tag, which wins over a failed tool_result: later writes overwrite.
+function collectAgentLineMatches(matches: EndStatusMatches, agentId: string, toolUseId: string | undefined, matchByLineNumber: Map<number, EndStatusLineMatch>): void {
+  if (toolUseId !== undefined) {
+    for (const match of matches.failedByToolResultId.get(toolUseId) ?? []) {
+      matchByLineNumber.set(match.lineNumber, match);
+    }
+
+    for (const match of matches.byToolUseIdTag.get(toolUseId) ?? []) {
+      matchByLineNumber.set(match.lineNumber, match);
+    }
+  }
+
+  for (const match of matches.byTaskId.get(agentId) ?? []) {
+    matchByLineNumber.set(match.lineNumber, match);
+  }
+}
+
+function foldEndStatus(matchByLineNumber: Map<number, EndStatusLineMatch>): SubagentEnd {
+  let endStatus: SubagentEndStatus = 'unknown';
+  let endedAt: string | undefined;
+  let matchedLineCount = 0;
+  const orderedMatches = [...matchByLineNumber.values()].sort((first, second) => first.lineNumber - second.lineNumber);
+  for (const match of orderedMatches) {
+    if (match.status === undefined) {
+      continue;
+    }
+
+    matchedLineCount += 1;
+    if (match.status !== endStatus) {
+      endStatus = match.status;
+      endedAt = match.timestamp;
+    }
+  }
+
+  return { endStatus, endedAt, matchedLineCount };
+}
+
+function pruneIdleEndStatusIndexes(now: number): void {
+  for (const [transcriptPath, index] of endStatusIndexes) {
+    if (now - index.lastUsedAt > endStatusIndexIdleMilliseconds) {
+      endStatusIndexes.delete(transcriptPath);
+      diagnostics.detail('subagent_end_index_dropped', { parentTranscriptPath: transcriptPath, offset: index.offset, lineCount: index.lineCount, idleMinutes: Math.round((now - index.lastUsedAt) / 60_000), reason: 'no end check asked for this parent transcript for an hour; the next check rebuilds the index from offset 0' });
+    }
+  }
+}
+
+// Reads [offset, size) of the parent transcript and indexes the complete lines, as cost.ts advance does.
+async function advanceEndStatusIndex(parentTranscriptPath: string, index: ParentEndStatusIndex): Promise<void> {
+  const startedAt = performance.now();
+  const fileHandle = await open(parentTranscriptPath, 'r');
+  try {
+    const fileSize = (await fileHandle.stat()).size;
+    if (fileSize < index.offset) {
+      diagnostics.warn('subagent_end_index_rebuilt', { parentTranscriptPath, fileSize, previousOffset: index.offset, previousLineCount: index.lineCount, previousTaskIdCount: index.matches.byTaskId.size, action: 'the parent transcript shrank since the last read, so the end-status index is dropped and the whole file is read again from offset 0' });
+      index.offset = 0;
+      index.carried = Buffer.alloc(0);
+      index.lineCount = 0;
+      index.matches = createEndStatusMatches();
+    }
+
+    const startOffset = index.offset;
+    const startLineCount = index.lineCount;
+    let chunkCount = 0;
+    while (index.offset < fileSize) {
+      const length = Math.min(endStatusIndexChunkBytes, fileSize - index.offset);
+      const chunk = Buffer.alloc(length);
+      await fileHandle.read(chunk, 0, length, index.offset);
+      index.offset += length;
+      chunkCount += 1;
+
+      const buffer = Buffer.concat([index.carried, chunk]);
+      const lastNewline = buffer.lastIndexOf(newlineByte);
+      index.carried = Buffer.from(buffer.subarray(lastNewline + 1));
+      if (lastNewline >= 0) {
+        for (const line of buffer.toString('utf8', 0, lastNewline).split('\n')) {
+          indexEndStatusLine(index.matches, line, index.lineCount);
+          index.lineCount += 1;
+        }
+      }
+
+      await yieldToEventLoop();
+    }
+
+    if (index.offset !== startOffset) {
+      diagnostics.detail('subagent_end_index_advanced', {
+        parentTranscriptPath,
+        startOffset,
+        endOffset: index.offset,
+        bytesRead: index.offset - startOffset,
+        chunkCount,
+        newLineCount: index.lineCount - startLineCount,
+        totalLineCount: index.lineCount,
+        carriedBytes: index.carried.length,
+        taskIdCount: index.matches.byTaskId.size,
+        toolUseIdTagCount: index.matches.byToolUseIdTag.size,
+        failedToolResultIdCount: index.matches.failedByToolResultId.size,
+        milliseconds: Math.round(performance.now() - startedAt),
+      });
+    }
+  } finally {
+    await fileHandle.close();
+  }
+}
+
+// How a subagent ended: the same answer as readSubagentEndStatusFullScan (see its comment for the rules), read from one
+// index per parent transcript that only reads the bytes added since the last check. All silent agents of a parent
+// share that index. A carried last line without a newline is matched too, without being stored, as the full scan does.
+export async function readSubagentEndStatus(parentSessionId: string, agentId: string, toolUseId: string | undefined): Promise<SubagentEnd> {
+  const parentTranscriptPath = await findTranscriptPath(parentSessionId);
+  if (parentTranscriptPath === undefined || !agentIdPattern.test(agentId)) {
+    return { endStatus: 'unknown', endedAt: undefined, matchedLineCount: 0 };
+  }
+
+  const now = Date.now();
+  pruneIdleEndStatusIndexes(now);
+  let index = endStatusIndexes.get(parentTranscriptPath);
+  if (index === undefined) {
+    index = createParentEndStatusIndex();
+    endStatusIndexes.set(parentTranscriptPath, index);
+  }
+
+  index.lastUsedAt = now;
+  const currentIndex = index;
+  // One read at a time per parent: a second caller waits for the first and then reads only what is still new.
+  const advancing = currentIndex.advancing.catch(() => undefined).then(() => advanceEndStatusIndex(parentTranscriptPath, currentIndex));
+  currentIndex.advancing = advancing;
+  await advancing;
+
+  const validToolUseId = toolUseId !== undefined && toolUseIdPattern.test(toolUseId) ? toolUseId : undefined;
+  const matchByLineNumber = new Map<number, EndStatusLineMatch>();
+  collectAgentLineMatches(currentIndex.matches, agentId, validToolUseId, matchByLineNumber);
+  if (currentIndex.carried.length > 0) {
+    const carriedLineMatches = createEndStatusMatches();
+    indexEndStatusLine(carriedLineMatches, currentIndex.carried.toString('utf8'), currentIndex.lineCount);
+    collectAgentLineMatches(carriedLineMatches, agentId, validToolUseId, matchByLineNumber);
+  }
+
+  return foldEndStatus(matchByLineNumber);
 }
 
 const emptyView: TranscriptView = { version: 0, entries: [], isTailTooLarge: false };

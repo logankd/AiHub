@@ -92,6 +92,7 @@ export interface ProgressKeepResult {
 export interface Cursor {
   lastItemId: string;
   itemIndex: number;
+  lastReturnedItemId?: string;
 }
 
 export interface StoryRef {

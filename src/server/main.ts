@@ -2,16 +2,19 @@ import { execFile } from 'node:child_process';
 import express from 'express';
 import { homedir } from 'node:os';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { IncomingMessage } from 'node:http';
+import { Session as InspectorSession } from 'node:inspector/promises';
 import { basename, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { WebSocketServer } from 'ws';
 import { answerRun } from './answerRun.ts';
 import { agySource, agyTranscriptPath, isConversationId, lookUpAgyExecutable, readConversationTranscript } from './sources/agySource.ts';
 import { claudeExecutablePath, claudeSource, findTranscriptPath, isPidAlive, listSessionsShared, resolveClaudeExecutable, sessionIdPattern } from './sources/claudeSource.ts';
 import { CommsRefusedError, mapProgressByRowId, orchestratorName, panelName } from './agentComms.ts';
+import type { CommsItem, StoryRef } from './agentComms.ts';
 import { checkLiveness, registerAgent } from './agentIdentity.ts';
 import { assertRealPathUnder } from './agentProfiles.ts';
 import { getAgentStatus, getRecord, isAgentId, killAgent, killRunningHeadless, LaunchRefusedError, listAgentStatuses, listRecords, listRunningHeadless, recordToStatus, rerunAgent, setRunnerRegistrar, startReconciler } from './agents.ts';
@@ -29,8 +32,9 @@ import { startHubScheduler } from './hubScheduler.ts';
 import { calendarSource, openHubStore } from './hubStore.ts';
 import type { HubStore } from './hubStore.ts';
 import * as hostedChats from './hostedChats.ts';
+import { capInsertionOrder, registerIdleCachePruner } from './idleCaches.ts';
 import { runInboxSummary } from './inboxSummary.ts';
-import { readCost } from './cost.ts';
+import { openCostCacheAtBoot, readCost } from './cost.ts';
 import { buildBriefText } from './brief.ts';
 import { startBriefScheduler } from './briefScheduler.ts';
 import * as slackSender from './slackSender.ts';
@@ -68,6 +72,7 @@ const missingStoryError = 'No story with a Session: line under a configured root
 const storyIdError = 'Story id must match ^[a-z0-9][a-z0-9-]{0,63}$';
 const emptyTranscript: TranscriptView = { version: 0, entries: [], isTailTooLarge: false };
 const loggedKeys = new Set<string>();
+const loggedKeysMaximumCount = 5000;
 const allowedHosts = [`127.0.0.1:${port}`, `localhost:${port}`];
 const allowedOrigins = [`http://127.0.0.1:${port}`, `http://localhost:${port}`];
 const execFileAsync = promisify(execFile);
@@ -77,6 +82,9 @@ const runnerChildPidsByRunKey = new Map<string, number>();
 let shellPath: string | undefined;
 
 const sources: SessionSource[] = [claudeSource, agySource];
+
+// The keys name agent and session ids with no time attached; a dropped key only lets its line log once more.
+registerIdleCachePruner('main.loggedKeys', () => capInsertionOrder(loggedKeys, loggedKeysMaximumCount, `newest ${loggedKeysMaximumCount} keys in insertion order`));
 
 // Each tool name becomes a PowerShell function in the AiHub shell. Running it opens the chat as an AiHub tab instead of inside the shell.
 const shellShim = sources
@@ -245,8 +253,48 @@ async function stopAll(reason: string, isStoppingHeadless = false): Promise<void
 
   await terminals.killAll(`AiHub stopping (${reason})`);
   await hostedChats.flush(3000);
+  await mcp.agentCommsStore.flushSidecar(`AiHub stopping (${reason})`);
   process.exit(0);
 }
+
+const slowRouteMilliseconds = 1000;
+const profileRoutePath = '/api/diagnostics/profile';
+
+// A long-poll handler sets longPollHeldSince when it starts holding the request and longPollHeldMilliseconds when it
+// stops. A client that leaves mid-hold closes the response before the second is set, so the first one counts then.
+function readLongPollHeldMilliseconds(locals: Record<string, unknown>): number {
+  if (typeof locals.longPollHeldMilliseconds === 'number') {
+    return locals.longPollHeldMilliseconds;
+  }
+
+  return typeof locals.longPollHeldSince === 'number' ? performance.now() - locals.longPollHeldSince : 0;
+}
+
+// Names the HTTP handler that ran long: route path (the pattern, not the URL with ids), method, status and time.
+app.use((request, response, next) => {
+  const startedAt = performance.now();
+  response.on('close', () => {
+    // A long-poll route records how long it held the request on purpose; only the rest counts as slow.
+    const milliseconds = performance.now() - startedAt - readLongPollHeldMilliseconds(response.locals);
+    if (milliseconds <= slowRouteMilliseconds || request.path === profileRoutePath) {
+      return;
+    }
+
+    const routePath = request.route?.path === undefined ? undefined : `${request.baseUrl}${String(request.route.path)}`;
+    diagnostics.warn('route_slow', {
+      method: request.method,
+      routePath: routePath ?? null,
+      path: request.path,
+      status: response.statusCode,
+      milliseconds: Math.round(milliseconds),
+      slowRouteMilliseconds,
+      isFinished: response.writableFinished,
+      reason: routePath === undefined ? 'an HTTP request ran over a second and matched no route (static files, a 403 or a 404)' : 'an HTTP handler ran over a second; isFinished false means the client closed the connection before the answer was sent',
+    });
+  });
+
+  next();
+});
 
 app.use((request, response, next) => {
   if (!isLocalRequest(request)) {
@@ -270,6 +318,61 @@ app.delete('/mcp', mcp.rejectMethod);
 app.post('/mcp/agent', mcp.handleAgentPost);
 app.get('/mcp/agent', mcp.rejectMethod);
 app.delete('/mcp/agent', mcp.rejectMethod);
+
+const defaultProfileSeconds = 30;
+const maximumProfileSeconds = 120;
+let runningProfile: { startedAt: string; seconds: number } | undefined;
+
+// Records a CPU profile of the AiHub process for the given seconds and writes it as a .cpuprofile file (open it in
+// Chrome DevTools, Performance tab) into the logs folder.
+async function recordCpuProfile(seconds: number): Promise<{ profilePath: string; bytes: number; nodeCount: number }> {
+  const session = new InspectorSession();
+  session.connect();
+  try {
+    await session.post('Profiler.enable');
+    await session.post('Profiler.start');
+    await delay(seconds * 1000);
+    const { profile } = await session.post('Profiler.stop');
+    const logFolder = diagnostics.logFolder();
+    mkdirSync(logFolder, { recursive: true });
+    const profilePath = join(logFolder, `aihub-${new Date().toISOString().replace(/[:.]/g, '-')}.cpuprofile`);
+    const profileText = JSON.stringify(profile);
+    await writeFile(profilePath, profileText, 'utf8');
+    return { profilePath, bytes: Buffer.byteLength(profileText), nodeCount: profile.nodes.length };
+  } finally {
+    session.disconnect();
+  }
+}
+
+app.get(profileRoutePath, async (request, response) => {
+  const requestedSeconds = request.query.seconds === undefined ? defaultProfileSeconds : Number(request.query.seconds);
+  if (!Number.isFinite(requestedSeconds) || requestedSeconds <= 0) {
+    diagnostics.warn('cpu_profile_refused', { requestedSeconds: String(request.query.seconds), reason: 'seconds is not a positive number' });
+    response.status(400).json({ error: 'seconds must be a positive number' });
+    return;
+  }
+
+  if (runningProfile !== undefined) {
+    diagnostics.warn('cpu_profile_refused', { requestedSeconds, runningStartedAt: runningProfile.startedAt, runningSeconds: runningProfile.seconds, reason: 'a CPU profile is already running; only one runs at a time' });
+    response.status(409).json({ error: 'A CPU profile is already running', startedAt: runningProfile.startedAt, seconds: runningProfile.seconds });
+    return;
+  }
+
+  const seconds = Math.min(requestedSeconds, maximumProfileSeconds);
+  runningProfile = { startedAt: new Date().toISOString(), seconds };
+  diagnostics.log('cpu_profile_started', { seconds, requestedSeconds, maximumProfileSeconds, logFolder: diagnostics.logFolder() });
+  const startedAt = performance.now();
+  try {
+    const { profilePath, bytes, nodeCount } = await recordCpuProfile(seconds);
+    diagnostics.log('cpu_profile_written', { profilePath, seconds, bytes, nodeCount, milliseconds: Math.round(performance.now() - startedAt), meaning: 'open the file in Chrome DevTools (Performance tab, load profile) to see what held the event loop' });
+    response.json({ profilePath, seconds, requestedSeconds });
+  } catch (error) {
+    diagnostics.warn('cpu_profile_failed', { seconds, failure: String(error), stack: error instanceof Error ? error.stack : undefined, milliseconds: Math.round(performance.now() - startedAt), action: 'no profile file is written; a new profile can be asked for at once' });
+    response.status(500).json({ error: `CPU profile failed: ${String(error)}` });
+  } finally {
+    runningProfile = undefined;
+  }
+});
 
 async function readHubSettingsNow() {
   return config.readHubSettings((await config.readConfig()).config);
@@ -441,6 +544,104 @@ app.get('/api/stories/:story/findings', async (request, response) => {
   response.set('X-Content-Type-Options', 'nosniff').type('text/plain').send(findings);
 });
 
+const maxInboxWaitSeconds = 60;
+const inboxItemIdPattern = /^[A-Za-z0-9-]{1,128}$/;
+
+interface InboxSelection {
+  items: CommsItem[];
+  droppedByAfterCount: number;
+}
+
+interface StoryLiveness {
+  isAnyLive: boolean;
+  runningRowCount: number;
+  liveAgentId: string | null;
+  liveReason: string | null;
+  endedIdentities: { agentId: string; label: string; reason: string }[];
+}
+
+function parseInboxWaitQuery(query: Record<string, unknown>): { afterItemId: string | undefined; waitSeconds: number } | { error: string } {
+  const { after, waitSeconds } = query;
+  if (after !== undefined && (typeof after !== 'string' || !inboxItemIdPattern.test(after))) {
+    return { error: 'after must be one item id (1 to 128 letters, digits or hyphens)' };
+  }
+
+  if (waitSeconds !== undefined && (typeof waitSeconds !== 'string' || !/^\d{1,6}$/.test(waitSeconds))) {
+    return { error: `waitSeconds must be a whole number of seconds; values over ${maxInboxWaitSeconds} are capped at ${maxInboxWaitSeconds}` };
+  }
+
+  return { afterItemId: after, waitSeconds: waitSeconds === undefined ? 0 : Math.min(Number(waitSeconds), maxInboxWaitSeconds) };
+}
+
+// The unread orchestrator items (from the read_inbox cursor), keeping only those after afterItemId in the journal.
+async function selectInboxItems(storyRef: StoryRef, afterItemId: string | undefined): Promise<InboxSelection> {
+  const unreadItems = await mcp.agentCommsStore.peekUnread(storyRef, orchestratorName);
+  if (afterItemId === undefined || unreadItems.length === 0) {
+    return { items: unreadItems, droppedByAfterCount: 0 };
+  }
+
+  const journalItems = await mcp.agentCommsStore.readItems(storyRef);
+  const afterIndex = journalItems.findIndex(item => item.id === afterItemId);
+  if (afterIndex === -1) {
+    return { items: unreadItems, droppedByAfterCount: 0 };
+  }
+
+  const laterItemIds = new Set(journalItems.slice(afterIndex + 1).map(item => item.id));
+  const items = unreadItems.filter(item => laterItemIds.has(item.id));
+  return { items, droppedByAfterCount: unreadItems.length - items.length };
+}
+
+async function holdUntilInboxItems(storyRef: StoryRef, afterItemId: string | undefined, deadline: number, signal: AbortSignal): Promise<{ selection: InboxSelection; wakeCount: number }> {
+  let selection = await selectInboxItems(storyRef, afterItemId);
+  let wakeCount = 0;
+  while (selection.items.length === 0 && !signal.aborted) {
+    const remainingMilliseconds = deadline - performance.now();
+    if (remainingMilliseconds <= 0) {
+      break;
+    }
+
+    const outcome = await mcp.agentCommsStore.waitForNewItem(storyRef.story, remainingMilliseconds, signal);
+    if (outcome === 'item') {
+      wakeCount += 1;
+      selection = await selectInboxItems(storyRef, afterItemId);
+    }
+  }
+
+  return { selection, wakeCount };
+}
+
+// Whether any agent of the story is live, by the /live-agents rule: a running agent_status row, or an identity that
+// passes checkLiveness. It stops at the first live answer, so a waiter's call does not check every identity.
+async function readStoryLiveness(storyId: string): Promise<StoryLiveness> {
+  const statuses = await listAgentStatuses(storyId);
+  const runningRowCount = statuses.filter(status => status.state === 'running').length;
+  if (runningRowCount > 0) {
+    return { isAnyLive: true, runningRowCount, liveAgentId: null, liveReason: 'agent_status has a running row', endedIdentities: [] };
+  }
+
+  let uncachedRead: ReturnType<typeof listAgentStatuses> | undefined;
+  const readStatuses = async (statusStoryId: string, isUncached?: boolean) => {
+    if (isUncached !== true) {
+      return statuses;
+    }
+
+    uncachedRead ??= listAgentStatuses(statusStoryId);
+    return await uncachedRead;
+  };
+  const nowMilliseconds = Date.now();
+  const endedIdentities: StoryLiveness['endedIdentities'] = [];
+  for (const agent of await mcp.agentCommsStore.listAgents(storyId)) {
+    const liveness = await checkLiveness(mcp.agentCommsStore, agent, readStatuses, nowMilliseconds);
+    if (liveness.isLive) {
+      return { isAnyLive: true, runningRowCount, liveAgentId: agent.agentId, liveReason: 'the identity passes checkLiveness (registry run running, linked subagent running, or registered and not linked for under 10 minutes)', endedIdentities: [] };
+    }
+
+    endedIdentities.push({ agentId: agent.agentId, label: agent.label, reason: liveness.reason });
+  }
+
+  return { isAnyLive: false, runningRowCount, liveAgentId: null, liveReason: null, endedIdentities };
+}
+
 app.get('/api/stories/:story/inbox', async (request, response) => {
   if (!stories.isStoryId(request.params.story)) {
     response.status(400).json({ error: storyIdError });
@@ -453,8 +654,44 @@ app.get('/api/stories/:story/inbox', async (request, response) => {
     return;
   }
 
-  const items = await mcp.agentCommsStore.peekUnread({ story: story.id, folder: join(story.root, story.id) }, orchestratorName);
-  response.json({ items });
+  const waitQuery = parseInboxWaitQuery(request.query);
+  if ('error' in waitQuery) {
+    response.status(400).json({ error: waitQuery.error });
+    return;
+  }
+
+  const storyRef = { story: story.id, folder: join(story.root, story.id) };
+  const serverCursorItemId = mcp.agentCommsStore.readLastReturnedItemId(story.id, orchestratorName);
+  const afterItemId = waitQuery.afterItemId ?? serverCursorItemId;
+  const afterSource = waitQuery.afterItemId !== undefined ? 'query' : serverCursorItemId !== undefined ? 'server cursor (the last item read_inbox returned)' : 'none';
+  const abortController = new AbortController();
+  response.on('close', () => {
+    if (!response.writableFinished) {
+      abortController.abort();
+    }
+  });
+
+  const heldSince = performance.now();
+  response.locals.longPollHeldSince = heldSince;
+  const { selection, wakeCount } = await holdUntilInboxItems(storyRef, afterItemId, heldSince + waitQuery.waitSeconds * 1000, abortController.signal);
+  const heldMilliseconds = Math.round(performance.now() - heldSince);
+  response.locals.longPollHeldMilliseconds = heldMilliseconds;
+  const waitFields = { story: story.id, waitSeconds: waitQuery.waitSeconds, afterItemId: afterItemId ?? null, afterSource, heldMilliseconds, wakeCount, droppedByAfterCount: selection.droppedByAfterCount };
+  if (abortController.signal.aborted) {
+    diagnostics.detail('story_inbox_wait_abandoned', { ...waitFields, meaning: 'the client closed the connection while the request was held; its waiter was removed and nothing was sent' });
+    return;
+  }
+
+  const liveness = await readStoryLiveness(story.id);
+  diagnostics.detail('story_inbox_answered', {
+    ...waitFields,
+    itemCount: selection.items.length,
+    itemIds: selection.items.map(item => item.id),
+    outcome: selection.items.length > 0 ? 'items' : 'timeout',
+    ...liveness,
+    meaning: 'the inbox route answered with the unread orchestrator items after afterItemId (held up to waitSeconds for a new item) and isAnyLive, by the same rule as /live-agents but stopping at the first live agent',
+  });
+  response.json({ items: selection.items, ...liveness, afterItemId: afterItemId ?? null, afterSource, heldMilliseconds, waitSeconds: waitQuery.waitSeconds });
 });
 
 app.get('/api/stories/:story/live-agents', async (request, response) => {
@@ -470,15 +707,32 @@ app.get('/api/stories/:story/live-agents', async (request, response) => {
   }
 
   const statuses = await listAgentStatuses(story.id);
-  const readStatuses = async (storyId: string, isUncached?: boolean) => (isUncached === true ? await listAgentStatuses(storyId) : statuses);
+  const uncachedReadByStory = new Map<string, ReturnType<typeof listAgentStatuses>>();
+  let uncachedReadRequestCount = 0;
+  const readStatuses = async (storyId: string, isUncached?: boolean) => {
+    if (isUncached !== true) {
+      return statuses;
+    }
+
+    uncachedReadRequestCount += 1;
+    let uncachedRead = uncachedReadByStory.get(storyId);
+    if (uncachedRead === undefined) {
+      uncachedRead = listAgentStatuses(storyId);
+      uncachedReadByStory.set(storyId, uncachedRead);
+    }
+
+    return await uncachedRead;
+  };
   const nowMilliseconds = Date.now();
   const identities = [];
+  let rememberedEndedCount = 0;
   for (const agent of await mcp.agentCommsStore.listAgents(story.id)) {
     const liveness = await checkLiveness(mcp.agentCommsStore, agent, readStatuses, nowMilliseconds);
     let subagentId = agent.subagentId;
     let reason: string;
     if (!liveness.isLive) {
       reason = liveness.reason;
+      rememberedEndedCount += liveness.isEndedRemembered === true ? 1 : 0;
     } else if (agent.kind !== 'subagent') {
       reason = 'the registry run is running';
     } else if (agent.subagentId === undefined && liveness.linkedSubagentId === undefined) {
@@ -502,10 +756,14 @@ app.get('/api/stories/:story/live-agents', async (request, response) => {
     isAnyLive,
     liveIdentityCount,
     identityCount: identities.length,
+    endedIdentityCount: identities.length - liveIdentityCount,
+    rememberedEndedCount,
+    uncachedReadRequestCount,
+    uncachedReadCount: uncachedReadByStory.size,
     runningRowCount: runningRows.length,
-    identities,
+    liveIdentities: identities.filter(identity => identity.isLive),
     runningRows,
-    meaning: 'an agent of the story is live when its identity passes the same liveness check as the agent tools (registry run running, linked subagent running, or registered and not linked for under 10 minutes), or when agent_status has a running row',
+    meaning: 'an agent of the story is live when its identity passes the same liveness check as the agent tools (registry run running, linked subagent running, or registered and not linked for under 10 minutes), or when agent_status has a running row; ended identities are only counted here (the response lists them all), rememberedEndedCount of them were known ended from an earlier check, and the uncached status reads asked for in this request ran at most once per story',
   });
   response.json({ story: story.id, checkedAt, isAnyLive, liveIdentityCount, runningRowCount: runningRows.length, identities, runningRows });
 });
@@ -955,12 +1213,62 @@ app.delete('/api/hosted-chats/:sessionId', async (request, response) => {
   response.json({ ok: true });
 });
 
+type TranscriptRouteKind = 'session' | 'agent';
+type TranscriptAnswerKind = 'full' | 'changed' | 'unchanged';
+
+const emptyTranscriptAnswerCounts = (): Record<TranscriptAnswerKind, number> => ({ full: 0, changed: 0, unchanged: 0 });
+let transcriptSummaryWindowStartedAt = Date.now();
+let transcriptAnswerCounts: Record<TranscriptRouteKind, Record<TranscriptAnswerKind, number>> = { session: emptyTranscriptAnswerCounts(), agent: emptyTranscriptAnswerCounts() };
+let transcriptFullBytes = 0;
+
+function readSinceVersion(sinceValue: unknown): number | undefined {
+  if (typeof sinceValue !== 'string' || sinceValue === '') {
+    return undefined;
+  }
+
+  const sinceVersion = Number(sinceValue);
+  return Number.isFinite(sinceVersion) ? sinceVersion : undefined;
+}
+
+function flushTranscriptSummary(): void {
+  if (Date.now() - transcriptSummaryWindowStartedAt < diagnostics.summaryWindowMilliseconds()) {
+    return;
+  }
+
+  diagnostics.detail('transcript_poll_summary', {
+    windowSeconds: Math.round((Date.now() - transcriptSummaryWindowStartedAt) / 1000),
+    configuredWindowMilliseconds: diagnostics.summaryWindowMilliseconds(),
+    session: transcriptAnswerCounts.session,
+    agent: transcriptAnswerCounts.agent,
+    fullBytes: transcriptFullBytes,
+    meaning: 'full = no ?since was sent; changed = ?since was sent but the version moved, so the whole view was sent; unchanged = ?since matched, so only {unchanged: true} was sent; fullBytes = JSON size of the full and changed answers',
+  });
+  transcriptSummaryWindowStartedAt = Date.now();
+  transcriptAnswerCounts = { session: emptyTranscriptAnswerCounts(), agent: emptyTranscriptAnswerCounts() };
+  transcriptFullBytes = 0;
+}
+
+function sendTranscript(response: express.Response, routeKind: TranscriptRouteKind, sinceValue: unknown, view: TranscriptView): void {
+  const sinceVersion = readSinceVersion(sinceValue);
+  if (sinceVersion !== undefined && sinceVersion === view.version) {
+    transcriptAnswerCounts[routeKind].unchanged += 1;
+    response.json({ unchanged: true, version: view.version });
+  } else {
+    const viewText = JSON.stringify(view);
+    transcriptAnswerCounts[routeKind][sinceVersion === undefined ? 'full' : 'changed'] += 1;
+    transcriptFullBytes += viewText.length;
+    response.type('application/json').send(viewText);
+  }
+
+  flushTranscriptSummary();
+}
+
 app.get('/api/sessions/:sessionId/transcript', async (request, response) => {
-  response.json(await claudeSource.readTranscript(request.params.sessionId));
+  sendTranscript(response, 'session', request.query.since, await claudeSource.readTranscript(request.params.sessionId));
 });
 
 app.get('/api/sessions/:sessionId/agents/:agentId/transcript', async (request, response) => {
-  response.json(await claudeSource.readAgentTranscript(request.params.sessionId, request.params.agentId));
+  sendTranscript(response, 'agent', request.query.since, await claudeSource.readAgentTranscript(request.params.sessionId, request.params.agentId));
 });
 
 app.get('/api/status', (_request, response) => {
@@ -1051,6 +1359,7 @@ process.on('SIGTERM', () => void stopAll('SIGTERM'));
 process.on('SIGHUP', () => void stopAll('SIGHUP'));
 process.on('exit', exitCode => {
   terminals.killAllSync(`process exit ${exitCode}`);
+  mcp.agentCommsStore.flushSidecarSync(`process exit ${exitCode}`);
   diagnostics.stop(exitCode);
 });
 
@@ -1077,6 +1386,8 @@ httpServer.listen(port, '127.0.0.1', () => {
 const webClient = await webClientReady;
 mcp.setWebStatus({ mode: webMode, indexEtag: webClient.indexEtag ?? null });
 
+// Before the watcher's first cost read, so no request pays the cache open; it also checkpoints the cache's log.
+await openCostCacheAtBoot();
 watcher.start();
 
 startBriefScheduler({

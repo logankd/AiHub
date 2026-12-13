@@ -103,6 +103,19 @@ test('planCalls_ThreeOpenRanges_PlansTwoBackfillsAndCarriesThird', () => {
   assert.deepEqual(calls.find(call => call.callId === 'slack-threads')?.context, { carryAfter: '1797200000', carryBefore: '1797230000', carryFailCount: '1' });
 });
 
+test('planCalls_RangeFailedThreeTimes_DropsRange', () => {
+  const resumeRanges = new Map([['slack-dms', { after: '1797200000', before: '1797220000', failCount: 3 }]]);
+  const adapter = buildAdapter(new Date('2026-12-14T06:00:00.000Z'), resumeRanges);
+
+  const calls = adapter.planCalls(undefined, sampleNow, sampleTimeZone);
+
+  assert.deepEqual(
+    calls.map(call => call.callId),
+    ['slack-mentions', 'slack-dms', 'slack-threads', 'slack-channel-sample-channel-one'],
+  );
+  assert.equal(calls.find(call => call.callId === 'slack-dms')?.context, undefined);
+});
+
 test('pickSlackWindow_NewestRunHasSlackTimeout_ReturnsEarlierCleanRun', () => {
   const runs = [
     buildRun({ id: 'newest', status: 'partial', startedAt: '2026-12-14T08:00:00.000Z', error: [{ source: sampleSource, failure: 'timed_out' }] }),
@@ -219,6 +232,19 @@ test('toItems_FullHeadPage_ReturnsResumeRangeFromAfterToOldestSecond', () => {
 
   assert.equal(result.hasNextPage, true);
   assert.deepEqual(result.resumeRange, { after: '1797227700', before: '1797231601' });
+});
+
+test('toItems_BackfillHitNewerThanBefore_ClosesRange', () => {
+  const resumeRanges = new Map([['slack-dms', { after: '1797200000', before: '1797220000', failCount: 0 }]]);
+  const adapter = buildAdapter(new Date('2026-12-14T06:00:00.000Z'), resumeRanges);
+  const backfillCall = adapter.planCalls(undefined, sampleNow, sampleTimeZone).find(call => call.callId === 'slack-dms-backfill');
+  const rawResult = buildSlackRawResult([buildSlackBlock({ messageTs: '1797231600.000100' })]);
+
+  const result = adapter.toItems(rawResult, sampleTimeZone, { call: backfillCall });
+
+  assert.equal(result.resumeRange, undefined);
+  assert.equal(result.hasNextPage, false);
+  assert.deepEqual(result.items.map(item => item.externalId), [`${sampleChannelId}:1797231600.000100`]);
 });
 
 test('toItems_NotJson_ThrowsSyntaxError', () => {

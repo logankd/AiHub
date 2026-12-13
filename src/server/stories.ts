@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 import * as config from './config.ts';
+import { dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from './idleCaches.ts';
 
 export interface ParsedState {
   session: string;
@@ -23,9 +24,17 @@ export interface StoryState extends ParsedState {
 }
 
 const storyIdPattern = /^[a-z0-9][a-z0-9-]{0,63}$/;
-const parsedStateByPath = new Map<string, { mtimeMs: number; parsedState: ParsedState }>();
+const parsedStateByPath = new Map<string, { mtimeMs: number; parsedState: ParsedState; lastSeenAt: number }>();
 const sharedStoriesMilliseconds = 1000;
 let sharedStories: { takenAt: number; promise: Promise<StoryState[]> } | undefined;
+
+// Every story under a configured root is seen on each scan, so a state.md not seen for an hour was deleted, moved or
+// its root was removed from the config. Unchanged stories that are still there are kept, so they are not re-parsed.
+registerIdleCachePruner('stories.parsedStateByPath', nowMilliseconds => dropIdleEntries(
+  parsedStateByPath,
+  entry => nowMilliseconds - entry.lastSeenAt > idleCacheMilliseconds,
+  'state.md not seen by a story scan in the last hour',
+));
 
 export function isStoryId(value: string): boolean {
   return storyIdPattern.test(value);
@@ -106,9 +115,11 @@ async function readStories(): Promise<StoryState[]> {
       const { mtimeMs } = await stat(statePath);
       let cached = parsedStateByPath.get(statePath);
       if (cached === undefined || cached.mtimeMs !== mtimeMs) {
-        cached = { mtimeMs, parsedState: parseState(await readFile(statePath, 'utf8')) };
+        cached = { mtimeMs, parsedState: parseState(await readFile(statePath, 'utf8')), lastSeenAt: 0 };
         parsedStateByPath.set(statePath, cached);
       }
+
+      cached.lastSeenAt = Date.now();
 
       if (cached.parsedState.session === '') {
         continue;

@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { CommsRefusedError, orchestratorName, panelName, sha256Hex } from './agentComms.ts';
 import type { AgentCommsStore, AgentIdentity, IdentityKind } from './agentComms.ts';
 import * as diagnostics from './diagnostics.ts';
+import { capInsertionOrder, registerIdleCachePruner } from './idleCaches.ts';
 
 export interface LiveStatus {
   agentId: string;
@@ -15,7 +16,7 @@ export interface LiveStatus {
 
 export type ReadStatuses = (story: string, isUncached?: boolean) => Promise<LiveStatus[]>;
 
-export type LivenessResult = { isLive: true; agent: AgentIdentity; linkedSubagentId?: string } | { isLive: false; reason: string };
+export type LivenessResult = { isLive: true; agent: AgentIdentity; linkedSubagentId?: string } | { isLive: false; reason: string; isEndedRemembered?: boolean };
 
 export interface AgentRegistration {
   story: string;
@@ -36,6 +37,13 @@ const unlinkedLiveMilliseconds = 10 * 60 * 1000;
 const unlinkedWarningMilliseconds = 60 * 1000;
 const rolePrefix = 'rs-';
 const unlinkedReason = 'not linked: the Agent description must equal the label';
+const finalRunStates = new Set(['finished', 'failed']);
+const endedReasonByIdentityKey = new Map<string, string>();
+const endedReasonsMaximumCount = 10_000;
+
+// An ended identity is remembered for good, so the map only grows: one key per registration or link that ended.
+// The cap is far above a day of stories; a dropped identity is the oldest and is checked afresh if it calls again.
+registerIdleCachePruner('agentIdentity.endedReasonByIdentityKey', () => capInsertionOrder(endedReasonByIdentityKey, endedReasonsMaximumCount, `newest ${endedReasonsMaximumCount} ended identities in insertion order`));
 
 export function hashToken(token: string): string {
   return sha256Hex(token);
@@ -49,7 +57,38 @@ function stripRolePrefix(role: string): string {
   return role.startsWith(rolePrefix) ? role.slice(rolePrefix.length) : role;
 }
 
+function identityKey(agent: AgentIdentity): string {
+  return [agent.story, agent.agentId, agent.registeredAt, agent.subagentId ?? ''].join('|');
+}
+
+function rememberEnded(agent: AgentIdentity, reason: string, why: string, storyStatusCount: number): LivenessResult {
+  const key = identityKey(agent);
+  if (!endedReasonByIdentityKey.has(key)) {
+    endedReasonByIdentityKey.set(key, reason);
+    diagnostics.log('agent_identity_ended_remembered', { story: agent.story, agentId: agent.agentId, kind: agent.kind, label: agent.label, sessionId: agent.sessionId, subagentId: agent.subagentId, registeredAt: agent.registeredAt, reason, why, storyStatusCount, rememberedIdentityCount: endedReasonByIdentityKey.size, effect: 'later liveness checks of this identity return this reason at once and read no statuses; a register_agent again or a new link gives the identity a new key, so it is checked afresh' });
+  }
+
+  return { isLive: false, reason };
+}
+
+function endedAsNotARow(agent: AgentIdentity, latestStatuses: LiveStatus[]): LivenessResult {
+  const notARowReason = `ended: subagent "${agent.subagentId}" is not a row of the story session`;
+  const currentSessionIds = new Set(latestStatuses.filter(status => status.kind === 'subagent').map(status => status.sessionId));
+  const isEarlierSession = currentSessionIds.size > 0 && !currentSessionIds.has(agent.sessionId);
+  if (!isEarlierSession) {
+    diagnostics.detail('agent_identity_ended_not_remembered', { story: agent.story, agentId: agent.agentId, subagentId: agent.subagentId, sessionId: agent.sessionId, currentSessionIds: [...currentSessionIds], storyStatusCount: latestStatuses.length, reason: notARowReason, why: currentSessionIds.size === 0 ? 'the story has no subagent rows, so the current session is unknown and the identity is checked again next time' : 'the identity belongs to the current session, where a missing row can be a link made before the next status scan, so the identity is checked again next time' });
+    return { isLive: false, reason: notARowReason };
+  }
+
+  return rememberEnded(agent, notARowReason, `the identity belongs to session ${agent.sessionId}, an earlier session of the story (the subagent rows are of ${[...currentSessionIds].join(', ')}), and a subagent row of an earlier session cannot come back`, latestStatuses.length);
+}
+
 export async function checkLiveness(store: AgentCommsStore, agent: AgentIdentity, readStatuses: ReadStatuses, nowMilliseconds: number): Promise<LivenessResult> {
+  const rememberedReason = endedReasonByIdentityKey.get(identityKey(agent));
+  if (rememberedReason !== undefined) {
+    return { isLive: false, reason: rememberedReason, isEndedRemembered: true };
+  }
+
   const statuses = await readStatuses(agent.story);
   if (agent.kind !== 'subagent') {
     const run = statuses.find(status => status.agentId === agent.agentId);
@@ -57,19 +96,26 @@ export async function checkLiveness(store: AgentCommsStore, agent: AgentIdentity
       return { isLive: false, reason: `ended: no run "${agent.agentId}" is in the registry of story "${agent.story}"` };
     }
 
-    return run.state === 'running' ? { isLive: true, agent } : { isLive: false, reason: `ended: the run is ${run.state}` };
+    if (run.state === 'running') {
+      return { isLive: true, agent };
+    }
+
+    const runEndedReason = `ended: the run is ${run.state}`;
+    return finalRunStates.has(run.state) ? rememberEnded(agent, runEndedReason, 'a finished or failed registry run does not run again under the same registration', statuses.length) : { isLive: false, reason: runEndedReason };
   }
 
   let rows = statuses.filter(status => status.kind === 'subagent' && status.sessionId === agent.sessionId);
   if (agent.subagentId !== undefined) {
     let linkedRow = rows.find(row => row.agentId === agent.subagentId);
+    let latestStatuses = statuses;
     if (linkedRow === undefined) {
-      rows = (await readStatuses(agent.story, true)).filter(status => status.kind === 'subagent' && status.sessionId === agent.sessionId);
+      latestStatuses = await readStatuses(agent.story, true);
+      rows = latestStatuses.filter(status => status.kind === 'subagent' && status.sessionId === agent.sessionId);
       linkedRow = rows.find(row => row.agentId === agent.subagentId);
     }
 
     if (linkedRow === undefined) {
-      return { isLive: false, reason: `ended: subagent "${agent.subagentId}" is not a row of the story session` };
+      return endedAsNotARow(agent, latestStatuses);
     }
 
     return linkedRow.state === 'running' ? { isLive: true, agent } : { isLive: false, reason: `ended: the subagent is ${linkedRow.state}` };

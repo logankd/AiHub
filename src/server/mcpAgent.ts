@@ -5,6 +5,7 @@ import type { AgentCommsStore, AgentIdentity, StoryRef } from './agentComms.ts';
 import { checkLiveness, findLiveAgent } from './agentIdentity.ts';
 import type { ReadStatuses } from './agentIdentity.ts';
 import * as diagnostics from './diagnostics.ts';
+import { dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from './idleCaches.ts';
 import { runTool } from './mcpTool.ts';
 import type { McpCallContext } from './mcpTool.ts';
 
@@ -18,13 +19,25 @@ export interface AgentMcpDeps {
 export const agentToolNames = ['report_progress', 'send_message', 'read_messages', 'list_agents', 'request_access'];
 
 const statusCacheMilliseconds = 5000;
+const uncachedShareMilliseconds = 1000;
 const agentServerInstructions = 'Only for run-story agents. Every tool takes the token from your brief. report_progress, send_message, read_messages, list_agents and request_access reach the other agents of your story and the orchestrator. Do not call them for any other task.';
 
 export function createCachedStatusReader(readStatuses: ReadStatuses, now: () => number = Date.now): ReadStatuses {
   const cacheByStory = new Map<string, { readAt: number; statuses: ReturnType<ReadStatuses> }>();
+  // An entry is only served for five seconds, so one read over an hour ago only holds a stale status list.
+  registerIdleCachePruner('mcpAgent.statusCacheByStory', nowMilliseconds => dropIdleEntries(
+    cacheByStory,
+    cached => nowMilliseconds - cached.readAt > idleCacheMilliseconds,
+    'story statuses not read in the last hour',
+  ));
   return (story, isUncached = false) => {
     const cached = cacheByStory.get(story);
-    if (!isUncached && cached !== undefined && now() - cached.readAt < statusCacheMilliseconds) {
+    const maximumAgeMilliseconds = isUncached ? uncachedShareMilliseconds : statusCacheMilliseconds;
+    if (cached !== undefined && now() - cached.readAt < maximumAgeMilliseconds) {
+      if (isUncached) {
+        diagnostics.detail('agent_status_uncached_read_shared', { story, cacheAgeMilliseconds: now() - cached.readAt, uncachedShareMilliseconds, reason: 'an uncached status read was asked for within a second of the last read of this story, so that read is served instead of a new one' });
+      }
+
       return cached.statuses;
     }
 

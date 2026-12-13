@@ -2,7 +2,7 @@ import { fetchComms } from '../../comms.ts';
 import { fetchJson } from '../../shared/api.ts';
 import { createElement } from '../../shared/dom.ts';
 import { readStringSet, writeStringSet } from '../../shared/storage.ts';
-import type { HostedChatRow, RunDetail, SessionsResponse, StoryState, TranscriptView } from '../../shared/types.ts';
+import type { AgentSummary, HostedChatRow, RunDetail, SessionsResponse, StoryState, TranscriptView } from '../../shared/types.ts';
 import { processPendingResumes } from './actions.ts';
 import { createHeadlessGroupElement, renderAgents } from './cards.ts';
 import { renderCardCentre, renderCentre, renderStoryStrip } from './centre.ts';
@@ -14,6 +14,76 @@ import { renderTabs } from './tabs.ts';
 import { agentsState, dismissedAgentsKey, emptyTranscript, hiddenSessionsKey, placeholderClass, selectedPidKey } from './state.ts';
 
 const noChatsButtonClass = 'no-chats-button';
+// Agent cards only show the latest activity line, so an agent that is not the selected card is re-read less often
+// than the selected chat. A new agent, or one whose finished state changed, is read at once.
+const unselectedAgentRefreshMilliseconds = 15000;
+
+interface CachedTranscript {
+  view: TranscriptView;
+  fetchedAt: number;
+  isFinished: boolean | undefined;
+}
+
+interface UnchangedTranscript {
+  unchanged: true;
+  version: number;
+}
+
+const cachedTranscripts = new Map<string, CachedTranscript>();
+
+function isUnchangedTranscript(answer: TranscriptView | UnchangedTranscript): answer is UnchangedTranscript {
+  return 'unchanged' in answer && answer.unchanged;
+}
+
+async function fetchTranscript(transcriptUrl: string, isFinished: boolean | undefined): Promise<TranscriptView> {
+  const cached = cachedTranscripts.get(transcriptUrl);
+  const requestUrl = cached === undefined ? transcriptUrl : `${transcriptUrl}?since=${encodeURIComponent(String(cached.view.version))}`;
+  const answer = await fetchJson<TranscriptView | UnchangedTranscript>(requestUrl);
+  let view: TranscriptView;
+  if (!isUnchangedTranscript(answer)) {
+    view = answer;
+  } else if (cached !== undefined) {
+    view = cached.view;
+  } else {
+    view = await fetchJson<TranscriptView>(transcriptUrl);
+  }
+
+  cachedTranscripts.set(transcriptUrl, { view, fetchedAt: Date.now(), isFinished });
+  return view;
+}
+
+function isAgentTranscriptDue(transcriptUrl: string, agent: AgentSummary): boolean {
+  const cached = cachedTranscripts.get(transcriptUrl);
+  if (cached === undefined || agent.agentId === agentsState.selectedCardId || cached.isFinished !== agent.isFinished) {
+    return true;
+  }
+
+  return Date.now() - cached.fetchedAt >= unselectedAgentRefreshMilliseconds;
+}
+
+async function readAgentTranscript(transcriptUrl: string, agent: AgentSummary): Promise<TranscriptView> {
+  if (!isAgentTranscriptDue(transcriptUrl, agent)) {
+    return cachedTranscripts.get(transcriptUrl)!.view;
+  }
+
+  return fetchTranscript(transcriptUrl, agent.isFinished);
+}
+
+function pruneCachedTranscripts(keptUrls: Set<string>): void {
+  for (const transcriptUrl of cachedTranscripts.keys()) {
+    if (!keptUrls.has(transcriptUrl)) {
+      cachedTranscripts.delete(transcriptUrl);
+    }
+  }
+}
+
+// Called when the view is shown again (route change or the tab becoming visible), so every agent card is
+// re-checked on that first refresh instead of waiting out its 15 s. The ?since check keeps that cheap.
+export function expireAgentTranscripts(): void {
+  for (const cached of cachedTranscripts.values()) {
+    cached.fetchedAt = 0;
+  }
+}
 
 export async function refresh(): Promise<void> {
   const [sessionsResponse, storyList, hostedChatsResponse] = await Promise.all([
@@ -103,9 +173,12 @@ export async function refresh(): Promise<void> {
     agentsState.isShowingDismissed || !prunedDismissedAgents.has(`${selectedSession.sessionId}/${agent.agentId}`));
 
   const sessionUrl = `/api/sessions/${encodeURIComponent(selectedSession.sessionId)}`;
+  const sessionTranscriptUrl = `${sessionUrl}/transcript`;
+  const agentTranscriptUrls = visibleAgents.map(agent => `${sessionUrl}/agents/${encodeURIComponent(agent.agentId)}/transcript`);
+  pruneCachedTranscripts(new Set([sessionTranscriptUrl, ...agentTranscriptUrls]));
   const [transcript, ...agentTranscriptList] = await Promise.all([
-    selectedSession.sessionId === '' ? Promise.resolve(emptyTranscript) : fetchJson<TranscriptView>(`${sessionUrl}/transcript`),
-    ...visibleAgents.map(agent => fetchJson<TranscriptView>(`${sessionUrl}/agents/${encodeURIComponent(agent.agentId)}/transcript`)),
+    selectedSession.sessionId === '' ? Promise.resolve(emptyTranscript) : fetchTranscript(sessionTranscriptUrl, undefined),
+    ...visibleAgents.map((agent, agentIndex) => readAgentTranscript(agentTranscriptUrls[agentIndex], agent)),
   ]);
   const visibleRuns = agentsState.runs.filter(run => run.sessionId === selectedSession.sessionId
     && (agentsState.isShowingDismissed || !prunedDismissedAgents.has(`${selectedSession.sessionId}/${run.agentId}`)));
