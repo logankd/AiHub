@@ -27,6 +27,7 @@ interface AgentsState {
   storyStripSignature: string;
   lostChatsSignature: string;
   stories: StoryState[];
+  linkCounts: Map<string, number>;
   lostChats: HostedChatRow[];
   hostedChatRows: HostedChatRow[];
   runs: RunCard[];
@@ -50,6 +51,7 @@ export const agentsState: AgentsState = {
   storyStripSignature: '',
   lostChatsSignature: '',
   stories: [],
+  linkCounts: new Map<string, number>(),
   lostChats: [],
   hostedChatRows: [],
   runs: [],

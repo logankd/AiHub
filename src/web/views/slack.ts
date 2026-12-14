@@ -1,11 +1,14 @@
-import type { HubItemRow, HubRunRow } from '../../server/hubStore.ts';
+import type { HubItemRow, HubLinkRow, HubRunRow } from '../../server/hubStore.ts';
 import { fetchJsonIfAvailable, postJson, readErrorMessage } from '../shared/api.ts';
+import { listHubLinks, patchHubLink } from '../shared/hubApi.ts';
 import { showCustom } from '../shared/dialog.ts';
 import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
 import { slackSourcePrefix } from '../shared/slackSource.ts';
 import type { View } from '../shared/types.ts';
 import { createPollLoop } from '../shell/poller.ts';
+import { createLinkChips, rememberLinkTitles } from './inbox/render.ts';
+import { draftReply, makeStory } from './hubActions.ts';
 import { filterThreads, formatSlackText, groupThreads } from './slack/threads.ts';
 import type { SlackChip, SlackThread } from './slack/threads.ts';
 
@@ -20,6 +23,7 @@ interface SlackSnapshot {
   rows: HubItemRow[];
   isListFull: boolean;
   runs: HubRunRow[];
+  links: HubLinkRow[];
   retentionDays: number;
   userId: string;
 }
@@ -161,18 +165,21 @@ async function snoozeThread(thread: SlackThread): Promise<void> {
   }
 }
 
-function createActionButton(label: string, onClick: () => void): HTMLButtonElement {
+function createActionButton(label: string, onClick: (button: HTMLButtonElement) => void): HTMLButtonElement {
   const actionButton = createElement('button', 'slack-action', label) as HTMLButtonElement;
   actionButton.type = 'button';
-  actionButton.addEventListener('click', onClick);
+  actionButton.addEventListener('click', () => onClick(actionButton));
   return actionButton;
 }
 
 function createActions(thread: SlackThread): HTMLElement {
   const actionsElement = createElement('div', 'slack-actions');
+  const newestMessage = thread.messages[thread.messages.length - 1];
   actionsElement.append(
     createActionButton('Done', () => void updateThread(thread, { state: 'done' })),
     createActionButton('Snooze', () => void snoozeThread(thread)),
+    createActionButton('Draft reply', button => void draftReply(thread.source, newestMessage.externalId, button, statusElement)),
+    createActionButton('Make story', button => void makeStory({ source: thread.source, externalId: newestMessage.externalId, title: createLabel(thread) }, button, statusElement)),
   );
   const safeUrl = toSafeSlackUrl(thread.url);
   if (safeUrl !== undefined) {
@@ -184,6 +191,23 @@ function createActions(thread: SlackThread): HTMLElement {
   }
 
   return actionsElement;
+}
+
+function createThreadLinks(thread: SlackThread): HTMLElement {
+  const linksElement = createElement('div', 'link-chips');
+  const messageIds = new Set(thread.messages.map(message => message.externalId));
+  const threadLinks = (snapshot?.links ?? []).filter(link => link.source === thread.source && messageIds.has(link.externalId));
+  linksElement.append(...createLinkChips(threadLinks, (link, status) => void decideLink(link, status)));
+  return linksElement;
+}
+
+async function decideLink(link: HubLinkRow, status: 'confirmed' | 'rejected'): Promise<void> {
+  const response = await patchHubLink(link, status);
+  if (!response.ok) {
+    return;
+  }
+
+  await pollLoop.runNow();
 }
 
 function createThreadCard(thread: SlackThread): HTMLElement {
@@ -211,7 +235,7 @@ function createThreadCard(thread: SlackThread): HTMLElement {
     cardElement.append(createMessage(message));
   }
 
-  cardElement.append(createActions(thread));
+  cardElement.append(createThreadLinks(thread), createActions(thread));
   return cardElement;
 }
 
@@ -279,10 +303,11 @@ async function load(): Promise<void> {
   }
 
   const source = `${slackSourcePrefix}${config.hub.slack.workspaceAlias}`;
-  const [items, askItems, runs] = await Promise.all([
+  const [items, askItems, runs, links] = await Promise.all([
     fetchJsonIfAvailable<HubItemRow[]>(`/api/hub/items?source=${encodeURIComponent(source)}&limit=${itemsLimit}`),
     fetchJsonIfAvailable<HubItemRow[]>(`/api/hub/items?source=${encodeURIComponent(source)}&state=new&kind=ask&limit=${itemsLimit}`),
     fetchJsonIfAvailable<HubRunRow[]>('/api/hub/runs?limit=20'),
+    listHubLinks(source),
   ]);
   if (currentLoad !== loadCounter) {
     return;
@@ -293,14 +318,15 @@ async function load(): Promise<void> {
     return;
   }
 
-  const newKey = JSON.stringify([source, config.hub.retentionDays, items, askItems, runs]);
+  const newKey = JSON.stringify([source, config.hub.retentionDays, items, askItems, runs, links]);
   currentSource = source;
   if (newKey === snapshotKey) {
     return;
   }
 
   snapshotKey = newKey;
-  snapshot = { rows: [...items, ...askItems], isListFull: items.length >= itemsLimit, runs, retentionDays: config.hub.retentionDays, userId: config.hub.slack.userId };
+  rememberLinkTitles(items);
+  snapshot = { rows: [...items, ...askItems], isListFull: items.length >= itemsLimit, runs, links: links ?? [], retentionDays: config.hub.retentionDays, userId: config.hub.slack.userId };
   renderFetchedText();
   render();
 }

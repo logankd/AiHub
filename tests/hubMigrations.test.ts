@@ -40,13 +40,14 @@ test('migrate_VersionZeroDatabaseWithRows_AddsColumnsKeepsRows', () => {
 
   const addedColumns = migrateHubDatabase(database);
 
-  const rows = database.prepare('SELECT external_id, end_at, details FROM items').all() as { external_id: string; end_at: string | null; details: string | null }[];
+  const rows = database.prepare('SELECT external_id, end_at, details, first_seen_at FROM items').all() as { external_id: string; end_at: string | null; details: string | null; first_seen_at: string | null }[];
   database.close();
-  assert.deepEqual(addedColumns, ['kind_override', 'snooze_until', 'end_at', 'details']);
+  assert.deepEqual(addedColumns, ['kind_override', 'snooze_until', 'end_at', 'details', 'first_seen_at']);
   assert.equal(rows.length, 1);
   assert.equal(rows[0].external_id, 'event-1');
   assert.equal(rows[0].end_at, null);
   assert.equal(rows[0].details, null);
+  assert.equal(rows[0].first_seen_at, '2026-12-11T08:00:00.000Z');
 });
 
 test('migrate_RunTwice_ChangesNothing', () => {
@@ -68,5 +69,21 @@ test('migrate_SomeColumnsPresent_AddsOnlyMissing', () => {
   const addedColumns = migrateHubDatabase(database);
 
   database.close();
-  assert.deepEqual(addedColumns, ['snooze_until', 'details']);
+  assert.deepEqual(addedColumns, ['snooze_until', 'details', 'first_seen_at']);
+});
+
+test('migrate_TasksTableWithoutSnoozeColumn_AddsColumnAndNextStepIndex', () => {
+  const database = openVersionZeroDatabase('tasks-table', []);
+  database.exec(`CREATE TABLE tasks (
+    id TEXT PRIMARY KEY, text TEXT NOT NULL, due TEXT, state TEXT NOT NULL DEFAULT 'open', origin TEXT NOT NULL,
+    source TEXT, external_id TEXT, profile TEXT, created_at TEXT NOT NULL)`);
+
+  const addedColumns = migrateHubDatabase(database);
+
+  const taskColumns = (database.prepare('PRAGMA table_info(tasks)').all() as { name: string }[]).map(column => column.name);
+  const indexNames = (database.prepare('PRAGMA index_list(tasks)').all() as { name: string }[]).map(index => index.name);
+  database.close();
+  assert.ok(addedColumns.includes('tasks.snooze_until'));
+  assert.ok(taskColumns.includes('snooze_until'));
+  assert.ok(indexNames.includes('tasks_next_step'));
 });

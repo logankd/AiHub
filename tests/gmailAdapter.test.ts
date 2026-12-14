@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { defaultHubSettings } from '../src/server/config.ts';
 import { createGmailAdapter } from '../src/server/gmailAdapter.ts';
+import type { HubItemRow } from '../src/server/hubStore.ts';
 
 const userAddress = 'sample.user@example.com';
 const sampleTimeZone = 'UTC';
@@ -109,4 +110,64 @@ test('planCalls_WithSince_AddsAfterFiveMinutesEarlier', () => {
   const calls = gmailAdapter.planCalls(new Date('2026-12-14T08:05:00.000Z'), new Date('2026-12-14T09:00:00.000Z'), sampleTimeZone);
 
   assert.equal(calls[0].pinnedInput.query, `in:inbox newer_than:14d -category:promotions -category:social after:${Date.parse('2026-12-14T08:00:00.000Z') / 1000}`);
+});
+
+function buildThreadRow(externalId: string): HubItemRow {
+  return {
+    source: 'gmail:sample',
+    externalId,
+    threadId: externalId,
+    title: 'Sample thread',
+    sender: 'colleague@example.com',
+    time: '2026-12-14T08:00:00.000Z',
+    text: null,
+    url: null,
+    kind: 'ask',
+    summary: null,
+    state: 'new',
+    profile: null,
+    fetchedAt: '2026-12-14T08:00:00.000Z',
+    kindOverride: null,
+    snoozeUntil: null,
+    shownKind: 'ask',
+    endAt: null,
+    details: null,
+  };
+}
+
+test('planFollowUpCalls_TwelveRowsWithoutDetails_PlansTenNewestFirst', () => {
+  const rows = Array.from({ length: 12 }, (_unused, position) => buildThreadRow(`00000000000000${(0xa0 + position).toString(16)}`));
+  const queries: { source: string; fetchedSince: string; limit: number }[] = [];
+  const planFollowUpCalls = gmailAdapter.planFollowUpCalls as NonNullable<typeof gmailAdapter.planFollowUpCalls>;
+
+  const calls = planFollowUpCalls({
+    results: [],
+    now: new Date('2026-12-14T08:00:00.000Z'),
+    timeZone: sampleTimeZone,
+    listItems: () => [],
+    listItemsWithoutDetails: query => {
+      queries.push(query);
+      return rows;
+    },
+  });
+
+  assert.deepEqual(queries, [{ source: 'gmail:sample', fetchedSince: '2026-12-13T08:00:00.000Z', limit: 200 }]);
+  assert.equal(calls.length, 10);
+  assert.deepEqual(calls[0], {
+    callId: 'gmail-thread-1',
+    source: 'gmail:sample',
+    tool: 'mcp__claude_ai_Gmail__get_thread',
+    pinnedInput: { threadId: '00000000000000a0', messageFormat: 'MINIMAL' },
+    context: { threadId: '00000000000000a0' },
+  });
+  assert.equal(calls[9].pinnedInput.threadId, '00000000000000a9');
+});
+
+test('toItems_GetThreadResult_ReturnsThreadDetail', () => {
+  const call = { callId: 'gmail-thread-1', source: 'gmail:sample', tool: 'mcp__claude_ai_Gmail__get_thread', pinnedInput: { threadId: '00000000000000a1', messageFormat: 'MINIMAL' }, context: { threadId: '00000000000000a1' } };
+  const rawResult = JSON.stringify({ messages: [{ id: '00000000000000a1', snippet: 'Sample snippet', date: '2026-12-14T09:30:00Z' }] });
+
+  const result = gmailAdapter.toItems(rawResult, sampleTimeZone, { call });
+
+  assert.deepEqual(result, { items: [], hasNextPage: false, threadDetails: [{ externalId: '00000000000000a1', time: '2026-12-14T09:30:00.000Z', text: 'Sample snippet' }] });
 });

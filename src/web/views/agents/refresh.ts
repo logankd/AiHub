@@ -1,6 +1,7 @@
 import { fetchComms } from '../../comms.ts';
 import { fetchJson } from '../../shared/api.ts';
 import { createElement } from '../../shared/dom.ts';
+import { readLinkCounts } from '../../shared/hubApi.ts';
 import { readStringSet, writeStringSet } from '../../shared/storage.ts';
 import type { AgentSummary, HostedChatRow, RunDetail, SessionsResponse, StoryState, TranscriptView } from '../../shared/types.ts';
 import { processPendingResumes } from './actions.ts';
@@ -86,10 +87,11 @@ export function expireAgentTranscripts(): void {
 }
 
 export async function refresh(): Promise<void> {
-  const [sessionsResponse, storyList, hostedChatsResponse] = await Promise.all([
+  const [sessionsResponse, storyList, hostedChatsResponse, linkCountsResponse] = await Promise.all([
     fetchJson<SessionsResponse>('/api/sessions'),
     fetchJson<StoryState[]>('/api/stories'),
     fetchJson<{ chats: HostedChatRow[] }>('/api/hosted-chats'),
+    readLinkCounts(),
   ]);
   agentsState.hostedChatRows = hostedChatsResponse.chats;
   agentsState.lostChats = hostedChatsResponse.chats.filter(chat => chat.state === 'lost' && chat.sessionId !== undefined);
@@ -97,6 +99,7 @@ export async function refresh(): Promise<void> {
   agentsState.runs = sessionsResponse.runs;
   agentsState.headlessSessions = sessionsResponse.headless;
   agentsState.stories = storyList;
+  agentsState.linkCounts = new Map((linkCountsResponse?.storyLinks ?? []).map(entry => [entry.storyId, entry.count]));
 
   renderLostChats();
 

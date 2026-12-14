@@ -41,6 +41,12 @@ export interface HubSettings {
   inbox?: Partial<HubInboxSettings>;
   slack?: Partial<HubSlackSettings>;
   brief?: HubBrief;
+  ledgerFolder?: string;
+  links?: HubLinksSettings;
+}
+
+export interface HubLinksSettings {
+  storyIdPattern?: string;
 }
 
 export interface HubSlackSettings {
@@ -101,6 +107,9 @@ const defaultHubInboxSettings: HubInboxSettings = {
 const hubSlackUserIdPattern = /^[UW][A-Z0-9]{6,}$/;
 const hubSlackChannelPattern = /^[a-z0-9][a-z0-9._-]{0,79}$/;
 const maximumHubSlackChannels = 10;
+const maximumStoryIdPatternLength = 200;
+const quantifiedGroupPattern = /(?:^|[^\\])(?:\\\\)*\)[*+{]/;
+const maximumLedgerFolderLength = 1000;
 
 export const defaultHubSlackSettings: HubSlackSettings = {
   workspaceAlias: 'd2d',
@@ -173,6 +182,10 @@ function isStoryRoot(value: unknown): boolean {
   );
 }
 
+function isLedgerFolder(value: unknown): boolean {
+  return typeof value === 'string' && value.length <= maximumLedgerFolderLength && win32.isAbsolute(value) && !value.startsWith('\\') && win32.resolve(value) === value;
+}
+
 function isTimeZone(value: unknown): boolean {
   if (typeof value !== 'string') {
     return false;
@@ -223,6 +236,26 @@ function isHubSlackSettings(value: unknown): boolean {
   );
 }
 
+function isStoryIdPattern(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length < 1 || value.length > maximumStoryIdPatternLength || quantifiedGroupPattern.test(value)) {
+    return false;
+  }
+
+  try {
+    return !new RegExp(value, 'gi').test('');
+  } catch {
+    return false;
+  }
+}
+
+function isHubLinksSettings(value: unknown): boolean {
+  if (!isRecord(value)) {
+    return false;
+  }
+
+  return value.storyIdPattern === undefined || isStoryIdPattern(value.storyIdPattern);
+}
+
 function isHubBrief(value: unknown): boolean {
   return (
     isRecord(value) &&
@@ -246,6 +279,8 @@ function isHubSettings(value: unknown): boolean {
     (value.inbox === undefined || isHubInboxSettings(value.inbox)) &&
     (value.slack === undefined || isHubSlackSettings(value.slack)) &&
     (value.brief === undefined || isHubBrief(value.brief)) &&
+    (value.links === undefined || isHubLinksSettings(value.links)) &&
+    (value.ledgerFolder === undefined || value.ledgerFolder === '' || isLedgerFolder(value.ledgerFolder)) &&
     typeof value.isEnabled === 'boolean' &&
     typeof value.intervalMinutes === 'number' &&
     Number.isInteger(value.intervalMinutes) &&
@@ -316,8 +351,12 @@ export function readHubSettings(config: AiHubConfig): HubSettings {
 }
 
 export function mergeConfigForSave(body: AiHubConfig, diskConfig: AiHubConfig): AiHubConfig {
-  const hub = body.hub === undefined ? diskConfig.hub : { ...body.hub, brief: body.hub.brief ?? diskConfig.hub?.brief, slack: body.hub.slack ?? diskConfig.hub?.slack };
+  const hub = body.hub === undefined ? diskConfig.hub : { ...body.hub, brief: body.hub.brief ?? diskConfig.hub?.brief, slack: body.hub.slack ?? diskConfig.hub?.slack, ledgerFolder: body.hub.ledgerFolder ?? diskConfig.hub?.ledgerFolder, links: body.hub.links ?? diskConfig.hub?.links };
   return { ...body, slack: body.slack ?? diskConfig.slack, hub };
+}
+
+export function readHubLinksSettings(settings: HubSettings): HubLinksSettings {
+  return { storyIdPattern: settings.links?.storyIdPattern };
 }
 
 export function readHubInboxSettings(settings: HubSettings): HubInboxSettings {
@@ -405,6 +444,8 @@ export async function writeConfig(config: AiHubConfig): Promise<void> {
               ? undefined
               : { workspaceAlias: config.hub.slack.workspaceAlias, userId: config.hub.slack.userId, channels: config.hub.slack.channels },
           brief: config.hub.brief === undefined ? undefined : { isEnabled: config.hub.brief.isEnabled, time: config.hub.brief.time, days: config.hub.brief.days },
+          ledgerFolder: config.hub.ledgerFolder || undefined,
+          links: config.hub.links === undefined ? undefined : { storyIdPattern: config.hub.links.storyIdPattern },
         };
   const hubLog =
     hub === undefined

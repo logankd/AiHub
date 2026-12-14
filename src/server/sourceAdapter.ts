@@ -1,6 +1,6 @@
 import type { HubSettings } from './config.ts';
 import type { ConnectorPlanCall } from './connectorHook.ts';
-import type { HubStore, ReplaceWindow } from './hubStore.ts';
+import type { HubStore, ReplaceWindow, ThreadDetailInput } from './hubStore.ts';
 
 export type RawResult = string;
 
@@ -29,6 +29,7 @@ export interface ToItemsResult {
   hasNextPage: boolean;
   replaceWindow?: ReplaceWindow;
   resumeRange?: ResumeRange;
+  threadDetails?: ThreadDetailInput[];
 }
 
 export interface ToItemsContext {
@@ -42,6 +43,7 @@ interface FollowUpContext {
   now: Date;
   timeZone: string;
   listItems: HubStore['listItems'];
+  listItemsWithoutDetails?: HubStore['listItemsWithoutDetails'];
 }
 
 export interface SourceAdapter {
@@ -54,6 +56,7 @@ export interface ConnectorSourceAdapter extends SourceAdapter {
   planCalls(since: Date | undefined, now: Date, timeZone: string): ConnectorPlanCall[];
   planFollowUpCalls?(context: FollowUpContext): ConnectorPlanCall[];
   toFollowUpFailureItem?(call: ConnectorPlanCall, failure: string): HubItem;
+  reportFollowUpMissing?(call: ConnectorPlanCall, failure: string): void;
 }
 
 export interface ConnectorAdapterDefinition {
@@ -61,6 +64,7 @@ export interface ConnectorAdapterDefinition {
   minimumIntervalMinutes?: number;
   planFollowUpCalls?(context: FollowUpContext): ConnectorPlanCall[];
   toFollowUpFailureItem?(call: ConnectorPlanCall, failure: string): HubItem;
+  reportFollowUpMissing?(call: ConnectorPlanCall, failure: string): void;
   planCalls(since: Date | undefined, now: Date, timeZone: string): ConnectorPlanCall[];
   toItems(rawResult: RawResult, timeZone: string, context?: ToItemsContext): ToItemsResult;
 }
@@ -71,6 +75,7 @@ export function createConnectorAdapter(definition: ConnectorAdapterDefinition): 
     minimumIntervalMinutes: definition.minimumIntervalMinutes,
     planFollowUpCalls: definition.planFollowUpCalls,
     toFollowUpFailureItem: definition.toFollowUpFailureItem,
+    reportFollowUpMissing: definition.reportFollowUpMissing,
     planCalls: definition.planCalls,
     toItems: definition.toItems,
   };

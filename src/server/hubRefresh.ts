@@ -1,9 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { ConnectorRunResult } from './connectorRun.ts';
+import { readHubLinksSettings } from './config.ts';
 import type { HubSettings } from './config.ts';
 import * as diagnostics from './diagnostics.ts';
-import { calendarSource, meetingSources, minimumMeetingRetentionDays } from './hubStore.ts';
-import type { HubItemInput, HubRunFailure, HubStore, ReplaceWindow } from './hubStore.ts';
+import { calendarSource, meetingSources, minimumMeetingRetentionDays, notesSource } from './hubStore.ts';
+import type { HubItemInput, HubRunFailure, HubStore, ReplaceWindow, RuleLinkInput, ThreadDetailInput } from './hubStore.ts';
+import { matchLinks } from './linkMatch.ts';
+import type { LinkMatchCalendarItem, LinkMatchContext, LinkMatchItem } from './linkMatch.ts';
+import { slackSourcePrefix } from './slackAdapter.ts';
 import type { ConnectorPlanCall } from './connectorHook.ts';
 import type { ConnectorSourceAdapter } from './sourceAdapter.ts';
 
@@ -17,6 +21,7 @@ export interface HubRefreshOptions {
   now: () => Date;
   leaseMilliseconds: number;
   summarize?: (context: { runId: string; startedAt: Date; retentionDays: number }) => Promise<{ costUsd: number }>;
+  listStoryIds?: () => Promise<string[]>;
 }
 
 export interface RefreshRequest {
@@ -49,10 +54,13 @@ interface ParsedStage {
   returnedCalls: CallResult[];
   failures: SourceFailure[];
   missingCalls: { call: ConnectorPlanCall; failure: string }[];
+  threadDetails: { source: string; detail: ThreadDetailInput }[];
 }
 
 const meetingTitleLookAheadMilliseconds = 7 * 24 * 60 * 60 * 1000;
 const meetingTitleLimit = 250;
+const linkCalendarWindowMilliseconds = 14 * 24 * 60 * 60 * 1000;
+const linkCalendarLimit = 500;
 const millisecondsPerMinute = 60 * 1000;
 const followUpFailureWord = 'follow_up_failed';
 const knownFailureWords = ['not_json', 'tool_error', 'hook_missing', 'no_result', 'timed_out', 'interrupted', 'claude_not_resolved', 'store_failed', 'truncated', 'bad_shape'];
@@ -73,6 +81,55 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
         (run.status === 'success' || run.status === 'partial') &&
         !(run.error ?? []).some(sourceFailure => sourceFailure.source === adapter.source && sourceFailure.failure !== 'truncated' && sourceFailure.failure !== followUpFailureWord),
     );
+  }
+
+  async function buildLinkContext(settings: HubSettings, parsed: ParsedStage, startedAt: Date, runId: string): Promise<LinkMatchContext> {
+    const storyIdPattern = readHubLinksSettings(settings).storyIdPattern;
+    let knownStoryIds: string[] = [];
+    if (options.listStoryIds !== undefined) {
+      try {
+        knownStoryIds = await options.listStoryIds();
+      } catch (error) {
+        diagnostics.warn('hub_links_story_ids_failed', { runId, errorName: error instanceof Error ? error.name : 'unknown', action: 'story id links are skipped for this stage; the other matchers still run' });
+      }
+    }
+
+    const calendarById = new Map<string, LinkMatchCalendarItem>();
+    const storedCalendarItems = options.store.listItems({
+      source: calendarSource,
+      since: new Date(startedAt.getTime() - linkCalendarWindowMilliseconds).toISOString(),
+      until: new Date(startedAt.getTime() + linkCalendarWindowMilliseconds).toISOString(),
+      limit: linkCalendarLimit,
+    });
+    for (const calendarItem of storedCalendarItems) {
+      calendarById.set(calendarItem.externalId, { externalId: calendarItem.externalId, title: calendarItem.title, time: calendarItem.time });
+    }
+
+    for (const batchItem of parsed.items.filter(item => item.source === calendarSource)) {
+      calendarById.set(batchItem.externalId, { externalId: batchItem.externalId, title: batchItem.title, time: batchItem.time ?? startedAt.toISOString() });
+    }
+
+    return {
+      storyIdPattern: storyIdPattern === undefined ? undefined : new RegExp(storyIdPattern, 'gi'),
+      knownStoryIds,
+      calendarItems: [...calendarById.values()],
+      referenceTime: startedAt,
+      findSlackItem: externalId =>
+        parsed.items.find(item => item.source.startsWith(slackSourcePrefix) && item.externalId === externalId) ?? options.store.findSlackItem(externalId),
+    };
+  }
+
+  function toRuleLinks(item: LinkMatchItem, context: LinkMatchContext): RuleLinkInput[] {
+    return matchLinks(item, context).map(match => ({ source: item.source, externalId: item.externalId, ...match }));
+  }
+
+  function countByRule(links: RuleLinkInput[]): Record<string, number> {
+    const counts: Record<string, number> = {};
+    for (const link of links) {
+      counts[link.rule] = (counts[link.rule] ?? 0) + 1;
+    }
+
+    return counts;
   }
 
   async function executeRun(runId: string, adapters: ConnectorSourceAdapter[], startedAt: Date): Promise<void> {
@@ -112,7 +169,7 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
     }
 
     function parseStage(stageCalls: ConnectorPlanCall[], stageRun: ConnectorRunResult, timeZone: string, settings: HubSettings, storedMeetingTitles: string[]): ParsedStage {
-      const parsed: ParsedStage = { items: [], replaceWindows: [], returnedCalls: [], failures: [], missingCalls: [] };
+      const parsed: ParsedStage = { items: [], replaceWindows: [], returnedCalls: [], failures: [], missingCalls: [], threadDetails: [] };
       for (const adapter of adapters) {
         for (const call of stageCalls.filter(plannedCall => plannedCall.source === adapter.source)) {
           const resumeAfter = call.context?.resumeAfter;
@@ -156,6 +213,7 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
           }
 
           parsed.items.push(...parsedResult.items.map(item => ({ ...item, source: item.source ?? adapter.source, fetchedAt: startedAt.toISOString() })));
+          parsed.threadDetails.push(...(parsedResult.threadDetails ?? []).map(detail => ({ source: adapter.source, detail })));
         }
       }
 
@@ -167,18 +225,44 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
         itemCounts[item.source] = (itemCounts[item.source] ?? 0) + 1;
       }
 
-      const retentionDays = (await options.readSettings()).retentionDays;
+      const storeSettings = await options.readSettings();
+      const retentionDays = storeSettings.retentionDays;
+      const linkContext = await buildLinkContext(storeSettings, parsed, startedAt, runId);
       for (const sourceName of new Set([...parsed.items.map(item => item.source), ...parsed.replaceWindows.map(replaceWindow => replaceWindow.source)])) {
         const isMeetingSource = meetingSources.includes(sourceName);
         const retention = { now: startedAt, retentionDays: isMeetingSource ? Math.max(retentionDays, minimumMeetingRetentionDays) : retentionDays };
+        const sourceItems = parsed.items.filter(item => item.source === sourceName);
+        const links = sourceItems.flatMap(item => toRuleLinks(item, linkContext));
+        const nextSteps = sourceItems
+          .filter(item => item.source === notesSource && item.details?.summary !== null && Array.isArray(item.details?.nextSteps))
+          .map(item => ({ source: item.source, externalId: item.externalId, texts: item.details?.nextSteps as string[] }));
         const { deletedIds } = options.store.upsertItems(
-          parsed.items.filter(item => item.source === sourceName),
+          sourceItems,
           retention,
           parsed.replaceWindows.filter(replaceWindow => replaceWindow.source === sourceName),
+          { links, nextSteps },
         );
+        diagnostics.log('hub_links_matched', { runId, source: sourceName, linkCount: links.length, countsByRule: countByRule(links) });
         if (deletedIds.length > 0) {
           diagnostics.log('hub_items_deleted_missing', { runId, source: sourceName, count: deletedIds.length, externalIds: deletedIds.map(deletedId => deletedId.externalId) });
         }
+      }
+
+      for (const sourceName of new Set(parsed.threadDetails.map(threadDetail => threadDetail.source))) {
+        const isMeetingSource = meetingSources.includes(sourceName);
+        const retention = { now: startedAt, retentionDays: isMeetingSource ? Math.max(retentionDays, minimumMeetingRetentionDays) : retentionDays };
+        const sourceDetails = parsed.threadDetails.filter(threadDetail => threadDetail.source === sourceName).map(threadDetail => threadDetail.detail);
+        const detailLinks: RuleLinkInput[] = [];
+        for (const sourceDetail of sourceDetails) {
+          const storedRow = options.store.readItem(sourceName, sourceDetail.externalId);
+          if (storedRow !== undefined) {
+            detailLinks.push(...toRuleLinks({ source: sourceName, externalId: storedRow.externalId, threadId: storedRow.threadId, title: storedRow.title, text: sourceDetail.text, time: sourceDetail.time ?? storedRow.time }, linkContext));
+          }
+        }
+
+        const detailCount = options.store.setThreadDetails(sourceName, sourceDetails, retention, detailLinks);
+        diagnostics.log('hub_thread_details_stored', { runId, source: sourceName, detailCount });
+        diagnostics.log('hub_links_matched', { runId, source: sourceName, stage: 'thread_details', linkCount: detailLinks.length, countsByRule: countByRule(detailLinks) });
       }
     }
 
@@ -203,41 +287,40 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
       }
 
       const followUpAdapters = adapters.filter(adapter => adapter.planFollowUpCalls !== undefined && !failures.some(sourceFailure => sourceFailure.source === adapter.source && sourceFailure.failure !== 'truncated'));
-      try {
-        const followUpCalls = followUpAdapters.flatMap(adapter => {
-          if (adapter.planFollowUpCalls === undefined) {
-            return [];
-          }
-
+      for (const adapter of followUpAdapters) {
+        try {
           const results = (stageOne?.returnedCalls ?? []).filter(returnedCall => returnedCall.call.source === adapter.source).map(returnedCall => ({ call: returnedCall.call, rawResult: returnedCall.rawResult }));
-          return adapter.planFollowUpCalls({ results, now: startedAt, timeZone, listItems: query => options.store.listItems(query) });
-        });
-        const stageTwoRun = await runStage(2, followUpCalls);
-        if (stageTwoRun !== undefined) {
-          const stageTwo = parseStage(followUpCalls, stageTwoRun, timeZone, settings, storedMeetingTitles);
-          for (const adapter of followUpAdapters) {
-            if (adapter.toFollowUpFailureItem === undefined) {
-              continue;
+          const followUpCalls = (adapter.planFollowUpCalls as NonNullable<typeof adapter.planFollowUpCalls>)({
+            results,
+            now: startedAt,
+            timeZone,
+            listItems: query => options.store.listItems(query),
+            listItemsWithoutDetails: query => options.store.listItemsWithoutDetails(query),
+          });
+          const stageTwoRun = await runStage(2, followUpCalls);
+          if (stageTwoRun !== undefined) {
+            const stageTwo = parseStage(followUpCalls, stageTwoRun, timeZone, settings, storedMeetingTitles);
+            for (const missingCall of stageTwo.missingCalls) {
+              if (adapter.reportFollowUpMissing !== undefined && stageTwoRun.results.size > 0) {
+                adapter.reportFollowUpMissing(missingCall.call, missingCall.failure);
+              }
+
+              if (adapter.toFollowUpFailureItem !== undefined) {
+                diagnostics.warn('hub_notes_read_missing', { runId, callId: missingCall.call.callId, docId: missingCall.call.context?.docId, failure: missingCall.failure, action: 'a failure row is stored for this doc version, so it is read again only when its modified time changes' });
+                stageTwo.items.push({ ...adapter.toFollowUpFailureItem(missingCall.call, missingCall.failure), source: adapter.source, fetchedAt: startedAt.toISOString() });
+              }
             }
 
-            for (const missingCall of stageTwo.missingCalls.filter(candidate => candidate.call.source === adapter.source)) {
-              diagnostics.warn('hub_notes_read_missing', { runId, callId: missingCall.call.callId, docId: missingCall.call.context?.docId, failure: missingCall.failure, action: 'a failure row is stored for this doc version, so it is read again only when its modified time changes' });
-              stageTwo.items.push({ ...adapter.toFollowUpFailureItem(missingCall.call, missingCall.failure), source: adapter.source, fetchedAt: startedAt.toISOString() });
+            if (stageTwoRun.results.size === 0) {
+              failures.push({ source: adapter.source, failure: followUpFailureWord });
             }
+
+            stage = 'store';
+            await storeStage(stageTwo);
+            stage = 'connector';
           }
-
-          if (stageTwoRun.results.size === 0) {
-            for (const followUpSource of new Set(followUpCalls.map(call => call.source))) {
-              failures.push({ source: followUpSource, failure: followUpFailureWord });
-            }
-          }
-
-          stage = 'store';
-          await storeStage(stageTwo);
-        }
-      } catch (error) {
-        diagnostics.warn('hub_follow_up_failed', { runId, errorName: error instanceof Error ? error.name : 'unknown', action: 'the stage one rows stay stored and the run is recorded as partial' });
-        for (const adapter of followUpAdapters) {
+        } catch (error) {
+          diagnostics.warn('hub_follow_up_failed', { runId, source: adapter.source, errorName: error instanceof Error ? error.name : 'unknown', action: 'the stage one rows stay stored and the run is recorded as partial' });
           failures.push({ source: adapter.source, failure: followUpFailureWord });
         }
       }

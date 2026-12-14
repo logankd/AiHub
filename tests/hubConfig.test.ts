@@ -135,3 +135,48 @@ test('mergeConfigForSave_BodyHubWithoutSlack_KeepsSlackFromDisk', () => {
   const body = buildConfig(defaultHubSettings) as AiHubConfig;
   assert.deepEqual(mergeConfigForSave(body, diskConfig).hub?.slack, slack);
 });
+
+test('mergeConfigForSave_BodyWithoutLedgerFolder_KeepsDiskValue', () => {
+  const diskConfig = buildConfig({ ...defaultHubSettings, ledgerFolder: 'C:\\Sample\\lists' }) as AiHubConfig;
+  const body = buildConfig(defaultHubSettings) as AiHubConfig;
+  assert.equal(mergeConfigForSave(body, diskConfig).hub?.ledgerFolder, 'C:\\Sample\\lists');
+});
+
+test('isConfig_RelativeLedgerFolder_IsRejected', () => {
+  const hub = { ...defaultHubSettings, ledgerFolder: 'sample\\lists' };
+  assert.equal(isConfig(buildConfig(hub)), false);
+});
+
+test('writeConfig_HubWithLedgerFolder_RoundTripsLedgerFolder', async () => {
+  await writeConfig(buildConfig({ ...defaultHubSettings, ledgerFolder: 'C:\\Sample\\lists' }) as AiHubConfig);
+  const { config } = await readConfig();
+  assert.equal(config.hub?.ledgerFolder, 'C:\\Sample\\lists');
+});
+
+test('isConfig_ValidStoryIdPattern_Accepts', () => {
+  const hub = { ...defaultHubSettings, links: { storyIdPattern: 'SAMPLE-\\d+' } };
+  assert.equal(isConfig(buildConfig(hub)), true);
+});
+
+test('isConfig_InvalidStoryIdPattern_Refuses', () => {
+  const hub = { ...defaultHubSettings, links: { storyIdPattern: '(' } };
+  assert.equal(isConfig(buildConfig(hub)), false);
+});
+
+test('isConfig_NestedQuantifierStoryIdPattern_Refuses', () => {
+  const hub = { ...defaultHubSettings, links: { storyIdPattern: '([a-z]+-?)+\\d' } };
+  assert.equal(isConfig(buildConfig(hub)), false);
+});
+
+test('writeConfig_HubWithLinks_RoundTripsStoryIdPattern', async () => {
+  await writeConfig(buildConfig({ ...defaultHubSettings, links: { storyIdPattern: 'SAMPLE-\\d+' } }) as AiHubConfig);
+  const { config } = await readConfig();
+  assert.equal(config.hub?.links?.storyIdPattern, 'SAMPLE-\\d+');
+});
+
+test('mergeConfigForSave_BodyHubWithoutLinks_KeepsLinksFromDisk', () => {
+  const links = { storyIdPattern: 'SAMPLE-\\d+' };
+  const diskConfig = buildConfig({ ...defaultHubSettings, links }) as AiHubConfig;
+  const body = buildConfig(defaultHubSettings) as AiHubConfig;
+  assert.deepEqual(mergeConfigForSave(body, diskConfig).hub?.links, links);
+});

@@ -72,7 +72,8 @@ export function renderStoryStrip(session: SessionView | undefined): void {
   const story = session === undefined ? undefined : agentsState.stories.find(candidate => candidate.session === session.sessionId);
   const chat = session === undefined ? undefined : agentsState.hostedChatRows.find(candidate => candidate.sessionId === session.sessionId);
   const status = session === undefined || story === undefined ? undefined : describeChatStatus(session, story, chat, agentsState.lostChats);
-  const signature = JSON.stringify([story, status]);
+  const linkCount = story === undefined ? 0 : agentsState.linkCounts.get(story.id) ?? 0;
+  const signature = JSON.stringify([story, status, linkCount]);
   if (signature === agentsState.storyStripSignature) {
     return;
   }
@@ -92,6 +93,10 @@ export function renderStoryStrip(session: SessionView | undefined): void {
     createElement('span', storyFieldClass, `gate: ${story.gate}`),
     createSessionIdElement(story.session, session?.peerName),
   );
+  if (linkCount > 0) {
+    storyStripElement.append(createElement('span', storyFieldClass, `links: ${linkCount}`));
+  }
+
   if (story.unparsedLines.length > 0) {
     storyStripElement.append(createElement('span', 'story-status', `unparsed state.md lines: ${story.unparsedLines.join(' | ')}`));
   }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { calendarAdapter } from '../src/server/calendarAdapter.ts';
@@ -6,6 +7,7 @@ import { defaultHubSettings } from '../src/server/config.ts';
 import type { ConnectorPlanCall } from '../src/server/connectorHook.ts';
 import { connectorRun } from '../src/server/connectorRun.ts';
 import type { ConnectorRunResult } from '../src/server/connectorRun.ts';
+import { dayLogPath } from '../src/server/diagnostics.ts';
 import { createGmailAdapter } from '../src/server/gmailAdapter.ts';
 import { createHubRefresh } from '../src/server/hubRefresh.ts';
 import type { HubRefreshOptions } from '../src/server/hubRefresh.ts';
@@ -190,6 +192,7 @@ test('refresh_FailedFetch_DeletesNothing', async () => {
 
 const fakeClaudePath = join(import.meta.dirname, 'helpers', 'fakeClaude.ts');
 const calendarGmailFixturePath = join(import.meta.dirname, 'fixtures', 'calendar-gmail-stream.jsonl');
+const gmailThreadsFixturePath = join(import.meta.dirname, 'fixtures', 'gmail-two-thread-stream.jsonl');
 
 function buildTwoSourceRefresh(name: string, nowHolder: { now: Date }, runConnector: HubRefreshOptions['runConnector']) {
   const store = openHubStore(join(tempFolder, `${name}.sqlite`), { isPidAlive: () => true });
@@ -209,6 +212,8 @@ function buildTwoSourceRefresh(name: string, nowHolder: { now: Date }, runConnec
 test('refresh_CalendarAndGmailFromFakeClaude_StoresGmailRowsAtFirstSeenTime', async () => {
   const savedFixture = process.env.AIHUB_FAKE_CLAUDE_FIXTURE;
   process.env.AIHUB_FAKE_CLAUDE_FIXTURE = calendarGmailFixturePath;
+  const savedFixtures = process.env.AIHUB_FAKE_CLAUDE_FIXTURES;
+  process.env.AIHUB_FAKE_CLAUDE_FIXTURES = JSON.stringify({ mcp__claude_ai_Gmail__get_thread: gmailThreadsFixturePath });
   const nowHolder = { now: new Date('2026-12-14T08:00:00.000Z') };
   const { store, hubRefresh } = buildTwoSourceRefresh('calendar-gmail', nowHolder, ({ calls, runId }) => connectorRun({ calls, runId, executable: process.execPath, executableArgs: [fakeClaudePath] }));
 
@@ -221,6 +226,11 @@ test('refresh_CalendarAndGmailFromFakeClaude_StoresGmailRowsAtFirstSeenTime', as
     delete process.env.AIHUB_FAKE_CLAUDE_FIXTURE;
   } else {
     process.env.AIHUB_FAKE_CLAUDE_FIXTURE = savedFixture;
+  }
+  if (savedFixtures === undefined) {
+    delete process.env.AIHUB_FAKE_CLAUDE_FIXTURES;
+  } else {
+    process.env.AIHUB_FAKE_CLAUDE_FIXTURES = savedFixtures;
   }
 
   const runs = store.listRuns(10);
@@ -464,7 +474,7 @@ test('refresh_NoNewEligibleThread_StartsNoSummaryRun', async () => {
   const { store, hubRefresh } = buildSummaryRefresh('summary-not-needed', summaryStore => ({ runId, startedAt, retentionDays }) =>
     runInboxSummary({
       store: summaryStore,
-      source: 'gmail:d2d',
+      sources: ['gmail:d2d'],
       runId,
       seenAt: startedAt,
       retentionDays,
@@ -473,6 +483,7 @@ test('refresh_NoNewEligibleThread_StartsNoSummaryRun', async () => {
         return { text: '{}', costUsd: 0, durationMs: 0, terminalReason: 'completed', toolAttemptCount: 0, mcpServerCount: 0 };
       },
       listOpenStoryIds: async () => [],
+      listStoryIds: async () => [],
     }),
   );
 
@@ -493,5 +504,121 @@ test('refresh_SummarizeThrows_EndsSuccess', async () => {
   await hubRefresh.whenIdle();
 
   assert.equal(store.listRuns(10)[0].status, 'success');
+  store.close();
+});
+
+const sampleMailThreads = JSON.stringify({
+  threads: [
+    { id: '00000000000000a1', messages: [{ id: '00000000000000a1', sender: 'colleague@example.com', subject: 'Sample first thread', toRecipients: ['sample.user@example.com'] }] },
+    { id: '00000000000000b1', messages: [{ id: '00000000000000b1', sender: 'colleague@example.com', subject: 'Sample second thread', toRecipients: ['sample.user@example.com'] }] },
+  ],
+});
+
+test('refresh_GetThreadMissing_KeepsRowAndLogsMissing', async () => {
+  const nowHolder = { now: new Date('2026-12-14T08:00:00.000Z') };
+  const threadReply = JSON.stringify({ messages: [{ id: '00000000000000a1', snippet: 'Sample snippet', date: '2026-12-14T07:30:00Z' }] });
+  const { store, hubRefresh } = buildAdapterRefresh('get-thread-missing', [createGmailAdapter('d2d', [])], nowHolder, async ({ calls }) => {
+    if (calls[0].callId === 'gmail-1') {
+      return buildRunResult(new Map([['gmail-1', sampleMailThreads]]), []);
+    }
+
+    const returnedCall = calls.find(call => call.context?.threadId === '00000000000000a1') as ConnectorPlanCall;
+    const missingCall = calls.find(call => call.context?.threadId === '00000000000000b1') as ConnectorPlanCall;
+    return buildRunResult(new Map([[returnedCall.callId, threadReply]]), [missingCall.callId]);
+  });
+
+  hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+
+  const run = store.listRuns(10)[0];
+  assert.equal(run.status, 'success');
+  const returnedItem = store.readItem('gmail:d2d', '00000000000000a1');
+  assert.equal(returnedItem?.time, '2026-12-14T07:30:00.000Z');
+  assert.equal(returnedItem?.text, 'Sample snippet');
+  const missingItem = store.readItem('gmail:d2d', '00000000000000b1');
+  assert.equal(missingItem?.time, '2026-12-14T08:00:00.000Z');
+  assert.equal(missingItem?.details, null);
+  const logText = readFileSync(dayLogPath(tempLogFolder.path, new Date()), 'utf8');
+  assert.match(logText, /"event":"hub_gmail_thread_read_missing"[^\n]*"threadId":"00000000000000b1"/);
+  store.close();
+});
+
+test('refresh_GmailReadsTimeOut_NotesReadsStillStored', async () => {
+  const stageTwoCallIds: string[][] = [];
+  const nowHolder = { now: new Date('2026-12-14T08:00:00.000Z') };
+  const notesAdapter = buildStubAdapter('notes', { planFollowUpCalls: () => [sampleFollowUpCall] });
+  const { store, hubRefresh } = buildAdapterRefresh('gmail-reads-time-out', [notesAdapter, createGmailAdapter('d2d', [])], nowHolder, async ({ calls }) => {
+    if (calls.some(call => call.callId === 'notes-1')) {
+      return buildRunResult(new Map([['notes-1', '[]'], ['gmail-1', sampleMailThreads]]), []);
+    }
+
+    stageTwoCallIds.push(calls.map(call => call.callId));
+    if (calls[0].callId === 'notes-read-1') {
+      return buildRunResult(new Map([['notes-read-1', JSON.stringify([sampleNotesItem])]]), []);
+    }
+
+    return { ...buildRunResult(new Map(), calls.map(call => call.callId)), terminalReason: 'timed_out' };
+  });
+
+  hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+
+  assert.deepEqual(stageTwoCallIds, [['notes-read-1'], ['gmail-thread-1', 'gmail-thread-2']]);
+  const run = store.listRuns(10)[0];
+  assert.equal(run.status, 'partial');
+  assert.deepEqual(run.error, [{ source: 'gmail:d2d', failure: 'follow_up_failed' }]);
+  assert.deepEqual(store.listItems({ source: 'notes', limit: 10 }).map(item => item.externalId), ['sample-doc-1']);
+  store.close();
+});
+
+test('refresh_MailNamesStoryPrAndBranch_StoresThreeRuleLinks', async () => {
+  const nowHolder = { now: new Date('2026-12-14T08:00:00.000Z') };
+  const mailText = 'Story sample-story-1 is in https://github.com/sample-owner/sample-repo/pull/12 on feature/1234-sample-change';
+  const mailItem = { externalId: 'sample-thread-1', title: 'Sample linked mail', text: mailText, time: '2026-12-14T07:00:00.000Z', kind: 'ask' };
+  const adapter = buildStubAdapter('gmail:d2d', { planCalls: () => [{ callId: 'gmail-1', source: 'gmail:d2d', tool: 'mcp__claude_ai_Gmail__search_threads', pinnedInput: {} }] });
+  const store = openHubStore(join(tempFolder, 'rule-links.sqlite'), { isPidAlive: () => true });
+  const hubRefresh = createHubRefresh({
+    store,
+    adapters: [adapter],
+    runConnector: async () => buildRunResult(new Map([['gmail-1', JSON.stringify([mailItem])]]), []),
+    readSettings: async () => ({ ...defaultHubSettings, links: { storyIdPattern: 'sample-story-\\d+' } }),
+    listStoryIds: async () => ['sample-story-1'],
+    port: 4999,
+    pid: process.pid,
+    now: () => nowHolder.now,
+    leaseMilliseconds: 60000,
+  });
+
+  hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+
+  const links = store.listLinks('gmail:d2d', 'sample-thread-1');
+  assert.deepEqual(
+    links.map(link => ({ targetKind: link.targetKind, status: link.status, origin: link.origin, rule: link.rule })).sort((first, second) => first.targetKind.localeCompare(second.targetKind)),
+    [
+      { targetKind: 'branch', status: 'confirmed', origin: 'rule', rule: 'branch' },
+      { targetKind: 'pr', status: 'confirmed', origin: 'rule', rule: 'prUrl' },
+      { targetKind: 'story', status: 'confirmed', origin: 'rule', rule: 'storyId' },
+    ],
+  );
+  store.close();
+});
+
+test('refresh_SameNotesReadTwice_AddsNoDuplicateNextStep', async () => {
+  const nowHolder = { now: new Date('2026-12-14T08:00:00.000Z') };
+  const notesItem = { ...sampleNotesItem, details: { modifiedTime: '2026-12-13T10:00:00.000Z', summary: 'Sample summary', nextSteps: ['Send sample report'] } };
+  const adapter = buildStubAdapter('notes');
+  const { store, hubRefresh } = buildAdapterRefresh('next-steps-twice', [adapter], nowHolder, async ({ calls }) =>
+    buildRunResult(new Map(calls.map(call => [call.callId, JSON.stringify([notesItem])])), []),
+  );
+
+  hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+  hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+
+  const tasks = store.listTasks({ limit: 10 });
+  assert.deepEqual(tasks.map(task => task.text), ['Send sample report']);
+  assert.equal(tasks[0].origin, 'notes');
   store.close();
 });

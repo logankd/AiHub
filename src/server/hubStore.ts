@@ -4,6 +4,8 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import * as diagnostics from './diagnostics.ts';
 import { migrateHubDatabase } from './hubMigrations.ts';
+import { createSearchIndex, retentionCutoff } from './searchIndex.ts';
+import type { SearchIndex } from './searchIndex.ts';
 
 const busyTimeoutMilliseconds = 2000;
 const millisecondsPerDay = 24 * 60 * 60 * 1000;
@@ -11,6 +13,7 @@ export const calendarSource = 'calendar';
 export const notesSource = 'notes';
 export const meetingSources = [calendarSource, notesSource];
 export const minimumMeetingRetentionDays = 30;
+const storyLinksLimit = 500;
 
 export interface HubItemInput {
   source: string;
@@ -46,6 +49,7 @@ export interface HubItemRow {
   shownKind: string;
   endAt: string | null;
   details: Record<string, unknown> | null;
+  firstSeenAt?: string | null;
 }
 
 export interface ListItemsQuery {
@@ -60,6 +64,12 @@ export interface ListItemsQuery {
 export interface UpsertRetention {
   now: Date;
   retentionDays: number;
+}
+
+export interface ThreadDetailInput {
+  externalId: string;
+  time?: string;
+  text?: string;
 }
 
 export interface ReplaceWindow {
@@ -105,6 +115,44 @@ export interface HubLinkRow {
   createdAt: string;
 }
 
+export interface RuleLinkInput {
+  source: string;
+  externalId: string;
+  targetKind: string;
+  targetId: string;
+  rule: string;
+}
+
+export interface NextStepsInput {
+  source: string;
+  externalId: string;
+  texts: string[];
+}
+
+export interface DerivedInput {
+  links: RuleLinkInput[];
+  nextSteps?: NextStepsInput[];
+}
+
+export interface LinkKey {
+  source: string;
+  externalId: string;
+  targetKind: string;
+  targetId: string;
+}
+
+export interface StoryLinkRow extends HubLinkRow {
+  title: string | null;
+  url: string | null;
+  sender: string | null;
+  time: string | null;
+}
+
+export interface StoryLinkCount {
+  storyId: string;
+  count: number;
+}
+
 export interface HubTaskRow {
   id: string;
   text: string;
@@ -115,6 +163,24 @@ export interface HubTaskRow {
   externalId: string | null;
   profile: string | null;
   createdAt: string;
+  snoozeUntil?: string | null;
+}
+
+export interface HubTaskWithItemRow extends HubTaskRow {
+  snoozeUntil: string | null;
+  itemTitle: string | null;
+  itemUrl: string | null;
+}
+
+export interface ManualTaskInput {
+  text: string;
+  due: string | null;
+  now: Date;
+}
+
+export interface PatchTaskInput {
+  state: string;
+  snoozeUntil: string | null;
 }
 
 export interface StartRunInput {
@@ -170,7 +236,7 @@ export interface AcquireLockInput {
 export type AcquireLockResult = { isAcquired: true } | { isAcquired: false; holderRunId: string };
 
 export interface HubStore {
-  upsertItems(items: HubItemInput[], retention?: UpsertRetention, replaceWindows?: ReplaceWindow[]): { deletedIds: DeletedItemId[] };
+  upsertItems(items: HubItemInput[], retention?: UpsertRetention, replaceWindows?: ReplaceWindow[], derived?: DerivedInput): { deletedIds: DeletedItemId[] };
   deleteExpiredItems(now: Date, retentionDays: number, sources: string[]): number;
   listItems(query: ListItemsQuery): HubItemRow[];
   readItem(source: string, externalId: string): HubItemRow | undefined;
@@ -181,10 +247,23 @@ export interface HubStore {
   wakeSnoozedItems(now: Date): number;
   readLastFetchedAt(source: string): Date | undefined;
   countInsertedEligible(query: { source: string; seenAt: string }): number;
+  listItemsWithoutDetails(query: { source: string; fetchedSince: string; limit: number }): HubItemRow[];
+  setThreadDetails(source: string, details: ThreadDetailInput[], retention: UpsertRetention, links?: RuleLinkInput[]): number;
   listUnsummarisedThreads(query: { source: string; cutoff: string; limit: number }): HubItemRow[];
+  listUnsummarisedSlackThreads(query: { source: string; cutoff: string; limit: number }): HubItemRow[];
+  listThreadTexts(source: string, threadId: string, limit: number): HubItemRow[];
   applySummaries(input: ApplySummariesInput): number;
   listLinks(source: string, externalId: string): HubLinkRow[];
+  patchLink(key: LinkKey, status: 'confirmed' | 'rejected'): HubLinkRow | undefined | 'refused';
+  listLinksBySource(source: string, status: string | undefined, limit: number): HubLinkRow[];
+  countStoryLinks(): StoryLinkCount[];
+  listStoryLinks(storyId: string): StoryLinkRow[];
+  findSlackItem(externalId: string): HubItemRow | undefined;
   listTasks(query: { state?: string; limit: number }): HubTaskRow[];
+  listTasksWithItems(query: { state?: string; limit: number }): HubTaskWithItemRow[];
+  insertManualTask(input: ManualTaskInput): HubTaskWithItemRow;
+  patchTask(id: string, patch: PatchTaskInput): HubTaskWithItemRow | undefined;
+  wakeSnoozedTasks(now: Date): number;
   startRun(input: StartRunInput): void;
   finishRun(input: FinishRunInput): boolean;
   listRuns(limit: number): HubRunRow[];
@@ -195,6 +274,7 @@ export interface HubStore {
   releaseLock(runId: string): void;
   closeStaleRuns(now: Date): number;
   clearExpiredText(now: Date, retentionDays: number): number;
+  search: SearchIndex;
   close(): void;
 }
 
@@ -225,8 +305,8 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
     owner_port INTEGER NOT NULL, acquired_at TEXT NOT NULL, expires_at TEXT NOT NULL)`);
   migrateHubDatabase(database);
 
-  const upsertStatement = database.prepare(`INSERT INTO items (source, external_id, thread_id, title, sender, time, text, url, kind, fetched_at, end_at, details)
-    VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, ?10), CASE WHEN ?11 IS NOT NULL AND COALESCE(?6, ?10) < ?11 THEN NULL ELSE ?7 END, ?8, ?9, ?10, ?12, ?13)
+  const upsertStatement = database.prepare(`INSERT INTO items (source, external_id, thread_id, title, sender, time, text, url, kind, fetched_at, end_at, details, first_seen_at)
+    VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, ?10), CASE WHEN ?11 IS NOT NULL AND COALESCE(?6, ?10) < ?11 THEN NULL ELSE ?7 END, ?8, ?9, ?10, ?12, ?13, ?10)
     ON CONFLICT (source, external_id) DO UPDATE SET
       thread_id = excluded.thread_id, title = excluded.title, sender = excluded.sender, time = COALESCE(?6, items.time),
       text = CASE WHEN ?11 IS NOT NULL AND COALESCE(?6, items.time) < ?11 THEN NULL ELSE excluded.text END,
@@ -256,17 +336,58 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
   const wakeSnoozedStatement = database.prepare("UPDATE items SET state = 'new', snooze_until = NULL WHERE state = 'snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?");
   const readLastFetchedAtStatement = database.prepare('SELECT MAX(fetched_at) AS last_fetched_at FROM items WHERE source = ?');
   const eligibleKindsSql = "COALESCE(kind_override, kind) IN ('ask', 'meeting', 'fyi')";
-  const countInsertedEligibleStatement = database.prepare(`SELECT COUNT(*) AS inserted_count FROM items WHERE source = ? AND time = ? AND fetched_at = ? AND ${eligibleKindsSql}`);
+  const countInsertedEligibleStatement = database.prepare(`SELECT COUNT(*) AS inserted_count FROM items WHERE source = ? AND first_seen_at = ? AND fetched_at = ? AND ${eligibleKindsSql}`);
+  const listItemsWithoutDetailsStatement = database.prepare(`SELECT * FROM items
+    WHERE source = ? AND details IS NULL AND fetched_at >= ?
+    ORDER BY fetched_at DESC, first_seen_at DESC, length(external_id) DESC, external_id DESC LIMIT ?`);
+  const setThreadDetailsStatement = database.prepare(`UPDATE items SET time = COALESCE(?1, time),
+      text = CASE WHEN ?2 IS NOT NULL AND COALESCE(?1, time) < ?2 THEN NULL ELSE ?3 END, details = ?4
+    WHERE source = ?5 AND external_id = ?6`);
   const listUnsummarisedStatement = database.prepare(`SELECT * FROM items
     WHERE source = ? AND state = 'new' AND summary IS NULL AND ${eligibleKindsSql} AND time >= ?
     ORDER BY time DESC LIMIT ?`);
+  const listUnsummarisedSlackStatement = database.prepare(`SELECT * FROM items AS candidate
+    WHERE candidate.source = ?1 AND candidate.state = 'new' AND candidate.time >= ?2
+      AND COALESCE(candidate.kind_override, candidate.kind) IN ('ask', 'meeting', 'fyi')
+      AND NOT EXISTS (SELECT 1 FROM items AS sibling
+        WHERE sibling.source = candidate.source AND COALESCE(sibling.thread_id, sibling.external_id) = COALESCE(candidate.thread_id, candidate.external_id) AND sibling.summary IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM items AS newer
+        WHERE newer.source = candidate.source AND COALESCE(newer.thread_id, newer.external_id) = COALESCE(candidate.thread_id, candidate.external_id)
+          AND newer.state = 'new' AND newer.time >= ?2 AND COALESCE(newer.kind_override, newer.kind) IN ('ask', 'meeting', 'fyi')
+          AND (newer.time > candidate.time OR (newer.time = candidate.time AND newer.external_id > candidate.external_id)))
+    ORDER BY candidate.time DESC LIMIT ?3`);
+  const listThreadTextsStatement = database.prepare(`SELECT * FROM items
+    WHERE source = ? AND COALESCE(thread_id, external_id) = ?
+    ORDER BY time DESC, external_id DESC LIMIT ?`);
   const applySummaryStatement = database.prepare(`UPDATE items SET summary = ?1,
       kind_override = CASE WHEN ?2 <> kind THEN COALESCE(kind_override, ?2) ELSE kind_override END
     WHERE source = ?3 AND external_id = ?4 AND summary IS NULL AND time >= ?5`);
   const insertTaskStatement = database.prepare('INSERT INTO tasks (id, text, due, state, origin, source, external_id, profile, created_at) VALUES (?, ?, ?, \'open\', \'model\', ?, ?, NULL, ?)');
   const insertLinkStatement = database.prepare('INSERT OR IGNORE INTO links (source, external_id, target_kind, target_id, origin, status, rule, created_at) VALUES (?, ?, ?, ?, \'model\', \'suggested\', NULL, ?)');
+  const upsertRuleLinkStatement = database.prepare(`INSERT INTO links (source, external_id, target_kind, target_id, origin, status, rule, created_at)
+    VALUES (?, ?, ?, ?, 'rule', 'confirmed', ?, ?)
+    ON CONFLICT (source, external_id, target_kind, target_id) DO UPDATE SET status = 'confirmed', origin = 'rule', rule = excluded.rule
+    WHERE links.status = 'suggested'`);
+  const readLinkStatement = database.prepare('SELECT * FROM links WHERE source = ? AND external_id = ? AND target_kind = ? AND target_id = ?');
+  const patchLinkStatement = database.prepare('UPDATE links SET status = ? WHERE source = ? AND external_id = ? AND target_kind = ? AND target_id = ?');
+  const listLinksBySourceStatement = database.prepare('SELECT * FROM links WHERE source = ? AND (? IS NULL OR status = ?) ORDER BY created_at DESC, external_id, target_kind, target_id LIMIT ?');
+  const countStoryLinksStatement = database.prepare("SELECT target_id, COUNT(*) AS link_count FROM links WHERE target_kind = 'story' AND status = 'confirmed' GROUP BY target_id ORDER BY target_id");
+  const listStoryLinksStatement = database.prepare(`SELECT links.*, items.title AS item_title, items.url AS item_url, items.sender AS item_sender, items.time AS item_time
+    FROM links LEFT JOIN items ON items.source = links.source AND items.external_id = links.external_id
+    WHERE links.target_kind = 'story' AND links.target_id = ? AND links.status IN ('confirmed', 'suggested')
+    ORDER BY items.time DESC, links.external_id LIMIT ?`);
+  const findSlackItemStatement = database.prepare("SELECT * FROM items WHERE source LIKE 'slack:%' AND external_id = ? LIMIT 1");
   const listLinksStatement = database.prepare('SELECT * FROM links WHERE source = ? AND external_id = ? ORDER BY created_at, target_kind, target_id');
   const listTasksStatement = database.prepare('SELECT * FROM tasks WHERE (? IS NULL OR state = ?) ORDER BY created_at DESC LIMIT ?');
+  const taskWithItemSql = `SELECT tasks.*, items.title AS item_title, items.url AS item_url
+    FROM tasks LEFT JOIN items ON items.source = tasks.source AND items.external_id = tasks.external_id`;
+  const listTasksWithItemsStatement = database.prepare(`${taskWithItemSql} WHERE (? IS NULL OR tasks.state = ?) ORDER BY tasks.created_at DESC LIMIT ?`);
+  const readTaskWithItemStatement = database.prepare(`${taskWithItemSql} WHERE tasks.id = ?`);
+  const insertManualTaskStatement = database.prepare("INSERT INTO tasks (id, text, due, state, origin, created_at) VALUES (?, ?, ?, 'open', 'manual', ?)");
+  const patchTaskStatement = database.prepare('UPDATE tasks SET state = ?, snooze_until = ? WHERE id = ?');
+  const wakeSnoozedTasksStatement = database.prepare("UPDATE tasks SET state = 'open', snooze_until = NULL WHERE state = 'snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?");
+  const insertNextStepStatement = database.prepare("INSERT OR IGNORE INTO tasks (id, text, due, state, origin, source, external_id, created_at) VALUES (?, ?, NULL, 'open', 'notes', ?, ?, ?)");
+  const deleteDroppedNextStepsStatement = database.prepare("DELETE FROM tasks WHERE source = ? AND external_id = ? AND origin = 'notes' AND state = 'open' AND text NOT IN (SELECT value FROM json_each(?))");
   const listRunsStatement = database.prepare('SELECT * FROM fetchRuns ORDER BY started_at DESC LIMIT ?');
   const listRunsWithSourceSinceStatement = database.prepare(`SELECT * FROM fetchRuns
     WHERE started_at > ? AND EXISTS (SELECT 1 FROM json_each(fetchRuns.sources) WHERE json_each.value = ?)
@@ -333,7 +454,44 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
       shownKind: (row.kind_override ?? row.kind) as string,
       endAt: row.end_at as string | null,
       details: parseDetails(row.details as string | null),
+      firstSeenAt: row.first_seen_at as string | null,
     };
+  }
+
+  function toLinkRow(row: Record<string, unknown>): HubLinkRow {
+    return {
+      source: row.source as string,
+      externalId: row.external_id as string,
+      targetKind: row.target_kind as string,
+      targetId: row.target_id as string,
+      origin: row.origin as string,
+      status: row.status as string,
+      rule: row.rule as string | null,
+      createdAt: row.created_at as string,
+    };
+  }
+
+  function toTaskWithItemRow(row: Record<string, unknown>): HubTaskWithItemRow {
+    return {
+      id: row.id as string,
+      text: row.text as string,
+      due: row.due as string | null,
+      state: row.state as string,
+      origin: row.origin as string,
+      source: row.source as string | null,
+      externalId: row.external_id as string | null,
+      profile: row.profile as string | null,
+      createdAt: row.created_at as string,
+      snoozeUntil: row.snooze_until as string | null,
+      itemTitle: row.item_title as string | null,
+      itemUrl: row.item_url as string | null,
+    };
+  }
+
+  function writeRuleLinks(links: RuleLinkInput[], createdAt: string): void {
+    for (const link of links) {
+      upsertRuleLinkStatement.run(link.source, link.externalId, link.targetKind, link.targetId, link.rule, createdAt);
+    }
   }
 
   function isLockLive(lock: Record<string, unknown>, now: Date): boolean {
@@ -341,7 +499,7 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
   }
 
   return {
-    upsertItems(items, retention, replaceWindows) {
+    upsertItems(items, retention, replaceWindows, derived) {
       const cutoff = retention === undefined ? null : new Date(retention.now.getTime() - retention.retentionDays * millisecondsPerDay).toISOString();
       return runInTransaction(() => {
         for (const item of items) {
@@ -360,6 +518,16 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
             item.endAt ?? null,
             item.details === undefined ? null : JSON.stringify(item.details),
           );
+        }
+
+        const derivedAt = (retention?.now ?? new Date()).toISOString();
+        writeRuleLinks(derived?.links ?? [], derivedAt);
+        for (const nextSteps of derived?.nextSteps ?? []) {
+          for (const stepText of nextSteps.texts) {
+            insertNextStepStatement.run(randomUUID(), stepText, nextSteps.source, nextSteps.externalId, derivedAt);
+          }
+
+          deleteDroppedNextStepsStatement.run(nextSteps.source, nextSteps.externalId, JSON.stringify(nextSteps.texts));
         }
 
         const deletedIds: DeletedItemId[] = [];
@@ -461,8 +629,38 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
       return row.inserted_count;
     },
 
+    listItemsWithoutDetails(query) {
+      const rows = listItemsWithoutDetailsStatement.all(query.source, query.fetchedSince, query.limit) as Record<string, unknown>[];
+      return rows.map(toItemRow);
+    },
+
+    setThreadDetails(source, details, retention, links) {
+      const cutoff = retentionCutoff(retention.now, retention.retentionDays);
+      const detailsText = JSON.stringify({ detailAt: retention.now.toISOString() });
+      return runInTransaction(() => {
+        let changedCount = 0;
+        for (const detail of details) {
+          const result = setThreadDetailsStatement.run(detail.time ?? null, cutoff, detail.text ?? null, detailsText, source, detail.externalId);
+          changedCount += Number(result.changes);
+        }
+
+        writeRuleLinks(links ?? [], retention.now.toISOString());
+        return changedCount;
+      });
+    },
+
     listUnsummarisedThreads(query) {
       const rows = listUnsummarisedStatement.all(query.source, query.cutoff, query.limit) as Record<string, unknown>[];
+      return rows.map(toItemRow);
+    },
+
+    listUnsummarisedSlackThreads(query) {
+      const rows = listUnsummarisedSlackStatement.all(query.source, query.cutoff, query.limit) as Record<string, unknown>[];
+      return rows.map(toItemRow);
+    },
+
+    listThreadTexts(source, threadId, limit) {
+      const rows = listThreadTextsStatement.all(source, threadId, limit) as Record<string, unknown>[];
       return rows.map(toItemRow);
     },
 
@@ -491,16 +689,54 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
 
     listLinks(source, externalId) {
       const rows = listLinksStatement.all(source, externalId) as Record<string, unknown>[];
+      return rows.map(toLinkRow);
+    },
+
+    patchLink(key, status) {
+      return runInTransaction(() => {
+        const row = readLinkStatement.get(key.source, key.externalId, key.targetKind, key.targetId) as Record<string, unknown> | undefined;
+        if (row === undefined) {
+          return undefined;
+        }
+
+        const link = toLinkRow(row);
+        if (link.status === status) {
+          return link;
+        }
+
+        if (link.status === 'rejected') {
+          return 'refused';
+        }
+
+        patchLinkStatement.run(status, key.source, key.externalId, key.targetKind, key.targetId);
+        return toLinkRow(readLinkStatement.get(key.source, key.externalId, key.targetKind, key.targetId) as Record<string, unknown>);
+      });
+    },
+
+    listLinksBySource(source, status, limit) {
+      const rows = listLinksBySourceStatement.all(source, status ?? null, status ?? null, limit) as Record<string, unknown>[];
+      return rows.map(toLinkRow);
+    },
+
+    countStoryLinks() {
+      const rows = countStoryLinksStatement.all() as { target_id: string; link_count: number }[];
+      return rows.map(row => ({ storyId: row.target_id, count: row.link_count }));
+    },
+
+    listStoryLinks(storyId) {
+      const rows = listStoryLinksStatement.all(storyId, storyLinksLimit) as Record<string, unknown>[];
       return rows.map(row => ({
-        source: row.source as string,
-        externalId: row.external_id as string,
-        targetKind: row.target_kind as string,
-        targetId: row.target_id as string,
-        origin: row.origin as string,
-        status: row.status as string,
-        rule: row.rule as string | null,
-        createdAt: row.created_at as string,
+        ...toLinkRow(row),
+        title: row.item_title as string | null,
+        url: row.item_url as string | null,
+        sender: row.item_sender as string | null,
+        time: row.item_time as string | null,
       }));
+    },
+
+    findSlackItem(externalId) {
+      const row = findSlackItemStatement.get(externalId) as Record<string, unknown> | undefined;
+      return row === undefined ? undefined : toItemRow(row);
     },
 
     listTasks(query) {
@@ -516,6 +752,34 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
         profile: row.profile as string | null,
         createdAt: row.created_at as string,
       }));
+    },
+
+    listTasksWithItems(query) {
+      const rows = listTasksWithItemsStatement.all(query.state ?? null, query.state ?? null, query.limit) as Record<string, unknown>[];
+      return rows.map(toTaskWithItemRow);
+    },
+
+    insertManualTask(input) {
+      const id = randomUUID();
+      insertManualTaskStatement.run(id, input.text, input.due, input.now.toISOString());
+      return toTaskWithItemRow(readTaskWithItemStatement.get(id) as Record<string, unknown>);
+    },
+
+    patchTask(id, patch) {
+      return runInTransaction(() => {
+        const row = readTaskWithItemStatement.get(id) as Record<string, unknown> | undefined;
+        if (row === undefined) {
+          return undefined;
+        }
+
+        patchTaskStatement.run(patch.state, patch.snoozeUntil, id);
+        return toTaskWithItemRow(readTaskWithItemStatement.get(id) as Record<string, unknown>);
+      });
+    },
+
+    wakeSnoozedTasks(now) {
+      const result = wakeSnoozedTasksStatement.run(now.toISOString());
+      return Number(result.changes);
     },
 
     startRun(input) {
@@ -599,10 +863,11 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
     },
 
     clearExpiredText(now, retentionDays) {
-      const cutoff = new Date(now.getTime() - retentionDays * millisecondsPerDay).toISOString();
-      const result = clearExpiredTextStatement.run(cutoff);
+      const result = clearExpiredTextStatement.run(retentionCutoff(now, retentionDays));
       return Number(result.changes);
     },
+
+    search: createSearchIndex(database),
 
     close() {
       database.close();

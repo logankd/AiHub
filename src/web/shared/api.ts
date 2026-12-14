@@ -33,6 +33,10 @@ export async function postJson(url: string, body: object): Promise<Response> {
   return await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 }
 
+export async function patchJson(url: string, body: object): Promise<Response> {
+  return await fetch(url, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+
 export async function readErrorMessage(response: Response): Promise<string> {
   try {
     return (await response.json()).error;

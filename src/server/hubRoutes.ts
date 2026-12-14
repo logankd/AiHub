@@ -6,14 +6,22 @@ import * as diagnostics from './diagnostics.ts';
 import { calendarSource, notesSource } from './hubStore.ts';
 import type { HubStore } from './hubStore.ts';
 import { agendaFutureDays, agendaPastDays, buildAgenda } from './meetingsAgenda.ts';
+import { registerSearchRoutes } from './searchRoutes.ts';
+import type { OpenEvent } from './notifier.ts';
+import { isStoryId } from './stories.ts';
+import { mergeTasks } from './tasksMerge.ts';
 
 export interface HubRoutesOptions {
   now?: () => Date;
   storeHolder: { store: HubStore | undefined };
   hubRefresh: HubRefresh | undefined;
   readSettings: () => Promise<HubSettings>;
+  readOpenEvents?: () => Promise<OpenEvent[]>;
 }
 
+const taskTextMaximumLength = 300;
+const mergedTasksMaximumLimit = 200;
+const dueDatePattern = /^\d{4}-\d{2}-\d{2}$/;
 const unavailableError = 'The hub store is not open; see hub_store_failed in the AiHub log';
 const allowedTriggers = ['manual', 'view'];
 const itemsDefaultLimit = 200;
@@ -27,6 +35,10 @@ const itemStates = ['new', 'done', 'snoozed'];
 const taskStates = ['open', 'done', 'snoozed'];
 const itemKinds = ['meeting', 'tracker', 'ask', 'fyi', 'noise'];
 const patchKeys = ['state', 'snoozeUntil', 'kindOverride'];
+const linkStates = ['suggested', 'confirmed', 'rejected'];
+const linkPatchStates = ['confirmed', 'rejected'];
+const linksDefaultLimit = 200;
+const linksMaximumLimit = 1000;
 
 interface ValidPatch {
   state?: string;
@@ -204,6 +216,104 @@ export function registerHubRoutes(app: Express, options: HubRoutesOptions): void
     response.json(store.listTasks({ state, limit }));
   });
 
+  app.get('/api/hub/tasks/merged', async (request, response) => {
+    const store = options.storeHolder.store;
+    if (store === undefined) {
+      response.status(503).json({ error: unavailableError });
+      return;
+    }
+
+    const limit = parseLimit(request.query.limit, mergedTasksMaximumLimit, mergedTasksMaximumLimit);
+    if (limit === undefined) {
+      response.status(400).json({ error: 'Query limit must be a positive whole number' });
+      return;
+    }
+
+    let state: string | undefined;
+    if (request.query.state !== undefined) {
+      if (typeof request.query.state !== 'string' || !taskStates.includes(request.query.state)) {
+        response.status(400).json({ error: `Query state must be one of: ${taskStates.join(', ')}` });
+        return;
+      }
+
+      state = request.query.state;
+    }
+
+    const openEvents = options.readOpenEvents === undefined ? [] : await options.readOpenEvents();
+    const taskRows = store.listTasksWithItems({ state, limit });
+    if (taskRows.length === limit) {
+      diagnostics.warn('hub_list_limit_reached', { state: state ?? 'all', limit, route: 'tasks/merged' });
+    }
+
+    response.json(mergeTasks(taskRows, openEvents, state));
+  });
+
+  app.post('/api/hub/tasks', (request, response) => {
+    const store = options.storeHolder.store;
+    if (store === undefined) {
+      response.status(503).json({ error: unavailableError });
+      return;
+    }
+
+    const body: unknown = request.body;
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+      response.status(400).json({ error: 'Body must be a JSON object' });
+      return;
+    }
+
+    const fields = body as Record<string, unknown>;
+    if (typeof fields.text !== 'string' || fields.text.trim() === '' || fields.text.length > taskTextMaximumLength) {
+      response.status(400).json({ error: `Body text must be 1 to ${taskTextMaximumLength} characters` });
+      return;
+    }
+
+    if (fields.due !== undefined && fields.due !== null && (typeof fields.due !== 'string' || !dueDatePattern.test(fields.due) || Number.isNaN(new Date(fields.due).getTime()) || new Date(fields.due).toISOString().slice(0, 10) !== fields.due)) {
+      response.status(400).json({ error: 'Body due must be a date as YYYY-MM-DD' });
+      return;
+    }
+
+    response.status(201).json(store.insertManualTask({ text: fields.text, due: (fields.due as string | null | undefined) ?? null, now: (options.now ?? (() => new Date()))() }));
+  });
+
+  app.patch('/api/hub/tasks/:id', (request, response) => {
+    const store = options.storeHolder.store;
+    if (store === undefined) {
+      response.status(503).json({ error: unavailableError });
+      return;
+    }
+
+    const body: unknown = request.body;
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+      response.status(400).json({ error: 'Body must be a JSON object' });
+      return;
+    }
+
+    const fields = body as Record<string, unknown>;
+    if (typeof fields.state !== 'string' || !taskStates.includes(fields.state)) {
+      response.status(400).json({ error: `Body state must be one of: ${taskStates.join(', ')}` });
+      return;
+    }
+
+    let snoozeUntil: string | null = null;
+    if (fields.state === 'snoozed') {
+      const snoozeTime = typeof fields.snoozeUntil === 'string' ? new Date(fields.snoozeUntil) : new Date(Number.NaN);
+      if (Number.isNaN(snoozeTime.getTime())) {
+        response.status(400).json({ error: 'Body snoozeUntil must be an ISO date time when state is snoozed' });
+        return;
+      }
+
+      snoozeUntil = snoozeTime.toISOString();
+    }
+
+    const task = store.patchTask(request.params.id, { state: fields.state, snoozeUntil });
+    if (task === undefined) {
+      response.status(404).json({ error: 'Task not found' });
+      return;
+    }
+
+    response.json(task);
+  });
+
   app.get('/api/hub/meetings', async (_request, response) => {
     const store = options.storeHolder.store;
     if (store === undefined) {
@@ -323,4 +433,106 @@ export function registerHubRoutes(app: Express, options: HubRoutesOptions): void
     );
     response.json({ updatedCount });
   });
+
+  app.patch('/api/hub/links', (request, response) => {
+    const store = options.storeHolder.store;
+    if (store === undefined) {
+      response.status(503).json({ error: unavailableError });
+      return;
+    }
+
+    const body: unknown = request.body;
+    if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+      response.status(400).json({ error: 'Body must be a JSON object' });
+      return;
+    }
+
+    const fields = body as Record<string, unknown>;
+    const keyNames = ['source', 'externalId', 'targetKind', 'targetId'];
+    const missingName = keyNames.find(keyName => typeof fields[keyName] !== 'string' || fields[keyName] === '');
+    if (missingName !== undefined) {
+      response.status(400).json({ error: `Body ${missingName} must be a non-empty string` });
+      return;
+    }
+
+    if (typeof fields.status !== 'string' || !linkPatchStates.includes(fields.status)) {
+      response.status(400).json({ error: `Body status must be one of: ${linkPatchStates.join(', ')}` });
+      return;
+    }
+
+    const link = store.patchLink(
+      { source: fields.source as string, externalId: fields.externalId as string, targetKind: fields.targetKind as string, targetId: fields.targetId as string },
+      fields.status as 'confirmed' | 'rejected',
+    );
+    if (link === undefined) {
+      response.status(404).json({ error: 'Link not found' });
+      return;
+    }
+
+    if (link === 'refused') {
+      response.status(409).json({ error: 'A rejected link cannot move to another status' });
+      return;
+    }
+
+    response.json(link);
+  });
+
+  app.get('/api/hub/links', (request, response) => {
+    const store = options.storeHolder.store;
+    if (store === undefined) {
+      response.status(503).json({ error: unavailableError });
+      return;
+    }
+
+    if (typeof request.query.source !== 'string' || request.query.source === '') {
+      response.status(400).json({ error: 'Query source is required' });
+      return;
+    }
+
+    const limit = parseLimit(request.query.limit, linksDefaultLimit, linksMaximumLimit);
+    if (limit === undefined) {
+      response.status(400).json({ error: 'Query limit must be a positive whole number' });
+      return;
+    }
+
+    let status: string | undefined;
+    if (request.query.status !== undefined) {
+      if (typeof request.query.status !== 'string' || !linkStates.includes(request.query.status)) {
+        response.status(400).json({ error: `Query status must be one of: ${linkStates.join(', ')}` });
+        return;
+      }
+
+      status = request.query.status;
+    }
+
+    response.json(store.listLinksBySource(request.query.source, status, limit));
+  });
+
+  app.get('/api/hub/links/counts', (_request, response) => {
+    const store = options.storeHolder.store;
+    if (store === undefined) {
+      response.status(503).json({ error: unavailableError });
+      return;
+    }
+
+    response.json({ storyLinks: store.countStoryLinks() });
+  });
+
+  app.get('/api/hub/links/story/:id', (request, response) => {
+    const store = options.storeHolder.store;
+    if (store === undefined) {
+      response.status(503).json({ error: unavailableError });
+      return;
+    }
+
+    if (!isStoryId(request.params.id)) {
+      response.status(400).json({ error: 'Story id is not valid' });
+      return;
+    }
+
+    const links = store.listStoryLinks(request.params.id);
+    response.json({ confirmed: links.filter(link => link.status === 'confirmed'), suggested: links.filter(link => link.status === 'suggested') });
+  });
+
+  registerSearchRoutes(app, options);
 }

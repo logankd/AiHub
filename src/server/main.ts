@@ -27,17 +27,23 @@ import { createHubRefresh } from './hubRefresh.ts';
 import { meetingHistoryAdapter } from './meetingHistoryAdapter.ts';
 import { baseSlackCallCount, createSlackAdapter, pickSlackWindow } from './slackAdapter.ts';
 import { connectorStartDelayMilliseconds, killLiveHeadlessChildren } from './headlessRun.ts';
+import { registerHubActionRoutes } from './hubActionRoutes.ts';
+import { createHubLaunchers } from './hubLaunch.ts';
 import { registerHubRoutes } from './hubRoutes.ts';
 import { startHubScheduler } from './hubScheduler.ts';
+import { registerLedgerRoutes } from './ledgerRoutes.ts';
 import { calendarSource, openHubStore } from './hubStore.ts';
 import type { HubStore } from './hubStore.ts';
 import * as hostedChats from './hostedChats.ts';
 import { capInsertionOrder, registerIdleCachePruner } from './idleCaches.ts';
+import { isInsideChatsFolder } from './seededChat.ts';
 import { runInboxSummary } from './inboxSummary.ts';
 import { openCostCacheAtBoot, readCost } from './cost.ts';
 import { buildBriefText } from './brief.ts';
 import { startBriefScheduler } from './briefScheduler.ts';
 import * as slackSender from './slackSender.ts';
+import { fetchRunReadLimit } from './spendReport.ts';
+import { registerSpendRoutes } from './spendRoutes.ts';
 import { readAgentCost, readStoryCost } from './storyCost.ts';
 import { buildTodaySummary } from './todaySummary.ts';
 import type { TodaySummaryDeps } from './todaySummary.ts';
@@ -419,7 +425,9 @@ if (hubStoreHolder.store !== undefined) {
   const isHubSummaryOff = process.env.AIHUB_HUB_SUMMARY === 'off';
   const fakeSummaryFixturePath = process.env.AIHUB_HUB_FAKE_SUMMARY_FIXTURE;
   diagnostics.log('hub_summary_mode', { isHubSummaryOff, isStubbed: fakeClaudePath !== undefined, fakeSummaryFixturePath: fakeSummaryFixturePath ?? null, source: gmailAdapter.source });
+  const listStoryIds = async () => (await stories.listStories()).map(story => story.id);
   hubRefresh = createHubRefresh({
+    listStoryIds,
     store: hubStoreHolder.store,
     adapters: [calendarAdapter, meetingHistoryAdapter, gmailAdapter, slackAdapter],
     runConnector: ({ calls, runId }) => {
@@ -452,9 +460,10 @@ if (hubStoreHolder.store !== undefined) {
         return { costUsd: 0 };
       }
 
+      const storyIdPatternText = config.readHubLinksSettings(await readHubSettingsNow()).storyIdPattern;
       return runInboxSummary({
         store: hubStore,
-        source: gmailAdapter.source,
+        sources: [gmailAdapter.source, slackAdapter.source],
         runId,
         seenAt: startedAt,
         retentionDays,
@@ -466,12 +475,26 @@ if (hubStoreHolder.store !== undefined) {
           return answerRun({ prompt, runId, executable: claudeExecutablePath() });
         },
         listOpenStoryIds: async () => (await stories.listStories()).filter(story => !story.isDone).map(story => story.id),
+        listStoryIds,
+        storyIdPattern: storyIdPatternText === undefined ? undefined : new RegExp(storyIdPatternText, 'gi'),
       });
     },
   });
 }
 
-registerHubRoutes(app, { storeHolder: hubStoreHolder, hubRefresh, readSettings: readHubSettingsNow });
+registerHubRoutes(app, {
+  storeHolder: hubStoreHolder,
+  hubRefresh,
+  readSettings: readHubSettingsNow,
+  readOpenEvents: async () => {
+    await notifier.runPassIfStale(mcp.agentCommsStore);
+    return notifier.listOpenEventsNow();
+  },
+});
+const hubChatsFolder = join(repoFolder, 'data', 'hub-chats');
+const hubLaunchers = createHubLaunchers({ fakeLaunchPath: process.env.AIHUB_HUB_FAKE_LAUNCH });
+registerHubActionRoutes(app, { storeHolder: hubStoreHolder, chatsFolder: hubChatsFolder, launchers: hubLaunchers, readStoryRoot: async () => (await config.readConfig()).config.storyRoots[0], readSettings: readHubSettingsNow });
+registerLedgerRoutes(app, { readConfig: async () => (await config.readConfig()).config });
 
 app.get('/api/agents', async (request, response) => {
   const storyId = request.query.story;
@@ -510,7 +533,7 @@ app.get('/api/config', async (_request, response) => {
 
 app.put('/api/config', async (request, response) => {
   if (!config.isConfig(request.body)) {
-    response.status(400).json({ error: 'Config must be { storyRoots: string[], prices: { <modelId>: { input, output, cacheWrite5m, cacheWrite1h, cacheRead } }, slack?: { isEnabled: boolean, target: Slack id like U0123ABC, delaySeconds: 0 to 3600 }, hub?: { isEnabled: boolean, intervalMinutes: 5 to 720, retentionDays: 1 to 365, workHours: { days: non-empty list of Mon to Sun, start: HH:MM before end, end: HH:MM, timeZone: IANA zone like Africa/Johannesburg }, inbox?: { accountAlias?: 1 to 16 lowercase letters and digits, addresses?: string[], trackerSenders?: string[], people?: string[], each list at most 200 entries of 3 to 254 characters containing @ }, slack?: { workspaceAlias?: 1 to 16 lowercase letters and digits, userId?: Slack user id like U0123ABC, channels?: at most 10 unique channel names without #, each 1 to 80 lowercase letters, digits, dots, underscores or hyphens }, brief?: { isEnabled: boolean, time: HH:MM, days: non-empty list of Mon to Sun } } with non-negative numbers' });
+    response.status(400).json({ error: 'Config must be { storyRoots: string[], prices: { <modelId>: { input, output, cacheWrite5m, cacheWrite1h, cacheRead } }, slack?: { isEnabled: boolean, target: Slack id like U0123ABC, delaySeconds: 0 to 3600 }, hub?: { isEnabled: boolean, intervalMinutes: 5 to 720, retentionDays: 1 to 365, workHours: { days: non-empty list of Mon to Sun, start: HH:MM before end, end: HH:MM, timeZone: IANA zone like Africa/Johannesburg }, inbox?: { accountAlias?: 1 to 16 lowercase letters and digits, addresses?: string[], trackerSenders?: string[], people?: string[], each list at most 200 entries of 3 to 254 characters containing @ }, slack?: { workspaceAlias?: 1 to 16 lowercase letters and digits, userId?: Slack user id like U0123ABC, channels?: at most 10 unique channel names without #, each 1 to 80 lowercase letters, digits, dots, underscores or hyphens }, brief?: { isEnabled: boolean, time: HH:MM, days: non-empty list of Mon to Sun }, ledgerFolder?: absolute Windows folder path or empty, at most 1000 characters } with non-negative numbers' });
     return;
   }
 
@@ -850,6 +873,19 @@ app.get('/api/stories/:story/runs', async (request, response) => {
   response.json({ runs, cost });
 });
 
+registerSpendRoutes(app, {
+  listStories: () => stories.listStories(),
+  readRunViews: storyFolder => readRunEvents(storyFolder),
+  readTimeZone: async () => (await readHubSettingsNow()).workHours.timeZone,
+  readAgentCost: async (agentId, event) => await readAgentCost(agentId, event, (await config.readConfig()).config.prices),
+  readSessionCost: async sessionId => {
+    const transcriptPath = await findTranscriptPath(sessionId);
+    return transcriptPath === undefined ? undefined : await readCost(transcriptPath, 'claude', (await config.readConfig()).config.prices);
+  },
+  listFetchRuns: () => hubStoreHolder.store?.listRuns(fetchRunReadLimit) ?? [],
+  now: () => new Date(),
+});
+
 app.get('/api/sessions', async (_request, response) => {
   const sessionLists = await Promise.all(sources.map(source => (source === claudeSource ? listSessionsShared() : source.listSessions())));
   const allSessions = sessionLists.flat();
@@ -1106,6 +1142,11 @@ app.post('/api/terminals/resume', async (request, response) => {
 
   if (typeof request.body.sessionId !== 'string' || !sessionIdPattern.test(request.body.sessionId)) {
     response.status(400).json({ error: 'The session id is not a UUID.' });
+    return;
+  }
+
+  if (isInsideChatsFolder(hubChatsFolder, request.body.cwd)) {
+    response.status(409).json({ error: 'A Draft reply or Prep chat cannot be resumed without its hook; open a new one from the item.' });
     return;
   }
 

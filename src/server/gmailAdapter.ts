@@ -1,14 +1,22 @@
 import { defaultHubSettings, readHubInboxSettings } from './config.ts';
 import * as diagnostics from './diagnostics.ts';
+import { parseThreadDetail } from './gmailThread.ts';
 import { classifyThread, isAddressListed } from './inboxRules.ts';
 import type { InboxMessage } from './inboxRules.ts';
 import { createConnectorAdapter } from './sourceAdapter.ts';
 import type { ConnectorSourceAdapter, HubItem } from './sourceAdapter.ts';
 
 const searchThreadsTool = 'mcp__claude_ai_Gmail__search_threads';
+const getThreadTool = 'mcp__claude_ai_Gmail__get_thread';
+const threadReadMissingEvent = 'hub_gmail_thread_read_missing';
+const threadReadMissingAction = 'the row keeps its first-seen time and has no snippet; it is planned again on the next refresh until 3 reads have failed in this process';
 const inboxQuery = 'in:inbox newer_than:14d -category:promotions -category:social';
 const pageSize = 50;
 const sinceOverlapMilliseconds = 5 * 60 * 1000;
+const followUpWindowMilliseconds = 24 * 60 * 60 * 1000;
+const followUpListLimit = 200;
+const maximumThreadReadsPerPass = 10;
+const maximumThreadReadFailures = 3;
 const badShapeFailure = 'bad_shape';
 const hexIdPattern = /^[0-9a-f]+$/i;
 
@@ -65,6 +73,14 @@ export function createGmailAdapter(accountAlias: string, addresses: string[]): C
   const source = `gmail:${accountAlias}`;
   const urlPrefix = addresses.length === 0 ? 'https://mail.google.com/mail/u/0/#all/' : `https://mail.google.com/mail/?authuser=${encodeURIComponent(addresses[0])}#all/`;
 
+  const failedReadCounts = new Map<string, number>();
+
+  function countFailedRead(threadId: string): number {
+    const failCount = (failedReadCounts.get(threadId) ?? 0) + 1;
+    failedReadCounts.set(threadId, failCount);
+    return failCount;
+  }
+
   return createConnectorAdapter({
     source,
 
@@ -73,7 +89,61 @@ export function createGmailAdapter(accountAlias: string, addresses: string[]): C
       return [{ callId: 'gmail-1', source, tool: searchThreadsTool, pinnedInput: { query, pageSize, view: 'THREAD_VIEW_SUMMARY' } }];
     },
 
+    planFollowUpCalls({ now, listItemsWithoutDetails }) {
+      if (listItemsWithoutDetails === undefined) {
+        return [];
+      }
+
+      const fetchedSince = new Date(now.getTime() - followUpWindowMilliseconds).toISOString();
+      const candidateRows = listItemsWithoutDetails({ source, fetchedSince, limit: followUpListLimit });
+      const readableRows = candidateRows.filter(row => (failedReadCounts.get(row.externalId) ?? 0) < maximumThreadReadFailures);
+      const plannedRows = readableRows.slice(0, maximumThreadReadsPerPass);
+      diagnostics.log('hub_gmail_thread_reads_planned', {
+        source,
+        readCount: plannedRows.length,
+        deferredCount: readableRows.length - plannedRows.length,
+        skippedFailedCount: candidateRows.length - readableRows.length,
+      });
+      return plannedRows.map((row, position) => ({
+        callId: `gmail-thread-${position + 1}`,
+        source,
+        tool: getThreadTool,
+        pinnedInput: { threadId: row.externalId, messageFormat: 'MINIMAL' },
+        context: { threadId: row.externalId },
+      }));
+    },
+
+    reportFollowUpMissing(call, failure) {
+      const threadId = call.context?.threadId as string;
+      const failCount = countFailedRead(threadId);
+      diagnostics.warn(threadReadMissingEvent, {
+        source,
+        threadId,
+        failure,
+        failCount,
+        action: threadReadMissingAction,
+      });
+    },
+
     toItems(rawResult, _timeZone, context) {
+      if (context?.call?.tool === getThreadTool) {
+        const threadId = context.call.context?.threadId as string;
+        const detail = parseThreadDetail(rawResult);
+        if (detail === undefined) {
+          const failCount = countFailedRead(threadId);
+          diagnostics.warn(threadReadMissingEvent, {
+            source,
+            threadId,
+            failure: badShapeFailure,
+            failCount,
+            action: threadReadMissingAction,
+          });
+          return { items: [], hasNextPage: false, threadDetails: [] };
+        }
+
+        return { items: [], hasNextPage: false, threadDetails: [{ externalId: threadId, time: detail.time, text: detail.snippet }] };
+      }
+
       let parsed: Record<string, any>;
       try {
         parsed = JSON.parse(rawResult);

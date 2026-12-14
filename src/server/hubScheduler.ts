@@ -56,6 +56,11 @@ export function startHubScheduler(options: HubSchedulerOptions): HubScheduler {
       diagnostics.log('hub_snooze_woken', { wokenCount });
     }
 
+    const wokenTaskCount = options.store.wakeSnoozedTasks(tickAt);
+    if (wokenTaskCount > 0) {
+      diagnostics.log('hub_task_snooze_woken', { wokenCount: wokenTaskCount });
+    }
+
     if (!isTimerPort) {
       if (settings.isEnabled && !wasEnabled) {
         diagnostics.log('hub_timer_not_started', { port: options.port, reason: `only port ${timerPort} runs the refresh timer` });

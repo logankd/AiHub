@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","model":"sample-model","tools":[]}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_sample_1","name":"mcp__claude_ai_Gmail__get_thread","input":{"threadId":"00000000000000a1","messageFormat":"MINIMAL"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_sample_1","content":"{\"messages\":[{\"id\":\"00000000000000a1\",\"snippet\":\"  First sample reply  \",\"date\":\"2026-12-13T08:00:00Z\"},{\"id\":\"00000000000000a2\",\"snippet\":\"Second sample reply\",\"date\":\"2026-12-14T09:30:00Z\"}]}"}]}}
+{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","num_turns":2,"total_cost_usd":0.01,"duration_ms":1000,"result":"done","permission_denials":[]}

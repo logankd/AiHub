@@ -129,3 +129,20 @@ test('tick_ExpiredSlackItem_IsDeleted', async () => {
   assert.equal(store.readItem('slack:sample', 'C0SAMPLE01:1797231600.000100')?.title, 'Recent message');
   store.close();
 });
+
+test('tick_SnoozedTaskPastWake_ReturnsToOpen', async () => {
+  const { store, scheduler } = buildScheduler(4999, 'port-other-task-snooze', insideWorkHours);
+  await waitForStartupTick();
+  const dueTask = store.insertManualTask({ text: 'Due sample task', due: null, now: new Date('2026-12-13T08:00:00.000Z') });
+  const laterTask = store.insertManualTask({ text: 'Later sample task', due: null, now: new Date('2026-12-13T08:00:00.000Z') });
+  store.patchTask(dueTask.id, { state: 'snoozed', snoozeUntil: '2026-12-14T08:00:00.000Z' });
+  store.patchTask(laterTask.id, { state: 'snoozed', snoozeUntil: '2026-12-15T08:00:00.000Z' });
+
+  await scheduler.tick();
+
+  const tasksById = new Map(store.listTasksWithItems({ limit: 10 }).map(task => [task.id, task]));
+  assert.equal(tasksById.get(dueTask.id)?.state, 'open');
+  assert.equal(tasksById.get(dueTask.id)?.snoozeUntil, null);
+  assert.equal(tasksById.get(laterTask.id)?.state, 'snoozed');
+  store.close();
+});

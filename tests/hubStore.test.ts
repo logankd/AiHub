@@ -273,6 +273,25 @@ test('listUnsummarisedThreads_MixedRows_SkipsSummarisedDoneAndNoise', () => {
   assert.deepEqual(threads.map(thread => thread.externalId), ['open']);
 });
 
+test('listUnsummarisedSlackThreads_ThreadAlreadySummarised_LeavesItOut', () => {
+  const store = openStore('unsummarised-slack');
+  const cutoff = '2026-11-01T00:00:00.000Z';
+  store.upsertItems([
+    buildThread({ source: 'slack:d2d', externalId: 'summarised-1', threadId: 'thread-a', time: '2026-12-11T08:00:00.000Z' }),
+    buildThread({ source: 'slack:d2d', externalId: 'summarised-2', threadId: 'thread-a', time: '2026-12-11T09:00:00.000Z' }),
+    buildThread({ source: 'slack:d2d', externalId: 'open-1', threadId: 'thread-b', time: '2026-12-11T08:00:00.000Z' }),
+    buildThread({ source: 'slack:d2d', externalId: 'open-2', threadId: 'thread-b', time: '2026-12-11T09:30:00.000Z' }),
+  ]);
+  store.applySummaries({ source: 'slack:d2d', cutoff, now: '2026-12-11T10:00:00.000Z', summaries: [buildSummary({ externalId: 'summarised-1' })] });
+
+  const threads = store.listUnsummarisedSlackThreads({ source: 'slack:d2d', cutoff, limit: 20 });
+  const texts = store.listThreadTexts('slack:d2d', 'thread-b', 3);
+  store.close();
+
+  assert.deepEqual(threads.map(thread => thread.externalId), ['open-2']);
+  assert.deepEqual(texts.map(row => row.externalId), ['open-2', 'open-1']);
+});
+
 test('applySummaries_ValidSummary_WritesSummaryOverrideTaskAndLink', () => {
   const store = openStore('apply');
   store.upsertItems([buildThread({})]);
@@ -433,4 +452,62 @@ test('listItems_Until_LeavesLaterItemsOut', () => {
   store.close();
 
   assert.deepEqual(items.map(item => item.externalId), ['early-event']);
+});
+
+const sampleRetention = { now: new Date('2026-12-14T08:00:00.000Z'), retentionDays: 14 };
+
+test('setThreadDetails_StoredThread_SetsTimeTextAndMarker', () => {
+  const store = openStore('thread-details');
+  store.upsertItems([buildThread({ externalId: 'thread-1' }), buildThread({ externalId: 'thread-2' })], sampleRetention);
+
+  const changedCount = store.setThreadDetails('gmail:d2d', [{ externalId: 'thread-1', time: '2026-12-13T09:30:00.000Z', text: 'Sample snippet' }], sampleRetention);
+  const detailedItem = store.readItem('gmail:d2d', 'thread-1');
+  const untouchedItem = store.readItem('gmail:d2d', 'thread-2');
+  store.close();
+
+  assert.equal(changedCount, 1);
+  assert.equal(detailedItem?.time, '2026-12-13T09:30:00.000Z');
+  assert.equal(detailedItem?.text, 'Sample snippet');
+  assert.deepEqual(detailedItem?.details, { detailAt: '2026-12-14T08:00:00.000Z' });
+  assert.equal(untouchedItem?.details, null);
+});
+
+test('setThreadDetails_TimeBeforeRetentionCutoff_DropsText', () => {
+  const store = openStore('thread-details-old');
+  store.upsertItems([buildThread({})], sampleRetention);
+
+  store.setThreadDetails('gmail:d2d', [{ externalId: 'thread-1', time: '2026-10-01T09:30:00.000Z', text: 'Sample snippet' }], sampleRetention);
+  const item = store.readItem('gmail:d2d', 'thread-1');
+  store.close();
+
+  assert.equal(item?.time, '2026-10-01T09:30:00.000Z');
+  assert.equal(item?.text, null);
+});
+
+test('listItemsWithoutDetails_MixedRows_ReturnsRecentUndetailedRowsNewestFirst', () => {
+  const store = openStore('without-details');
+  store.upsertItems([
+    buildThread({ externalId: 'older', fetchedAt: '2026-12-13T09:00:00.000Z' }),
+    buildThread({ externalId: 'newer', fetchedAt: '2026-12-14T07:00:00.000Z' }),
+    buildThread({ externalId: 'detailed', fetchedAt: '2026-12-14T07:00:00.000Z' }),
+    buildThread({ externalId: 'expired', fetchedAt: '2026-12-01T07:00:00.000Z' }),
+    buildThread({ source: 'gmail:other', externalId: 'other-source', fetchedAt: '2026-12-14T07:00:00.000Z' }),
+  ]);
+  store.setThreadDetails('gmail:d2d', [{ externalId: 'detailed' }], sampleRetention);
+
+  const rows = store.listItemsWithoutDetails({ source: 'gmail:d2d', fetchedSince: '2026-12-13T00:00:00.000Z', limit: 10 });
+  store.close();
+
+  assert.deepEqual(rows.map(row => row.externalId), ['newer', 'older']);
+});
+
+test('countInsertedEligible_TimeRewritten_StillCountsFirstSeenRow', () => {
+  const store = openStore('first-seen');
+  store.upsertItems([buildThread({})]);
+  store.setThreadDetails('gmail:d2d', [{ externalId: 'thread-1', time: '2026-12-09T09:30:00.000Z' }], sampleRetention);
+
+  const insertedCount = store.countInsertedEligible({ source: 'gmail:d2d', seenAt: '2026-12-11T08:00:00.000Z' });
+  store.close();
+
+  assert.equal(insertedCount, 1);
 });
