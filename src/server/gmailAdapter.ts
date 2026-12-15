@@ -1,6 +1,6 @@
 import { defaultHubSettings, readHubInboxSettings } from './config.ts';
 import * as diagnostics from './diagnostics.ts';
-import { parseThreadDetail } from './gmailThread.ts';
+import { parseThreadDetail, readNewestMessageTime } from './gmailThread.ts';
 import { classifyThread, isAddressListed } from './inboxRules.ts';
 import type { InboxMessage } from './inboxRules.ts';
 import { createConnectorAdapter } from './sourceAdapter.ts';
@@ -173,6 +173,7 @@ export function createGmailAdapter(accountAlias: string, addresses: string[]): C
         const newestMessage = pickNewestMessage(thread.messages);
         const inboundMessages = thread.messages.filter((candidate: Record<string, any>) => !isAddressListed(candidate.sender, ruleContext.inbox.addresses));
         const kind: HubItem['kind'] = inboundMessages.length === 0 ? 'fyi' : classifyThread(toInboxMessage(pickNewestMessage(inboundMessages)), ruleContext);
+        const time = readNewestMessageTime(thread.messages);
         return {
           externalId: thread.id,
           threadId: thread.id,
@@ -180,7 +181,16 @@ export function createGmailAdapter(accountAlias: string, addresses: string[]): C
           sender: newestMessage.sender,
           url: `${urlPrefix}${thread.id}`,
           kind,
+          ...(time === undefined ? {} : { time }),
         };
+      });
+      const datedCount = items.filter(item => item.time !== undefined).length;
+      diagnostics.log('hub_gmail_item_times', {
+        source,
+        threadCount: items.length,
+        datedCount,
+        undatedCount: items.length - datedCount,
+        meaning: 'dated threads take their newest message date as the item time now; undated ones keep their first-seen time until the thread read sets it, and retention runs on that time',
       });
       return { items, hasNextPage: false };
     },

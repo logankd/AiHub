@@ -1,12 +1,12 @@
-import type { LedgerData } from '../../../server/ledger.ts';
+import type { LedgerData, LedgerList } from '../../../server/ledger.ts';
 import { createElement } from '../../shared/dom.ts';
 import { sizeOrder } from './filter.ts';
 import type { LedgerSummary } from './filter.ts';
 
 export interface HeaderHandlers {
   onRefresh(): void;
-  onShowList(list: 'outstanding' | 'done'): void;
-  onShowFlag(list: 'outstanding' | 'done', flag: string): void;
+  onShowList(list: LedgerList): void;
+  onShowFlag(list: LedgerList, flag: string): void;
 }
 
 interface StatButton {

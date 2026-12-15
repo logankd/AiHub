@@ -76,6 +76,9 @@ const replayLimit = 1_000_000;
 const resetStyle = '\x1b[0m';
 const cwdReportPattern = /\x1b\]7;([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
 const cwdReportSearchCharacters = 2_000;
+// Tells scripts run inside a hosted terminal which AiHub owns their pty, so `aihub.ps1 restart` can detach itself
+// before it stops that AiHub (A51).
+const hostPort = process.env.AIHUB_PORT ?? '4317';
 const initialCols = 120;
 const initialRows = 30;
 // Lines of history a new view gets above the screen; the browser terminal keeps the same amount.
@@ -206,6 +209,7 @@ export async function launch(command: LaunchCommand, cwd: string, kind: Terminal
   }
 
   env.AIHUB_HOSTED = '1';
+  env.AIHUB_HOST_PORT = hostPort;
   const terminal = await startTerminal(command, cwd, kind, env, options);
   if (terminal === undefined) {
     throw new Error(`Could not start ${command.file} in ${cwd}.`);

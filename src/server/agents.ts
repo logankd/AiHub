@@ -574,6 +574,8 @@ async function killRecord(record: AgentRecord, reason: string): Promise<KillOutc
       parentSessionId: record.sessionId,
       state: 'failed',
       exit: 'killed',
+      tokens: record.tokens,
+      costUsd: record.costUsd,
       reasons: [`killed (${reason})`, outcome.detail],
       text: `${record.role} killed (${reason}): ${outcome.detail}`,
     });
@@ -678,6 +680,8 @@ async function reconcileUnspawned(record: AgentRecord, isBoot: boolean): Promise
     parentSessionId: record.sessionId,
     state: 'failed',
     exit: 'runner not found',
+    tokens: record.tokens,
+    costUsd: record.costUsd,
     reasons: [reason],
     text: `${record.role} failed: ${reason}; launch it again`,
   });
@@ -730,6 +734,8 @@ async function reconcileRecord(record: AgentRecord, isBoot: boolean, tickProbes:
         parentSessionId: record.sessionId,
         state: 'ended (AiHub restarted)',
         exit: 'AiHub restarted',
+        tokens: record.tokens,
+        costUsd: record.costUsd,
         text: `${record.role} ended because AiHub restarted; re-run it from its card`,
       });
     }
@@ -826,6 +832,8 @@ async function reconcileRecord(record: AgentRecord, isBoot: boolean, tickProbes:
       parentSessionId: record.sessionId,
       state: 'failed',
       exit: 'runner died',
+      tokens: record.tokens,
+      costUsd: record.costUsd,
       reasons: [`the runner (pid ${record.pid}) died without result.json, after ${record.restartCount} restart`],
       text: `${record.role} failed: the runner died twice without a result`,
     });

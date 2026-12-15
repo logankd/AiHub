@@ -8,7 +8,8 @@ import * as diagnostics from './diagnostics.ts';
 import { dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from './idleCaches.ts';
 import * as mcp from './mcp.ts';
 import * as notifier from './notifier.ts';
-import { agentResumeSlackMilliseconds, findLastAgentEvents, isResumedAfterFinish, logEvidence, logRunEvent, readRun, readRunId } from './runLog.ts';
+import { agentResumeSlackMilliseconds, findLastAgentEvents, isResumedAfterFinish, logEvidence, logRunEvent, readRun, readRunEvents, readRunId } from './runLog.ts';
+import type { RunEvent } from './runLog.ts';
 import { findAgentTranscriptPath, findTranscriptPath, listSessionsShared, readSubagentEndStatus } from './sources/claudeSource.ts';
 import type { SubagentEnd } from './sources/claudeSource.ts';
 import * as stories from './stories.ts';
@@ -204,8 +205,18 @@ async function tick(phaseTimings: TickPhaseTimings): Promise<number> {
       }
 
       const lastEventByAgentId = findLastAgentEvents(run.events);
+      let earlierRunEventByAgentId: Map<string, RunEvent> | undefined;
       for (const agent of session.agents) {
-        const lastEvent = lastEventByAgentId.get(agent.agentId);
+        let lastEvent = lastEventByAgentId.get(agent.agentId);
+        if (lastEvent === undefined) {
+          earlierRunEventByAgentId ??= findLastAgentEvents((await timePhase(phaseTimings, 'runEvents', () => readRunEvents(storyFolder))).filter(earlierRun => earlierRun.runId !== runId).flatMap(earlierRun => earlierRun.events));
+          const earlierRunEvent = earlierRunEventByAgentId.get(agent.agentId);
+          if (earlierRunEvent !== undefined) {
+            diagnostics.detail('watcher_agent_known_from_earlier_run', { story: story.id, runId, sessionId: session.sessionId, agentId: agent.agentId, earlierEventKind: earlierRunEvent.kind, earlierEventAt: earlierRunEvent.ts, isMetadataFinished: agent.isFinished, reason: 'the current run log has no event for this agent but an earlier run of the story does, so the earlier event is its last event and no agent_started or agent_finished is replayed (a replay after an AiHub restart or a new run miscounts run cost)' });
+            lastEvent = earlierRunEvent;
+          }
+        }
+
         const isLoggedFinished = lastEvent?.kind === agentFinishedKind;
         if (isLoggedFinished && agent.isFinished) {
           continue;

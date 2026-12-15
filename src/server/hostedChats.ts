@@ -4,12 +4,14 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { listRecords } from './agents.ts';
+import type { AgentRecord } from './agents.ts';
 import * as diagnostics from './diagnostics.ts';
 import { logEvidence } from './runLog.ts';
 import { claudeSource, findTranscriptPath, listSessionsShared, readLastAssistantText, sessionIdPattern } from './sources/claudeSource.ts';
 import type { SessionSummary } from './sources/sessionSource.ts';
 import { isStoryId, listStories } from './stories.ts';
 import type { StoryState } from './stories.ts';
+import { noGateValues } from './storyAlerts.ts';
 import * as terminals from './terminals.ts';
 import type { ExitCause, HostedTerminal, LaunchOptions, TerminalExit } from './terminals.ts';
 
@@ -54,7 +56,18 @@ export interface HostedChatRow {
   runningAgents: RunningAgentRow[];
 }
 
+export interface ReadoptPromptDecision {
+  isPromptSent: boolean;
+  reason: string;
+  story?: string;
+  gate?: string;
+  stoppedAgentIds: string[];
+  runningAgentIds: string[];
+}
+
 type RowStory = Pick<StoryState, 'id' | 'phase' | 'gate' | 'session'>;
+type PromptStory = Pick<StoryState, 'id' | 'gate' | 'session' | 'isDone'>;
+type PromptRecord = Pick<AgentRecord, 'agentId' | 'story' | 'sessionId' | 'kind' | 'state' | 'finishedAt'>;
 type RowRecord = { agentId: string; story: string; role: string; kind: string; state: string };
 type RowSession = Pick<SessionSummary, 'sessionId' | 'agents'>;
 
@@ -66,6 +79,8 @@ const badChatsPath = `${chatsPath}.bad`;
 const bindEveryMilliseconds = 5000;
 const readoptEveryMilliseconds = 2000;
 const readoptPrompt = 'AiHub restarted: re-ask the open gate, resume stopped agents';
+// Agents that ended at or after this moment were stopped by this AiHub start, not by an earlier one.
+const processStartedAt = Date.now() - performance.now();
 const chatStateNames: ChatState[] = ['live', 'live_at_shutdown', 'lost'];
 let chats: HostedChat[] = [];
 let isBindingStarted = false;
@@ -202,8 +217,46 @@ export function filterLoadedChats(entries: HostedChat[]): { kept: HostedChat[]; 
   return { kept, dropped };
 }
 
-export function buildReadoptCommand(sessionId: string): { file: string; args: string[] } {
-  return claudeSource.newChatCommand(['--resume', sessionId, readoptPrompt]);
+export function buildReadoptCommand(sessionId: string, isPromptSent = true):{ file: string; args: string[] } {
+  const resumeArgs = isPromptSent ? ['--resume', sessionId, readoptPrompt] : ['--resume', sessionId];
+  return claudeSource.newChatCommand(resumeArgs);
+}
+
+// A visible agent that was running is ended by this boot's reconcile (it may not have run yet), so it counts as
+// stopped. A headless agent that is still running survived the restart; the chat must wait for it again.
+function isStoppedByThisBoot(record: PromptRecord, bootStartedAt: number): boolean {
+  if (record.state === 'running') {
+    return record.kind === 'visible';
+  }
+
+  return record.state === 'ended (AiHub restarted)' && record.finishedAt !== undefined && Date.parse(record.finishedAt) >= bootStartedAt;
+}
+
+export function decideReadoptPrompt(entry: HostedChat, stories: PromptStory[], records: PromptRecord[], bootStartedAt: number): ReadoptPromptDecision {
+  const story = stories.find(candidate => entry.sessionId !== undefined && candidate.session === entry.sessionId) ?? stories.find(candidate => candidate.id === entry.story);
+  const chatRecords = records.filter(record => (story !== undefined && record.story === story.id) || (entry.sessionId !== undefined && record.sessionId === entry.sessionId));
+  const stoppedAgentIds = chatRecords.filter(record => isStoppedByThisBoot(record, bootStartedAt)).map(record => record.agentId);
+  const runningAgentIds = chatRecords.filter(record => record.state === 'running' && record.kind === 'headless').map(record => record.agentId);
+  const isGateOpen = story !== undefined && !story.isDone && !noGateValues.has(story.gate);
+  const reasons: string[] = [];
+  if (isGateOpen) {
+    reasons.push(`story ${story.id} has an open gate: ${story.gate}`);
+  }
+
+  if (stoppedAgentIds.length > 0) {
+    reasons.push(`${stoppedAgentIds.length} agent(s) stopped by the restart: ${stoppedAgentIds.join(', ')}`);
+  }
+
+  if (runningAgentIds.length > 0) {
+    reasons.push(`${runningAgentIds.length} headless agent(s) still running whose results the chat waits for: ${runningAgentIds.join(', ')}`);
+  }
+
+  const reason = reasons.length > 0
+    ? reasons.join('; ')
+    : story === undefined
+      ? 'a plain chat with no story and no agents, so it is resumed with no prompt'
+      : `story ${story.id} has no open gate (gate '${story.gate}', done ${story.isDone}) and no stopped or running agents, so it is resumed with no prompt`;
+  return { isPromptSent: reasons.length > 0, reason, story: story?.id, gate: story?.gate, stoppedAgentIds, runningAgentIds };
 }
 
 export function buildChatExited(entry: HostedChat | undefined, stories: Pick<StoryState, 'id' | 'root' | 'session'>[], exit: TerminalExit, outcome: ExitOutcome): ChatExitedEvent | undefined {
@@ -349,6 +402,11 @@ export function findChat(sessionId: string): HostedChat | undefined {
   return chats.find(chat => chat.sessionId === sessionId);
 }
 
+// A copy of the remembered chats, for lookups such as the session resolver (A48) that must not change them.
+export function listEntries(): HostedChat[] {
+  return [...chats];
+}
+
 export async function resumeLost(entry: HostedChat): Promise<number> {
   const sessionId = entry.sessionId;
   if (sessionId === undefined) {
@@ -428,6 +486,7 @@ export async function readoptAtBoot(): Promise<void> {
   }
 
   await writeChats('readopt selection at boot');
+  const promptStories = selection.toResume.length > 0 ? await listStories() : [];
 
   for (const [index, entry] of selection.toResume.entries()) {
     if (index > 0) {
@@ -440,12 +499,27 @@ export async function readoptAtBoot(): Promise<void> {
       continue;
     }
 
-    const command = buildReadoptCommand(sessionId);
+    const promptDecision = decideReadoptPrompt(entry, promptStories, listRecords(), processStartedAt);
+    diagnostics.log('hosted_chat_readopt_prompt_decided', {
+      pid: entry.pid,
+      sessionId,
+      cwd: entry.cwd,
+      entryStory: entry.story,
+      matchedStory: promptDecision.story,
+      gate: promptDecision.gate,
+      isPromptSent: promptDecision.isPromptSent,
+      prompt: promptDecision.isPromptSent ? readoptPrompt : undefined,
+      stoppedAgentIds: promptDecision.stoppedAgentIds,
+      runningAgentIds: promptDecision.runningAgentIds,
+      processStartedAt: new Date(processStartedAt).toISOString(),
+      reason: promptDecision.reason,
+    });
+    const command = buildReadoptCommand(sessionId, promptDecision.isPromptSent);
     chats = chats.map(chat => (chat === entry ? { ...chat, state: 'live' as const } : chat));
     try {
       const terminal = await terminals.launch(command, entry.cwd, claudeSource.tool, launchOptions());
       await track(terminal, { sessionId, story: entry.story });
-      diagnostics.log('hosted_chat_readopt_done', { pid: terminal.pid, sessionId, cwd: entry.cwd, story: entry.story, file: command.file, args: command.args });
+      diagnostics.log('hosted_chat_readopt_done', { pid: terminal.pid, sessionId, cwd: entry.cwd, story: entry.story, isPromptSent: promptDecision.isPromptSent, file: command.file, args: command.args });
     } catch (error) {
       const reason = `the re-adopt launch failed: ${String(error)}`;
       chats = chats.map(chat => (chat.sessionId === sessionId && chat.pid === entry.pid ? { ...chat, state: 'lost' as const, lostReason: reason } : chat));

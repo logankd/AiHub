@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -85,6 +85,17 @@ test('prepareStory_ExistingState_WritesNothing', async () => {
 
   assert.equal(result.isPrepared, false);
   assert.equal(await readFile(join(storyRoot, 'sample-story', 'state.md'), 'utf8'), 'Session: earlier\n');
+});
+
+test('prepareStory_JunctionStoryFolder_RefusedWritesNothing', async () => {
+  const storyRoot = await makeRoot('junction-root');
+  const outsideFolder = join(tempFolder, 'junction-outside');
+  await mkdir(outsideFolder);
+  await symlink(outsideFolder, join(storyRoot, 'sample-story'), 'junction');
+  const result = prepareStory({ storyRoot, storyId: 'sample-story', now: sampleNow, sessionId: sampleSessionId });
+
+  assert.equal(result.isPrepared, false);
+  assert.deepEqual(await readdir(outsideFolder), []);
 });
 
 test('prepareStory_IssueOnlyFolder_WritesState', async () => {

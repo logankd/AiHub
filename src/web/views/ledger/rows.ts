@@ -1,6 +1,6 @@
 import type { LedgerData, LedgerItem, LedgerList } from '../../../server/ledger.ts';
 import { createElement } from '../../shared/dom.ts';
-import { buildLedgerHash, findItem, sizeWords, statusOf } from './filter.ts';
+import { buildLedgerHash, findItem, sizeOrder, sizeWords, statusOf } from './filter.ts';
 import type { SectionGroup } from './filter.ts';
 import { tokenizeInline } from './inline.ts';
 
@@ -8,8 +8,6 @@ export interface RenderedRows {
   element: HTMLElement;
   rowsByKey: Map<string, HTMLDetailsElement>;
 }
-
-const sizeRanks: Record<string, number> = { XS: 1, S: 2, M: 3, L: 4 };
 
 function createRef(id: string, preferList: LedgerList, data: LedgerData): Node {
   const target = findItem(data.items, id, preferList);
@@ -55,8 +53,8 @@ function createTagPill(tag: string): HTMLElement | undefined {
 }
 
 function createSizeMeter(size: string): HTMLElement | undefined {
-  const rank = sizeRanks[size];
-  if (rank === undefined) {
+  const rank = sizeOrder.indexOf(size) + 1;
+  if (rank === 0) {
     return undefined;
   }
 
@@ -180,7 +178,7 @@ function createSection(section: SectionGroup, list: LedgerList, data: LedgerData
   appendInline(titleElement, section.title, list, data);
   headerElement.append(titleElement, createElement('span', 'ledger-section-count', `${section.items.length} ${section.items.length === 1 ? 'row' : 'rows'}`));
   sectionElement.append(headerElement);
-  const notes = data.sectionNotes[`${list}:${section.title}`] ?? [];
+  const notes = data.sectionNotes[`${list}:${section.title}`];
   if (notes.length > 0) {
     const notesElement = createElement('details', 'ledger-notes');
     notesElement.append(createElement('summary', 'ledger-notes-summary', 'Section notes'));

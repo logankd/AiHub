@@ -21,6 +21,19 @@ function parseMessageTime(value: unknown): number | undefined {
   return Number.isNaN(new Date(milliseconds).getTime()) ? undefined : milliseconds;
 }
 
+// The newest parseable message date of a thread as ISO text, or undefined when no message carries a date.
+export function readNewestMessageTime(messages: Record<string, unknown>[]): string | undefined {
+  let newestMilliseconds: number | undefined;
+  for (const message of messages) {
+    const messageMilliseconds = parseMessageTime(message.date);
+    if (messageMilliseconds !== undefined && (newestMilliseconds === undefined || messageMilliseconds > newestMilliseconds)) {
+      newestMilliseconds = messageMilliseconds;
+    }
+  }
+
+  return newestMilliseconds === undefined ? undefined : new Date(newestMilliseconds).toISOString();
+}
+
 export function parseThreadDetail(rawResult: string): ThreadDetail | undefined {
   let parsed: unknown;
   try {

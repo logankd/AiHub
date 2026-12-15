@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { LedgerItem } from '../src/server/ledger.ts';
-import { countChips, findItem, groupSections, matches } from '../src/web/views/ledger/filter.ts';
+import { countChips, findItem, groupReadyLane, groupSections, matches } from '../src/web/views/ledger/filter.ts';
 import type { FilterState } from '../src/web/views/ledger/filter.ts';
 import { tokenizeInline } from '../src/web/views/ledger/inline.ts';
 
@@ -41,7 +41,7 @@ test('matches_TwoSearchWords_NeedsBoth', () => {
   assert.equal(matches(item, createState({ query: 'widget database' })), false);
 });
 
-test('matches_TwoSizesAndOneFlag_AnyOfWithinGroupAndAcrossGroups', () => {
+test('matches_TwoSizesAndOneFlag_AnyOfWithinGroupAllAcrossGroups', () => {
   const smallReady = createItem({ id: 'A1', size: 'S' });
   const mediumReady = createItem({ id: 'A2', size: 'M' });
   const largeReady = createItem({ id: 'A3', size: 'L' });
@@ -123,4 +123,18 @@ test('tokenizeInline_CodeStrongAndRef_SplitsTokens', () => {
     { kind: 'ref', text: 'V7' },
     { kind: 'text', text: '.' },
   ]);
+});
+
+test('groupReadyLane_MixedSizes_GroupsSmallestFirstAndSkipsBlocked', () => {
+  const items = [
+    createItem({ id: 'A1', size: 'M' }),
+    createItem({ id: 'A2', size: 'XS' }),
+    createItem({ id: 'A3', size: 'S', blockedBy: ['A9'] }),
+    createItem({ id: 'A4', size: 'M' }),
+    createItem({ id: 'A5', size: 'S', list: 'done', kind: 'done' }),
+    createItem({ id: 'A6', size: 'S' }),
+  ];
+  const groups = groupReadyLane(items);
+  assert.deepEqual(groups.map(group => group.size), ['XS', 'S', 'M']);
+  assert.deepEqual(groups.map(group => group.items.map(item => item.id)), [['A2'], ['A6'], ['A1', 'A4']]);
 });

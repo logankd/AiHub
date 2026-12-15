@@ -60,6 +60,9 @@ export const eventKinds = [
   'access_request',
   'access_answer',
   'agent_call_refused',
+  'security_fix_skipped',
+  'security_model_chosen',
+  'slice_close_snapshot',
 ] as const;
 
 export const aihubEventKinds = [

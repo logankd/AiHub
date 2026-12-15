@@ -139,7 +139,7 @@ function geminiPrice(input: number, output: number, cacheRead: number): ModelPri
 }
 
 const defaultConfig: AiHubConfig = {
-  storyRoots: [join(homedir(), 'Repos', 'Mcg.Ai', '.scratch')],
+  storyRoots: [join(homedir(), 'Repos', 'AiHub', '.scratch'), join(homedir(), 'Repos', 'Mcg.Ai', '.scratch')],
   prices: {
     'claude-fable-5-2': modelPrice(8, 40, 0.2),
     'claude-mythos-5-2': modelPrice(8, 40, 0.2),

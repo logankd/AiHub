@@ -1,9 +1,8 @@
 import type { HubSettings } from './config.ts';
 import * as diagnostics from './diagnostics.ts';
 import type { HubRefresh } from './hubRefresh.ts';
-import { meetingSources, minimumMeetingRetentionDays } from './hubStore.ts';
+import { minimumMeetingRetentionDays, retentionDaysForSource } from './hubStore.ts';
 import type { HubStore } from './hubStore.ts';
-import { slackSourcePrefix } from './slackAdapter.ts';
 import { isRefreshDue } from './workHours.ts';
 
 export const timerPort = 4317;
@@ -28,28 +27,37 @@ export function startHubScheduler(options: HubSchedulerOptions): HubScheduler {
   const isTimerPort = options.port === timerPort;
   let lastAttemptAt: Date | undefined;
   let wasEnabled = false;
+  let isFirstTick = true;
+
+  // Every source, including sources no adapter serves any more, follows the one rule in retentionDaysForSource.
+  function applyRetention(tickAt: Date, retentionDays: number): void {
+    const deletedBySource: Record<string, { deletedCount: number; retentionDays: number }> = {};
+    let deletedCount = 0;
+    for (const source of options.store.listItemSources()) {
+      const sourceRetentionDays = retentionDaysForSource(source, retentionDays);
+      const sourceDeletedCount = options.store.deleteExpiredItems(tickAt, sourceRetentionDays, [source]);
+      if (sourceDeletedCount > 0) {
+        deletedBySource[source] = { deletedCount: sourceDeletedCount, retentionDays: sourceRetentionDays };
+        deletedCount += sourceDeletedCount;
+      }
+    }
+
+    if (deletedCount > 0) {
+      diagnostics.log('hub_retention_applied', {
+        deletedCount,
+        deletedBySource,
+        retentionDays,
+        meetingRetentionDays: Math.max(retentionDays, minimumMeetingRetentionDays),
+        timeBasis: 'item end time, else item time',
+        meaning: 'rows whose own time passed their source retention were deleted whole with their links; text is never blanked on a kept row',
+      });
+    }
+  }
 
   async function tick(): Promise<void> {
     const settings = await options.readSettings();
     const tickAt = now();
-    const clearedCount = options.store.clearExpiredText(tickAt, settings.retentionDays);
-    if (clearedCount > 0) {
-      diagnostics.log('hub_retention_cleared', { clearedCount, retentionDays: settings.retentionDays });
-    }
-
-    const meetingRetentionDays = Math.max(settings.retentionDays, minimumMeetingRetentionDays);
-    const deletedCount = options.store.deleteExpiredItems(tickAt, meetingRetentionDays, meetingSources);
-    if (deletedCount > 0) {
-      diagnostics.log('hub_items_deleted_expired', { deletedCount, sources: meetingSources, retentionDays: meetingRetentionDays });
-    }
-
-    const slackSources = options.hubRefresh.sourceNames.filter(sourceName => sourceName.startsWith(slackSourcePrefix));
-    if (slackSources.length > 0) {
-      const deletedSlackCount = options.store.deleteExpiredItems(tickAt, settings.retentionDays, slackSources);
-      if (deletedSlackCount > 0) {
-        diagnostics.log('hub_items_deleted_expired', { deletedCount: deletedSlackCount, sources: slackSources, retentionDays: settings.retentionDays });
-      }
-    }
+    applyRetention(tickAt, settings.retentionDays);
 
     const wokenCount = options.store.wakeSnoozedItems(tickAt);
     if (wokenCount > 0) {
@@ -60,6 +68,9 @@ export function startHubScheduler(options: HubSchedulerOptions): HubScheduler {
     if (wokenTaskCount > 0) {
       diagnostics.log('hub_task_snooze_woken', { wokenCount: wokenTaskCount });
     }
+
+    options.store.search.drainInBackground(isFirstTick ? 'startup' : 'tick');
+    isFirstTick = false;
 
     if (!isTimerPort) {
       if (settings.isEnabled && !wasEnabled) {

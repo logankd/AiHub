@@ -15,6 +15,13 @@ export const meetingSources = [calendarSource, notesSource];
 export const minimumMeetingRetentionDays = 30;
 const storyLinksLimit = 500;
 
+// The one retention rule: a row is kept whole until its item time (end time for an event) is older than its
+// source's retention, then the row and its links are deleted. Meetings keep at least 30 days; every other source
+// keeps the configured retention.
+export function retentionDaysForSource(source: string, retentionDays: number): number {
+  return meetingSources.includes(source) ? Math.max(retentionDays, minimumMeetingRetentionDays) : retentionDays;
+}
+
 export interface HubItemInput {
   source: string;
   externalId: string;
@@ -273,7 +280,7 @@ export interface HubStore {
   tryAcquireLock(input: AcquireLockInput): AcquireLockResult;
   releaseLock(runId: string): void;
   closeStaleRuns(now: Date): number;
-  clearExpiredText(now: Date, retentionDays: number): number;
+  listItemSources(): string[];
   search: SearchIndex;
   close(): void;
 }
@@ -396,7 +403,8 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
   const readLastSuccessStatement = database.prepare("SELECT * FROM fetchRuns WHERE status = 'success' ORDER BY ended_at DESC LIMIT 1");
   const releaseLockStatement = database.prepare('DELETE FROM runLock WHERE id = 1 AND run_id = ?');
   const closeStaleRunsStatement = database.prepare(`UPDATE fetchRuns SET status = 'failed', ended_at = ?, error = ? WHERE status = 'running' AND (? IS NULL OR id <> ?)`);
-  const clearExpiredTextStatement = database.prepare('UPDATE items SET text = NULL, summary = NULL WHERE (text IS NOT NULL OR summary IS NOT NULL) AND time < ?');
+  const listItemSourcesStatement = database.prepare('SELECT DISTINCT source FROM items ORDER BY source');
+  const search = createSearchIndex(database);
 
   function runInTransaction<Result>(callback: () => Result): Result {
     database.exec('BEGIN IMMEDIATE');
@@ -797,6 +805,7 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
         input.error === undefined ? null : JSON.stringify(input.error),
         input.id,
       );
+      search.drainInBackground('refresh');
       return result.changes > 0;
     },
 
@@ -862,12 +871,12 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
       });
     },
 
-    clearExpiredText(now, retentionDays) {
-      const result = clearExpiredTextStatement.run(retentionCutoff(now, retentionDays));
-      return Number(result.changes);
+    listItemSources() {
+      const rows = listItemSourcesStatement.all() as { source: string }[];
+      return rows.map(row => row.source);
     },
 
-    search: createSearchIndex(database),
+    search,
 
     close() {
       database.close();

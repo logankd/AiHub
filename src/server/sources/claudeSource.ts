@@ -29,6 +29,12 @@ const roleFilePattern = /agents[\\/]+(researcher|clerk|planner|challenger|implem
 const modelFamilyPattern = /(opus|sonnet|haiku|fable)/i;
 // run-story's own agent types (rs-implementer ...) carry the role in their name.
 const runStoryAgentPrefix = 'rs-';
+// Subagents run inside their session's process. One whose transcript was last written before the session's current
+// process started was left behind by an earlier process of that session (a kill, a crash or an AiHub re-adopt) and
+// never got `finished` in its metadata, so it is counted as finished. The grace covers clock and write-time noise.
+const orphanedSubagentGraceMilliseconds = 5_000;
+// Agent ids already logged as orphaned, so each is logged once per AiHub run.
+const loggedOrphanedAgentIds = new Set<string>();
 
 interface CacheEntry {
   mtimeMs: number;
@@ -736,11 +742,31 @@ export const claudeSource: SessionSource = {
             throw error;
           }
 
+          const isMetadataFinished = agentMetadata.finished === true;
+          const sessionProcessStartedAt = typeof sessionFile.startedAt === 'number' ? sessionFile.startedAt : undefined;
+          const isOrphaned = !isMetadataFinished
+            && sessionProcessStartedAt !== undefined
+            && agentTranscript.mtimeMs + orphanedSubagentGraceMilliseconds < sessionProcessStartedAt;
+          if (isOrphaned && !loggedOrphanedAgentIds.has(agentId)) {
+            loggedOrphanedAgentIds.add(agentId);
+            diagnostics.log('subagent_orphaned_counted_finished', {
+              sessionId: sessionFile.sessionId,
+              sessionPid: sessionFile.pid,
+              agentId,
+              agentType: agentMetadata.agentType,
+              description: agentMetadata.description,
+              agentLastWriteAt: new Date(agentTranscript.mtimeMs).toISOString(),
+              sessionProcessStartedAt: new Date(sessionProcessStartedAt).toISOString(),
+              gapMinutes: Math.round((sessionProcessStartedAt - agentTranscript.mtimeMs) / 60_000),
+              reason: 'the metadata has no finished flag, but the transcript was last written before this session process started, so no process can still be running it',
+            });
+          }
+
           agents.push({
             agentId,
             agentType: agentMetadata.agentType,
             description: agentMetadata.description,
-            isFinished: agentMetadata.finished === true,
+            isFinished: isMetadataFinished || isOrphaned,
             startedAt: agentTranscript.birthtimeMs,
             toolUseId: typeof agentMetadata.toolUseId === 'string' ? agentMetadata.toolUseId : undefined,
             roleName,

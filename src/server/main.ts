@@ -54,6 +54,8 @@ import * as mcp from './mcp.ts';
 import * as notifier from './notifier.ts';
 import { logRunEvent, readRunEvents } from './runLog.ts';
 import * as stories from './stories.ts';
+import { maxNameQueryLength, resolveSessions } from './sessionResolve.ts';
+import type { ResolveQuery } from './sessionResolve.ts';
 import * as terminals from './terminals.ts';
 import * as watcher from './watcher.ts';
 import type { SessionSource, SessionSummary, ToolName, TranscriptView } from './sources/sessionSource.ts';
@@ -989,6 +991,54 @@ app.get('/api/sessions', async (_request, response) => {
     .sort((leftRun, rightRun) => Date.parse(rightRun.startedAt) - Date.parse(leftRun.startedAt));
 
   response.json({ sessions: sessionViews, runs, headless: headlessSessions });
+});
+
+function readResolveQuery(query: express.Request['query']): ResolveQuery | string {
+  const given = (['story', 'name', 'id'] as const).filter(kind => typeof query[kind] === 'string' && query[kind] !== '');
+  if (given.length !== 1) {
+    return 'Give exactly one of ?story=, ?name= or ?id=.';
+  }
+
+  const kind = given[0];
+  const value = String(query[kind]);
+  if (kind === 'story' && !stories.isStoryId(value)) {
+    return storyIdError;
+  }
+
+  if (kind === 'id' && !sessionIdPattern.test(value)) {
+    return 'The session id is not a UUID.';
+  }
+
+  if (kind === 'name' && value.trim() === '') {
+    // A48: a blank name would trim to '' and contain-match every live session.
+    return `The name is blank (only whitespace, ${value.length} characters); give some text to look for.`;
+  }
+
+  if (kind === 'name' && value.length > maxNameQueryLength) {
+    return `The name must be at most ${maxNameQueryLength} characters.`;
+  }
+
+  return { kind, value };
+}
+
+// A48: a session asks for another session's id (by story, name or id) so its notice names the exact session.
+app.get('/api/sessions/resolve', async (request, response) => {
+  const query = readResolveQuery(request.query);
+  if (typeof query === 'string') {
+    diagnostics.log('session_resolve_refused', { query: request.query, reason: query });
+    response.status(400).json({ error: query });
+    return;
+  }
+
+  const matches = resolveSessions(query, await listSessionsShared(), await stories.listStories(), hostedChats.listEntries());
+  diagnostics.log('session_resolved', {
+    kind: query.kind,
+    value: query.value,
+    matchCount: matches.length,
+    matches: matches.map(match => ({ sessionId: match.sessionId, matchedBy: match.matchedBy, story: match.story, peerName: match.peerName, isLive: match.isLive, hostedState: match.hostedState })),
+    meaning: 'story = state.md Session: line, then hosted chats launched for the story; name = live sessions whose title or peer name equals the text, else contains it; id = a known session',
+  });
+  response.json({ query, matches });
 });
 
 app.get('/api/sessions/:sessionId/run', async (request, response) => {

@@ -1,4 +1,6 @@
-param([ValidateSet('start', 'stop', 'restart')] $Command = 'start', [switch]$Diagnostics, [switch]$NoBrowser)
+# -Detached and -StopHeadless are set by a restart started inside an AiHub-hosted terminal, which hands the restart
+# to a detached copy of this script with the answers it already got (A51). They are not meant to be typed.
+param([ValidateSet('start', 'stop', 'restart', 'watchdog')] $Command = 'start', [switch]$Diagnostics, [switch]$NoBrowser, [int]$Minutes = 5, [switch]$Detached, [ValidateSet('ask', 'true', 'false')] [string]$StopHeadless = 'ask')
 
 $repoFolder = Split-Path -Parent $PSScriptRoot
 $port = if ($env:AIHUB_PORT) { [int]$env:AIHUB_PORT } else { 4317 }
@@ -35,7 +37,33 @@ function Stop-ServerOnPort {
     }
 }
 
-function Stop-AiHub {
+# A detached restart has no one at its hidden console; its answers came from the terminal that started it.
+function Test-CanAskUser {
+    return -not $Detached -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+}
+
+# AiHub gives its hosted terminals AIHUB_HOSTED=1 and AIHUB_HOST_PORT (src/server/terminals.ts). A terminal hosted by
+# an AiHub on another port is not killed by stopping this one. An older AiHub sets no host port, so assume this one.
+function Test-InsideHostingAiHub {
+    if ($env:AIHUB_HOSTED -ne '1') {
+        return $false
+    }
+
+    if ([string]::IsNullOrEmpty($env:AIHUB_HOST_PORT)) {
+        return $true
+    }
+
+    # A non-numeric value is treated like an empty one (an older AiHub), so this AiHub is assumed to be the host.
+    $hostPort = 0
+    if (-not [int]::TryParse($env:AIHUB_HOST_PORT, [ref]$hostPort)) {
+        Write-LauncherLog "AIHUB_HOST_PORT '$env:AIHUB_HOST_PORT' is not a whole number, so it was ignored; treating this terminal as hosted by the AiHub on port $port, the same as when AIHUB_HOST_PORT is empty."
+        return $true
+    }
+
+    return $hostPort -eq $port
+}
+
+function Confirm-HostedChatsStop {
     try {
         $hostedChats = (Invoke-RestMethod "$baseUrl/api/hosted-chats" -TimeoutSec $requestTimeoutSeconds).chats
         $resumableCount = 0
@@ -54,7 +82,7 @@ function Stop-AiHub {
             }
         }
 
-        if ($resumableCount -gt 0 -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        if ($resumableCount -gt 0 -and (Test-CanAskUser)) {
             $goAheadAnswer = Read-Host 'Go ahead? [y/N]'
             if ($goAheadAnswer -notmatch '^[yY]') {
                 Write-LauncherLog 'Stop cancelled by the user; AiHub keeps running'
@@ -65,18 +93,66 @@ function Stop-AiHub {
         Write-LauncherLog "The hosted chats could not be read ($($_.Exception.Message)); going on with the shutdown."
     }
 
+    return $true
+}
+
+# Returns 'true' or 'false' for /api/shutdown?stopHeadless=. A given -StopHeadless answer is used as is.
+function Get-StopHeadlessAnswer {
+    if ($StopHeadless -ne 'ask') {
+        Write-LauncherLog "Stop headless runs: '$StopHeadless', given on the command line (Detached $Detached)."
+        return $StopHeadless
+    }
+
+    $stopHeadlessAnswer = 'false'
     try {
-        $stopHeadless = 'false'
         $headless = Invoke-RestMethod "$baseUrl/api/headless/running" -TimeoutSec $requestTimeoutSeconds
-        if ($headless.count -gt 0 -and [Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        if ($headless.count -gt 0 -and (Test-CanAskUser)) {
             $answer = Read-Host "Also stop $($headless.count) headless run(s)? [y/N]"
             if ($answer -match '^[yY]') {
-                $stopHeadless = 'true'
+                $stopHeadlessAnswer = 'true'
             }
         }
 
-        Write-LauncherLog "Asking AiHub on $baseUrl to shut down (stopHeadless $stopHeadless, $($headless.count) headless run(s) running)."
-        Invoke-RestMethod -Method Post "$baseUrl/api/shutdown?stopHeadless=$stopHeadless" -TimeoutSec $requestTimeoutSeconds | Out-Null
+        Write-LauncherLog "Stop headless runs: '$stopHeadlessAnswer' ($($headless.count) headless run(s) running)."
+    } catch {
+        Write-LauncherLog "The headless runs could not be read ($($_.Exception.Message)); they are left running."
+    }
+
+    return $stopHeadlessAnswer
+}
+
+# Runs the restart in a copy of this script that AiHub's shutdown cannot kill. Stopping AiHub kills each hosted
+# terminal with 'taskkill /T', which follows the parent-process chain, and ends the pty console. A process made by
+# WMI (Win32_Process.Create) has WmiPrvSE.exe as its parent and its own hidden console, so it is in neither. It
+# also starts with the user's default environment, so the AIHUB_* variables of this shell are passed on by hand.
+function Start-DetachedRestart([string] $stopHeadlessAnswer) {
+    $scriptPath = Join-Path $PSScriptRoot 'aihub.ps1'
+    $shellPath = (Get-Process -Id $PID).Path
+    $passedVariables = @(Get-ChildItem Env: | Where-Object { $_.Name -like 'AIHUB_*' -and $_.Name -notin @('AIHUB_HOSTED', 'AIHUB_HOST_PORT') })
+    $commandLines = @($passedVariables | ForEach-Object { "`$env:$($_.Name) = '$($_.Value -replace "'", "''")'" })
+    $diagnosticsSwitch = if ($Diagnostics) { ' -Diagnostics' } else { '' }
+    $commandLines += "& '$($scriptPath -replace "'", "''")' restart -Detached -StopHeadless $stopHeadlessAnswer$diagnosticsSwitch"
+    $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($commandLines -join [Environment]::NewLine))
+    $commandLine = "`"$shellPath`" -NoProfile -ExecutionPolicy Bypass -EncodedCommand $encodedCommand"
+    $startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
+    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $commandLine; CurrentDirectory = $repoFolder; ProcessStartupInformation = $startup }
+    if ($created.ReturnValue -ne 0) {
+        throw "Win32_Process.Create returned $($created.ReturnValue)"
+    }
+
+    Write-LauncherLog "restart_detached: inside an AiHub-hosted terminal (AIHUB_HOSTED $env:AIHUB_HOSTED, AIHUB_HOST_PORT '$env:AIHUB_HOST_PORT', port $port), so the restart was handed to a detached copy: pid $($created.ProcessId), shell '$shellPath', script '$scriptPath', StopHeadless $stopHeadlessAnswer, Diagnostics $Diagnostics, passed variables '$(($passedVariables.Name) -join ', ')'. It logs to '$launcherLogPath' with its own pid."
+    return $created.ProcessId
+}
+
+function Stop-AiHub {
+    if (-not (Confirm-HostedChatsStop)) {
+        return $false
+    }
+
+    try {
+        $stopHeadlessAnswer = Get-StopHeadlessAnswer
+        Write-LauncherLog "Asking AiHub on $baseUrl to shut down (stopHeadless $stopHeadlessAnswer)."
+        Invoke-RestMethod -Method Post "$baseUrl/api/shutdown?stopHeadless=$stopHeadlessAnswer" -TimeoutSec $requestTimeoutSeconds | Out-Null
     } catch {
         Write-LauncherLog "AiHub did not accept a shutdown request ($($_.Exception.Message)); checking who owns port $port."
         Stop-ServerOnPort
@@ -118,12 +194,39 @@ function Build-WebClient {
 
 $parentProcessId = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId
 $parentProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $parentProcessId"
-Write-LauncherLog "Launcher started: command '$Command', port $port, repo '$repoFolder', NoBrowser $NoBrowser, Diagnostics $Diagnostics, parent process '$($parentProcess.Name)' (pid $parentProcessId), log '$launcherLogPath'."
+Write-LauncherLog "Launcher started: command '$Command', port $port, repo '$repoFolder', NoBrowser $NoBrowser, Diagnostics $Diagnostics, Detached $Detached, StopHeadless $StopHeadless, AIHUB_HOSTED '$env:AIHUB_HOSTED', AIHUB_HOST_PORT '$env:AIHUB_HOST_PORT', parent process '$($parentProcess.Name)' (pid $parentProcessId), log '$launcherLogPath'."
+
+if ($Command -eq 'watchdog') {
+    Write-LauncherLog "Starting the watchdog: check every $Minutes min, restart after two hung results in a row, log '$(Join-Path $repoFolder 'logs\watchdog.log')'. Stop it with Ctrl+C."
+    node (Join-Path $PSScriptRoot 'aihub-watchdog.ts') --minutes $Minutes
+    return
+}
 
 $restartTimer = $null
 $isWebBuilt = $false
 if ($Command -eq 'stop') {
     Stop-AiHub | Out-Null
+    return
+}
+
+if ($Command -eq 'restart' -and -not $Detached -and (Test-InsideHostingAiHub)) {
+    # Run here, the stop would kill this script with its terminal before the new server is started (A51). The
+    # questions are asked here, where someone can answer them; the detached copy only acts on the answers.
+    Write-LauncherLog "restart_inside_hosted_terminal: AIHUB_HOSTED $env:AIHUB_HOSTED, AIHUB_HOST_PORT '$env:AIHUB_HOST_PORT', port $port; asking first, then detaching the restart."
+    if (-not (Confirm-HostedChatsStop)) {
+        Write-LauncherLog 'Restart cancelled; AiHub keeps running.'
+        return
+    }
+
+    $stopHeadlessAnswer = Get-StopHeadlessAnswer
+    try {
+        $detachedPid = Start-DetachedRestart $stopHeadlessAnswer
+    } catch {
+        Write-LauncherLog "restart_detach_failed: $($_.Exception.Message). Nothing was stopped; AiHub keeps running."
+        throw "This terminal is hosted by the AiHub on port $port, so a restart from here would kill itself before AiHub starts again, and it could not be detached ($($_.Exception.Message)). Run 'scripts\aihub.ps1 restart' from a terminal outside AiHub."
+    }
+
+    Write-Host "The restart runs on its own now (pid $detachedPid). This terminal is hosted by AiHub, so it closes when AiHub stops; AiHub resumes its chats when it is back. Progress: '$launcherLogPath'."
     return
 }
 

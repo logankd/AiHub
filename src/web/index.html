@@ -14,30 +14,41 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <div id="topbar">
-    <div id="tabs"></div>
-    <button id="install-app" type="button" hidden>Install app</button>
-    <button id="stories-toggle" type="button" aria-pressed="false">Stories</button>
-    <button id="shell-toggle" type="button" aria-pressed="false">Terminal</button>
-  </div>
-  <div id="story-strip" hidden></div>
-  <div id="stories-view" hidden>
-    <div id="config-banner" hidden>aihub.config.json is invalid, so AiHub is running on defaults. Saving the config below overwrites the file.</div>
-    <label><input id="hide-done" type="checkbox"> hide done</label>
-    <div id="stories-list"></div>
-    <form id="config-editor">
-      <label>Story roots, one per line<textarea id="story-roots" rows="3"></textarea></label>
-      <label>Prices as JSON, USD per Mtok<textarea id="prices" rows="14"></textarea></label>
-      <div><button type="submit">Save config</button> <span id="config-status"></span></div>
-    </form>
-  </div>
-  <div id="workspace">
-    <div id="agents"></div>
-    <div id="agents-resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the agent column" tabindex="0"></div>
-    <div id="centre"></div>
-    <div id="shell-resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the terminal column" tabindex="0" hidden></div>
-    <div id="shell" hidden></div>
-  </div>
+  <nav id="rail" aria-label="Views"></nav>
+  <main id="views">
+    <section id="today-view" data-view="today" hidden></section>
+    <section id="meetings-view" data-view="meetings" hidden></section>
+    <section id="agents-view" data-view="agents" hidden>
+      <div id="topbar">
+        <div id="tabs"></div>
+        <button id="shell-toggle" type="button" aria-pressed="false">Terminal</button>
+      </div>
+      <div id="lost-chats" hidden></div>
+      <div id="story-strip" hidden></div>
+      <div id="workspace">
+        <div id="agents"></div>
+        <div id="agents-resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the agent column" tabindex="0"></div>
+        <div id="centre"></div>
+        <div id="shell-resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize the terminal column" tabindex="0" hidden></div>
+        <div id="shell" hidden></div>
+      </div>
+    </section>
+    <section id="stories-view" data-view="stories" hidden>
+      <label><input id="hide-done" type="checkbox"> hide done</label>
+      <div id="stories-list"></div>
+    </section>
+    <section id="inbox-view" data-view="inbox" hidden></section>
+    <section id="slack-view" data-view="slack" hidden></section>
+    <section id="tasks-view" data-view="tasks" hidden></section>
+    <section id="spend-view" data-view="spend" hidden></section>
+    <section id="settings-view" data-view="settings" hidden>
+      <div id="config-banner" hidden>aihub.config.json is invalid, so AiHub is running on defaults. Saving the settings below overwrites the file.</div>
+      <button id="install-app" type="button" hidden>Install app</button>
+      <button id="enable-notifications" type="button" hidden>Enable desktop notifications</button>
+    </section>
+    <section id="ledger-view" data-view="ledger" hidden></section>
+  </main>
+  <div id="toasts"></div>
   <script type="module" src="/main.ts"></script>
 </body>
 </html>

@@ -185,6 +185,18 @@ export function groupSections(items: LedgerItem[], sectionOrder: string[], state
     });
 }
 
+export interface ReadyLaneGroup {
+  size: string;
+  items: LedgerItem[];
+}
+
+export function groupReadyLane(items: LedgerItem[]): ReadyLaneGroup[] {
+  const readyItems = items.filter(item => item.list === 'outstanding' && statusOf(item) === 'ready');
+  const knownGroups = sizeOrder.map(size => ({ size, items: readyItems.filter(item => item.size === size) }));
+  const unsizedItems = readyItems.filter(item => !sizeOrder.includes(item.size));
+  return [...knownGroups, { size: '', items: unsizedItems }].filter(group => group.items.length > 0);
+}
+
 export function findItem(items: LedgerItem[], id: string, preferList: LedgerList): LedgerItem | undefined {
   return items.find(item => item.id === id && item.list === preferList) ?? items.find(item => item.id === id);
 }

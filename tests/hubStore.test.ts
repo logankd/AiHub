@@ -87,22 +87,20 @@ test('listRunsWithSourceSince_RunsOfOtherSourcesAndOlderRuns_ReturnsOnlyMatching
   assert.deepEqual(runs.map(run => run.id), ['run-recent-notes']);
 });
 
-test('clearExpiredText_ItemOlderThanRetention_ClearsTextKeepsTitle', () => {
+test('deleteExpiredItems_ItemOlderThanRetention_DeletesOldKeepsNew', () => {
   const store = openStore('retention');
   store.upsertItems([
     buildItem({ externalId: 'old', title: 'Old title', time: '2026-10-01T08:00:00.000Z' }),
     buildItem({ externalId: 'new', title: 'New title', time: '2026-12-10T08:00:00.000Z' }),
   ]);
 
-  const clearedCount = store.clearExpiredText(new Date('2026-12-11T08:00:00.000Z'), 30);
-  const items = store.listItems({ limit: 10 });
+  const deletedCount = store.deleteExpiredItems(new Date('2026-12-11T08:00:00.000Z'), 30, ['calendar']);
+  const oldItem = store.readItem('calendar', 'old');
+  const newItem = store.readItem('calendar', 'new');
   store.close();
 
-  const oldItem = items.find(item => item.externalId === 'old');
-  const newItem = items.find(item => item.externalId === 'new');
-  assert.equal(clearedCount, 1);
-  assert.equal(oldItem?.text, null);
-  assert.equal(oldItem?.title, 'Old title');
+  assert.equal(deletedCount, 1);
+  assert.equal(oldItem, undefined);
   assert.equal(newItem?.text, 'Sample body');
 });
 
@@ -225,17 +223,17 @@ test('upsertItems_PastRetention_LeavesTextAndSummaryNull', () => {
   assert.equal(refetchedItem?.summary, null);
 });
 
-test('clearExpiredText_NullTextWithSummary_ClearsSummary', () => {
-  const store = openStore('clear-summary');
+test('deleteExpiredItems_SummarisedGmailThreadPastRetention_DeletesRow', () => {
+  const store = openStore('gmail-retention');
   store.upsertItems([buildThread({ time: '2026-10-01T08:00:00.000Z' })]);
   store.applySummaries({ source: 'gmail:d2d', cutoff: '2026-09-01T00:00:00.000Z', now: '2026-12-11T08:01:00.000Z', summaries: [buildSummary({})] });
 
-  const clearedCount = store.clearExpiredText(new Date('2026-12-11T08:00:00.000Z'), 30);
+  const deletedCount = store.deleteExpiredItems(new Date('2026-12-11T08:00:00.000Z'), 30, ['gmail:d2d']);
   const item = store.readItem('gmail:d2d', 'thread-1');
   store.close();
 
-  assert.equal(clearedCount, 1);
-  assert.equal(item?.summary, null);
+  assert.equal(deletedCount, 1);
+  assert.equal(item, undefined);
 });
 
 test('wakeSnoozedItems_PastSnoozeUntil_ReturnsItemToNew', () => {
