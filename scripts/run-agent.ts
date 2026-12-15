@@ -3,12 +3,15 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, openSync } from 'node:fs';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { assertRealPathUnder, buildHeadlessCommand, checkLaunchRequest, isAgentId, judgeAgyOutput, judgeClaudeOutput, roleProfiles, writeOutputFile } from '../src/server/agentProfiles.ts';
 import type { AgentResult, HeadlessIdentity, Verdict } from '../src/server/agentProfiles.ts';
 import * as config from '../src/server/config.ts';
 import * as diagnostics from '../src/server/diagnostics.ts';
 import { logRunEvent } from '../src/server/runLog.ts';
 import { isStoryId, listStories } from '../src/server/stories.ts';
+import { buildFakeCommand, readFakeAgentPlan } from './fake-agent.ts';
+import type { FakeAgentPlan } from './fake-agent.ts';
 
 const usage = 'Usage: node scripts/run-agent.ts <story> <tool> <role> <cwd> <argsFile> <outputPath> [--model <model>] [--agent-id <id>] [--session <sessionId>]';
 const tokensPerMillion = 1_000_000;
@@ -88,6 +91,23 @@ try {
   context.model = checked.model;
 
   const prompt = await readFile(checked.argsFile, 'utf8');
+  let fakePlan: FakeAgentPlan | undefined;
+  try {
+    fakePlan = readFakeAgentPlan(process.env, prompt);
+  } catch (error) {
+    diagnostics.warn('fake_agent_refused', { agentId, port: process.env.AIHUB_PORT ?? null, fakeAgentFlag: process.env.AIHUB_FAKE_AGENT ?? null, reason: error instanceof Error ? error.message : String(error), consequence: 'the runner fails before any child starts and writes a failed result.json' });
+    throw error;
+  }
+
+  if (fakePlan !== undefined) {
+    diagnostics.log('fake_agent_selected', { agentId, mode: fakePlan.mode, seconds: fakePlan.seconds, source: fakePlan.source, port: process.env.AIHUB_PORT, meaning: 'AIHUB_FAKE_AGENT is 1, so no claude or agy process is started; a node child stands in for the tool' });
+  }
+
+  if (fakePlan?.mode === 'throw') {
+    diagnostics.log('fake_agent_throwing', { agentId, meaning: 'the runner throws on purpose; the catch below writes a failed result.json with exit runner error, and AiHub does not restart it' });
+    throw new Error('fake agent: thrown on purpose (AIHUB_FAKE_AGENT, mode throw)');
+  }
+
   const agentToken = process.env.AIHUB_AGENT_TOKEN;
   let identity: HeadlessIdentity | undefined;
   if (agentToken !== undefined && checked.tool === 'claude') {
@@ -98,8 +118,9 @@ try {
     identity = { mcpConfigPath, footer };
   }
 
-  const command = buildHeadlessCommand(checked.tool, checked.role, checked.model, prompt, identity);
-  const executable = execFileSync('where.exe', [checked.tool], { encoding: 'utf8' }).split(/\r?\n/)[0];
+  const fakeCommand = fakePlan === undefined ? undefined : buildFakeCommand(fakePlan);
+  const command = fakeCommand ?? buildHeadlessCommand(checked.tool, checked.role, checked.model, prompt, identity);
+  const executable = fakeCommand?.executable ?? execFileSync('where.exe', [checked.tool], { encoding: 'utf8' }).split(/\r?\n/)[0];
   const childEnv: Record<string, string> = {};
   const removedEnvNames: string[] = [];
   for (const [name, value] of Object.entries(process.env)) {
@@ -134,6 +155,7 @@ try {
     agentFolder,
     runnerPid: process.pid,
     removedEnvNames,
+    ...(fakePlan === undefined ? {} : { fake: { mode: fakePlan.mode, seconds: fakePlan.seconds } }),
     text: `${role} started via ${checked.tool} on ${checked.model}`,
   });
 
@@ -162,12 +184,19 @@ try {
   await writeFile(pidTemporaryPath, JSON.stringify({ agentId, runnerPid: process.pid, childPid: child.pid, startedAt: startedAt.toISOString(), argv: [executable, ...command.loggedArgs] }, null, 2));
   await rename(pidTemporaryPath, join(agentFolder, 'pid.json'));
 
+  if (fakePlan?.mode === 'die') {
+    await sleep(fakePlan.seconds * 1000);
+    diagnostics.log('fake_agent_runner_dying', { agentId, seconds: fakePlan.seconds, childPid: child.pid, meaning: 'the runner kills its child and exits 1 with no result.json, like a crashed runner; AiHub sees a dead runner and restarts or adopts it' });
+    child.kill();
+    process.exit(1);
+  }
+
   const { exitCode, signal } = await exited;
   const finishedAt = new Date();
   let verdict: Verdict;
   try {
     const stdoutText = await readFile(stdoutPath, 'utf8');
-    verdict = checked.tool === 'claude' ? judgeClaudeOutput(stdoutText, sentinel) : judgeAgyOutput(stdoutText, sentinel);
+    verdict = checked.tool === 'claude' || fakePlan !== undefined ? judgeClaudeOutput(stdoutText, sentinel) : judgeAgyOutput(stdoutText, sentinel);
   } catch (error) {
     const stderrText = await readFile(stderrPath, 'utf8');
     verdict = {
