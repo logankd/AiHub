@@ -2,12 +2,22 @@ import type { HubSlackSettings } from './config.ts';
 import type { ConnectorPlanCall } from './connectorHook.ts';
 import * as diagnostics from './diagnostics.ts';
 import type { HubRunRow } from './hubStore.ts';
-import { badShapeFailure, parseSlackSearchResults } from './slackSearchParse.ts';
+import { badShapeFailure, parseSlackMessage, parseSlackSearchResults } from './slackSearchParse.ts';
 import type { SlackHit } from './slackSearchParse.ts';
 import { createConnectorAdapter } from './sourceAdapter.ts';
 import type { ConnectorSourceAdapter, HubItem, ResumeRange } from './sourceAdapter.ts';
 
 const searchTool = 'mcp__claude_ai_Slack__slack_search_public_and_private';
+const readChannelTool = 'mcp__claude_ai_Slack__slack_read_channel';
+const readThreadTool = 'mcp__claude_ai_Slack__slack_read_thread';
+// Slack search returns an empty Text for messages whose content is only in blocks, attachments or files
+// (webhook bots such as the Trivy alerts, file-only posts). Those hits are read again with the channel or
+// thread history, which does give the content.
+const maxFillCallsPerRun = 10;
+const fillThreadReadLimit = 200;
+const fillChannelReadLimit = 10;
+const fillWindowSeconds = 1;
+const followUpFailure = 'follow_up_failed';
 const pageSize = 20;
 const millisecondsPerHour = 60 * 60 * 1000;
 const millisecondsPerDay = 24 * millisecondsPerHour;
@@ -48,7 +58,8 @@ export function pickSlackWindow(runs: HubRunRow[], source: string): SlackWindow 
     run =>
       (run.status === 'success' || run.status === 'partial') &&
       run.sources.includes(source) &&
-      !(run.error ?? []).some(sourceFailure => sourceFailure.source === source && sourceFailure.failure !== truncatedFailure),
+      // A failed text fill-in leaves the search hits stored, so the search window still counts as clean.
+      !(run.error ?? []).some(sourceFailure => sourceFailure.source === source && sourceFailure.failure !== truncatedFailure && sourceFailure.failure !== followUpFailure),
   );
   if (cleanRuns.length === 0) {
     return { lastCleanRunAt: undefined, resumeRanges: new Map() };
@@ -159,10 +170,116 @@ function readChannelKind(hit: SlackHit, userId: string): SlackChannelKind {
   return hit.participantIds.length > 0 && hit.participantIds.every(participantId => participantId === userId) ? 'selfDm' : 'dm';
 }
 
+function isThreadReply(hit: SlackHit): boolean {
+  return hit.threadTs !== undefined && hit.threadTs !== hit.messageTs;
+}
+
+function readEmptyHits(results: { call: ConnectorPlanCall; rawResult: string }[]): SlackHit[] {
+  const emptyHits = new Map<string, SlackHit>();
+  for (const { call, rawResult } of results) {
+    if (call.tool !== searchTool) {
+      continue;
+    }
+
+    let hits: SlackHit[];
+    try {
+      hits = parseSlackSearchResults(JSON.parse(rawResult).results);
+    } catch {
+      continue;
+    }
+
+    for (const hit of hits.filter(searchHit => searchHit.text === '')) {
+      emptyHits.set(`${hit.channelId}:${hit.messageTs}`, hit);
+    }
+  }
+
+  return [...emptyHits.values()];
+}
+
+function planFillCall(callId: string, source: string, hits: SlackHit[]): ConnectorPlanCall {
+  const firstHit = hits[0];
+  const context = { hits: JSON.stringify(hits) };
+  if (isThreadReply(firstHit)) {
+    return { callId, source, tool: readThreadTool, pinnedInput: { channel_id: firstHit.channelId, message_ts: firstHit.threadTs, limit: fillThreadReadLimit, response_format: 'detailed' }, context };
+  }
+
+  const messageSecond = Math.floor(Number(firstHit.messageTs));
+  return {
+    callId,
+    source,
+    tool: readChannelTool,
+    pinnedInput: { channel_id: firstHit.channelId, oldest: String(messageSecond - fillWindowSeconds), latest: String(messageSecond + fillWindowSeconds + 1), limit: fillChannelReadLimit, response_format: 'detailed' },
+    context,
+  };
+}
+
 export function createSlackAdapter(settings: HubSlackSettings, dependencies: SlackAdapterDependencies): ConnectorSourceAdapter {
   const source = `${slackSourcePrefix}${settings.workspaceAlias}`;
   const mentionToken = `<@${settings.userId}>`;
   const mentionTokenWithName = `<@${settings.userId}|`;
+
+  function buildItem(hit: SlackHit): HubItem {
+    const channelKind = readChannelKind(hit, settings.userId);
+    const isMention = hit.text.includes(mentionToken) || hit.text.includes(mentionTokenWithName);
+    let kind: HubItem['kind'] = 'fyi';
+    if (channelKind === 'selfDm' && hit.senderId === settings.userId && hit.text.startsWith('AiHub')) {
+      kind = 'aihub';
+    } else if (!hit.isBot && hit.senderId !== settings.userId && (channelKind !== 'channel' || isMention)) {
+      kind = 'ask';
+    }
+
+    const oneLineText = hit.text.replace(/\s+/g, ' ').trim().slice(0, titleTextLength);
+    return {
+      externalId: `${hit.channelId}:${hit.messageTs}`,
+      threadId: `${hit.channelId}:${hit.threadTs ?? hit.messageTs}`,
+      title: oneLineText === '' ? hit.channelLabel : `${hit.channelLabel}: ${oneLineText}`,
+      sender: hit.senderName,
+      time: new Date(Math.round(Number(hit.messageTs) * 1000)).toISOString(),
+      text: hit.text,
+      url: hit.permalink,
+      kind,
+      details: { channelId: hit.channelId, channelLabel: hit.channelLabel, channelKind, participantNames: hit.participantNames, participantIds: hit.participantIds, senderId: hit.senderId, isBot: hit.isBot, isMention },
+    };
+  }
+
+  function toFilledItems(rawResult: string, call: ConnectorPlanCall): HubItem[] {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(rawResult);
+    } catch {
+      throw new SyntaxError('not_json');
+    }
+
+    if (typeof parsed !== 'object' || parsed === null || typeof parsed.messages !== 'string') {
+      throw new Error(badShapeFailure);
+    }
+
+    const messages = parsed.messages;
+    const targetHits: SlackHit[] = JSON.parse(call.context?.hits ?? '[]');
+    const items: HubItem[] = [];
+    for (const hit of targetHits) {
+      const externalId = `${hit.channelId}:${hit.messageTs}`;
+      const read = parseSlackMessage(messages, hit.messageTs);
+      if (read === undefined || read.text === '') {
+        diagnostics.warn('hub_slack_fill_missing', {
+          callId: call.callId,
+          tool: call.tool,
+          externalId,
+          isFound: read !== undefined,
+          isBot: hit.isBot,
+          action: 'the item keeps its empty text, so its card shows the no-text note and Open in Slack',
+        });
+        continue;
+      }
+
+      const senderName = hit.senderName === '' ? read.senderName : hit.senderName;
+      items.push(buildItem({ ...hit, text: read.text, senderName }));
+      diagnostics.log('hub_slack_fill_found', { callId: call.callId, externalId, textLength: read.text.length, isSenderFilled: hit.senderName === '' && senderName !== '' });
+    }
+
+    diagnostics.log('hub_slack_fill_parsed', { callId: call.callId, tool: call.tool, targetCount: targetHits.length, filledCount: items.length });
+    return items;
+  }
 
   return createConnectorAdapter({
     source,
@@ -251,7 +368,52 @@ export function createSlackAdapter(settings: HubSlackSettings, dependencies: Sla
       return calls;
     },
 
+    planFollowUpCalls({ results }) {
+      const emptyHits = readEmptyHits(results);
+      const hitsByCall = new Map<string, SlackHit[]>();
+      for (const hit of emptyHits) {
+        const callKey = isThreadReply(hit) ? `thread:${hit.channelId}:${hit.threadTs}` : `channel:${hit.channelId}:${Math.floor(Number(hit.messageTs))}`;
+        hitsByCall.set(callKey, [...(hitsByCall.get(callKey) ?? []), hit]);
+      }
+
+      const groups = [...hitsByCall.values()];
+      const plannedGroups = groups.slice(0, maxFillCallsPerRun);
+      const deferredIds = groups.slice(maxFillCallsPerRun).flatMap(group => group.map(hit => `${hit.channelId}:${hit.messageTs}`));
+      diagnostics.log('hub_slack_fill_planned', {
+        source,
+        emptyHitCount: emptyHits.length,
+        botHitCount: emptyHits.filter(hit => hit.isBot).length,
+        callCount: plannedGroups.length,
+        externalIds: emptyHits.map(hit => `${hit.channelId}:${hit.messageTs}`),
+      });
+      if (deferredIds.length > 0) {
+        diagnostics.warn('hub_slack_fill_capped', {
+          source,
+          maxFillCallsPerRun,
+          deferredIds,
+          action: `only ${maxFillCallsPerRun} read calls run per refresh, so these items keep their empty text and are not read again unless a later search returns them`,
+        });
+      }
+
+      return plannedGroups.map((group, position) => planFillCall(`slack-fill-${position + 1}`, source, group));
+    },
+
+    reportFollowUpMissing(call, failure) {
+      diagnostics.warn('hub_slack_fill_call_missing', {
+        source,
+        callId: call.callId,
+        tool: call.tool,
+        failure,
+        externalIds: (JSON.parse(call.context?.hits ?? '[]') as SlackHit[]).map(hit => `${hit.channelId}:${hit.messageTs}`),
+        action: 'these items keep their empty text; they are read again only if a later search returns them',
+      });
+    },
+
     toItems(rawResult, _timeZone, context) {
+      if (context?.call !== undefined && context.call.tool !== searchTool) {
+        return { items: toFilledItems(rawResult, context.call), hasNextPage: false };
+      }
+
       let parsed: Record<string, unknown>;
       try {
         parsed = JSON.parse(rawResult);
@@ -267,29 +429,11 @@ export function createSlackAdapter(settings: HubSlackSettings, dependencies: Sla
       const kindCounts: Record<string, number> = {};
       const channelKindCounts: Record<string, number> = {};
       const items: HubItem[] = hits.map(hit => {
-        const channelKind = readChannelKind(hit, settings.userId);
-        const isMention = hit.text.includes(mentionToken) || hit.text.includes(mentionTokenWithName);
-        let kind: HubItem['kind'] = 'fyi';
-        if (channelKind === 'selfDm' && hit.senderId === settings.userId && hit.text.startsWith('AiHub')) {
-          kind = 'aihub';
-        } else if (!hit.isBot && hit.senderId !== settings.userId && (channelKind !== 'channel' || isMention)) {
-          kind = 'ask';
-        }
-
-        kindCounts[kind] = (kindCounts[kind] ?? 0) + 1;
+        const item = buildItem(hit);
+        const channelKind = String(item.details?.channelKind);
+        kindCounts[item.kind] = (kindCounts[item.kind] ?? 0) + 1;
         channelKindCounts[channelKind] = (channelKindCounts[channelKind] ?? 0) + 1;
-        const oneLineText = hit.text.replace(/\s+/g, ' ').trim().slice(0, titleTextLength);
-        return {
-          externalId: `${hit.channelId}:${hit.messageTs}`,
-          threadId: `${hit.channelId}:${hit.threadTs ?? hit.messageTs}`,
-          title: oneLineText === '' ? hit.channelLabel : `${hit.channelLabel}: ${oneLineText}`,
-          sender: hit.senderName,
-          time: new Date(Math.round(Number(hit.messageTs) * 1000)).toISOString(),
-          text: hit.text,
-          url: hit.permalink,
-          kind,
-          details: { channelId: hit.channelId, channelLabel: hit.channelLabel, channelKind, participantNames: hit.participantNames, participantIds: hit.participantIds, senderId: hit.senderId, isBot: hit.isBot, isMention },
-        };
+        return item;
       });
 
       const isPageFull = hits.length >= pageSize;

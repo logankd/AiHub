@@ -50,6 +50,7 @@ import type { TodaySummaryDeps } from './todaySummary.ts';
 import { readWebMode, registerWebClient } from './webClient.ts';
 import type { TokenTotals } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
+import { findDeskRefusal } from './deskGate.ts';
 import * as mcp from './mcp.ts';
 import * as notifier from './notifier.ts';
 import { logRunEvent, readRunEvents } from './runLog.ts';
@@ -120,6 +121,27 @@ const ptyServer = new WebSocketServer({ noServer: true });
 function isLocalRequest(request: IncomingMessage): boolean {
   const origin = request.headers.origin;
   return allowedHosts.includes(request.headers.host ?? '') && (origin === undefined || allowedOrigins.includes(origin));
+}
+
+// The desk gate: true when the request came through a proxy or tunnel, or a browser sent it from another site. Logs
+// the header name (never its value, which may be a token) or the Sec-Fetch-Site value, with the path.
+function isRefusedAtDesk(request: IncomingMessage, transport: 'http' | 'websocket'): boolean {
+  const refusal = findDeskRefusal(request);
+  if (refusal === undefined) {
+    return false;
+  }
+
+  const path = (request.url ?? '').split('?')[0];
+  diagnostics.warn('desk_request_refused', {
+    ...refusal,
+    transport,
+    method: request.method ?? null,
+    path,
+    action: refusal.reason === 'forwarding_header'
+      ? 'answered 403: a proxy or tunnel forwarded this request, and the desk listener serves only this machine'
+      : 'answered 403: a browser sent this request from another site (cross-site request forgery guard)',
+  });
+  return true;
 }
 
 function logOnce(key: string, event: string, details: Record<string, unknown>, isDetail = true): void {
@@ -305,7 +327,7 @@ app.use((request, response, next) => {
 });
 
 app.use((request, response, next) => {
-  if (!isLocalRequest(request)) {
+  if (!isLocalRequest(request) || isRefusedAtDesk(request, 'http')) {
     response.status(403).json({ error: 'Forbidden' });
     return;
   }
@@ -352,7 +374,8 @@ async function recordCpuProfile(seconds: number): Promise<{ profilePath: string;
   }
 }
 
-app.get(profileRoutePath, async (request, response) => {
+// POST, not GET: starting a profile has side effects, and a cross-site page can fire a GET with an image tag.
+app.post(profileRoutePath, async (request, response) => {
   const requestedSeconds = request.query.seconds === undefined ? defaultProfileSeconds : Number(request.query.seconds);
   if (!Number.isFinite(requestedSeconds) || requestedSeconds <= 0) {
     diagnostics.warn('cpu_profile_refused', { requestedSeconds: String(request.query.seconds), reason: 'seconds is not a positive number' });
@@ -1425,6 +1448,14 @@ app.post('/api/shutdown', (request, response) => {
 });
 
 httpServer.on('upgrade', (request, socket, head) => {
+  // Gates every upgrade, the Vite HMR socket in dev mode included: this listener is registered before Vite's, and a
+  // destroyed socket leaves Vite nothing to accept.
+  if (isRefusedAtDesk(request, 'websocket')) {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+
   const url = new URL(request.url ?? '', `http://${request.headers.host}`);
   if (url.pathname !== '/pty') {
     if (webMode === 'dist') {

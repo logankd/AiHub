@@ -36,6 +36,7 @@ interface SnoozeChoice {
 const restartText = 'Slack needs the restarted AiHub';
 const unavailableText = 'Slack data is not available';
 const patchRestartText = 'Done and Snooze need the restarted AiHub';
+const noTextNote = 'No text from Slack (attachment, file or bot card). Open in Slack to see it.';
 const pollIntervalMilliseconds = 15000;
 const runPollIntervalMilliseconds = 2000;
 const itemsLimit = 1000;
@@ -122,14 +123,32 @@ function createLabel(thread: SlackThread): string {
   return `DM with ${thread.participantNames.join(', ')}`;
 }
 
+// Slack search gives an empty sender and text for some posts (webhook bots, file-only messages); the
+// fetch fills them from the channel history when it can, and these fallbacks cover the ones it could not.
+function readSenderText(message: HubItemRow): string {
+  if (message.sender !== null && message.sender !== '') {
+    return message.sender;
+  }
+
+  return message.details?.isBot === true ? 'Bot' : 'Unknown';
+}
+
+function readMessageText(message: HubItemRow): string {
+  if (message.text === null) {
+    return 'Text cleared';
+  }
+
+  return message.text === '' ? noTextNote : formatSlackText(message.text);
+}
+
 function createMessage(message: HubItemRow): HTMLElement {
   const messageElement = createElement('div', message.state === 'done' ? 'slack-message slack-message-done' : 'slack-message');
   const headerElement = createElement('div', 'slack-message-header');
   headerElement.append(
-    createElement('span', 'slack-sender', message.sender ?? 'Unknown'),
+    createElement('span', 'slack-sender', readSenderText(message)),
     createElement('span', 'slack-time', formatTime(message.time)),
   );
-  messageElement.append(headerElement, createElement('div', 'slack-text', message.text === null ? 'Text cleared' : formatSlackText(message.text)));
+  messageElement.append(headerElement, createElement('div', message.text === '' ? 'slack-text slack-text-empty' : 'slack-text', readMessageText(message)));
   return messageElement;
 }
 

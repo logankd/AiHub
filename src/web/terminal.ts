@@ -1,6 +1,6 @@
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
-import '@xterm/xterm/css/xterm.css';
+// xterm's own CSS is imported by styles.css into the "vendor" cascade layer, so it sits under the app's components and views.
 
 const terminalTheme = {
   background: '#161a22',
@@ -59,7 +59,8 @@ export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: 
   let sentRows = 0;
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const socket = new WebSocket(`ws://${location.host}/pty?pid=${pid}`);
+  const socketScheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const socket = new WebSocket(`${socketScheme}//${location.host}/pty?pid=${pid}`);
 
   function sendResize(cols: number, rows: number, reason: string): void {
     if (socket.readyState !== WebSocket.OPEN) {

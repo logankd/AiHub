@@ -99,6 +99,53 @@ function parseBlock(blockLines: string[]): SlackHit {
   };
 }
 
+export interface SlackMessageRead {
+  text: string;
+  senderName: string;
+}
+
+const readTsPrefix = 'Message TS:';
+const channelMessageFromPattern = /^=== Message from (.*?)\s*\(([A-Z0-9]+)\) at .*===\s*$/;
+const threadMessageFromPattern = /^From: (.*?)\s*\(([A-Z0-9]+)\)\s*$/;
+const readMetadataLinePattern = /^(Thread: \d+ repl|Reactions: )/;
+const senderLookBackLines = 3;
+
+// Reads one message from a slack_read_channel or slack_read_thread result in the detailed format. Both
+// formats give a "Message TS: <ts>" line, then the text as "> " quoted lines; the sender is on a
+// "=== Message from ... ===" (channel) or "From: ..." (thread) line just above. The detailed format adds
+// "Thread: n replies" and "Reactions: ..." lines at the end of the quote, which are not message text.
+export function parseSlackMessage(messages: string, messageTs: string): SlackMessageRead | undefined {
+  const lines = messages.split(/\r?\n/);
+  const tsIndex = lines.findIndex(line => line.startsWith(readTsPrefix) && line.slice(readTsPrefix.length).trim() === messageTs);
+  if (tsIndex === -1) {
+    return undefined;
+  }
+
+  let senderName = '';
+  for (let lineIndex = tsIndex - 1; lineIndex >= Math.max(0, tsIndex - senderLookBackLines); lineIndex--) {
+    const fromMatch = channelMessageFromPattern.exec(lines[lineIndex]) ?? threadMessageFromPattern.exec(lines[lineIndex]);
+    if (fromMatch !== null) {
+      senderName = fromMatch[1].replace(trailingEmailPattern, '').trim();
+      break;
+    }
+  }
+
+  const textLines: string[] = [];
+  for (const textLine of lines.slice(tsIndex + 1)) {
+    if (!textLine.startsWith('>')) {
+      break;
+    }
+
+    textLines.push(textLine.replace(/^> ?/, ''));
+  }
+
+  while (textLines.length > 0 && readMetadataLinePattern.test(textLines[textLines.length - 1])) {
+    textLines.pop();
+  }
+
+  return { text: textLines.join('\n').trim(), senderName };
+}
+
 export function parseSlackSearchResults(markdown: string): SlackHit[] {
   const lines = markdown.split(/\r?\n/);
   const blocks: string[][] = [];
