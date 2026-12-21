@@ -16,6 +16,7 @@ export interface ConnectorRunOptions {
   timeoutMilliseconds?: number;
   maximumAttempts?: number;
   stage?: number;
+  cuts?: { oneTurn?: boolean };
 }
 
 export interface ConnectorCallFailure {
@@ -104,8 +105,10 @@ function projectStreamLine(line: string): Record<string, unknown> {
   return { type: message.type, subtype: message.subtype };
 }
 
-function saveConnectorStream(stdout: string, runId: string, stage: number, attempt: number): void {
-  const path = join(diagnostics.logFolder(), `connector-run-${new Date().toISOString().slice(0, 10)}-${runId}-stage-${stage}-attempt-${attempt}.jsonl`);
+let connectorRunSequence = 0;
+
+function saveConnectorStream(stdout: string, runId: string, stage: number, attempt: number, runSequence: number): void {
+  const path = join(diagnostics.logFolder(), `connector-run-${new Date().toISOString().slice(0, 10)}-${runId}-stage-${stage}-attempt-${attempt}-run-${runSequence}.jsonl`);
   const projection = stdout
     .split(/\r?\n/)
     .filter(streamLine => streamLine.trim() !== '')
@@ -114,7 +117,7 @@ function saveConnectorStream(stdout: string, runId: string, stage: number, attem
   const redactedProjection = redactSecrets(projection);
   mkdirSync(diagnostics.logFolder(), { recursive: true });
   writeFileSync(path, redactedProjection);
-  diagnostics.log('connector_run_stream_saved', { path, bytes: Buffer.byteLength(redactedProjection), stdoutBytes: Buffer.byteLength(stdout), attempt, runId, stage });
+  diagnostics.log('connector_run_stream_saved', { path, bytes: Buffer.byteLength(redactedProjection), stdoutBytes: Buffer.byteLength(stdout), attempt, runId, stage, runSequence, meaning: 'runSequence is unique per connector run in this server process, so two runs of one stage (drive reads, gmail threads) keep separate files' });
 }
 
 function buildConnectorSettings(planPath: string): object {
@@ -134,8 +137,12 @@ function buildConnectorArgs(calls: ConnectorPlanCall[]): string[] {
   return ['-p', '--allowedTools', ...plannedTools, ...headlessBaseArgs, '--no-session-persistence'];
 }
 
-function buildConnectorPrompt(calls: ConnectorPlanCall[]): string {
+function buildConnectorPrompt(calls: ConnectorPlanCall[], isOneTurn: boolean): string {
   const callLines = calls.map((call, index) => `${index + 1}. ${call.tool} with arguments ${JSON.stringify(call.pinnedInput)}`);
+  if (isOneTurn) {
+    return `Call all of these tools in one message, in parallel, each once, with exactly these arguments:\n${callLines.join('\n')}\nCall no other tool.`;
+  }
+
   return `Call these tools once each, in this order, with exactly these arguments:\n${callLines.join('\n')}\nMake one tool call per message and wait for its result.\nCall no other tool.`;
 }
 
@@ -164,6 +171,8 @@ export async function connectorRun(options: ConnectorRunOptions): Promise<Connec
   const resultFolder = join(runFolder, 'results');
   mkdirSync(resultFolder);
   const planPath = join(runFolder, 'plan.json');
+  connectorRunSequence += 1;
+  const runSequence = connectorRunSequence;
   const results = new Map<string, string>();
   const failureByCallId = new Map<string, 'tool_error' | 'hook_missing'>();
   const deniedTools = new Set<string>();
@@ -191,6 +200,7 @@ export async function connectorRun(options: ConnectorRunOptions): Promise<Connec
         callCount: pendingCalls.length,
         tools: pendingCalls.map(call => call.tool),
         timeoutMilliseconds,
+        cuts: options.cuts ?? null,
       });
       const startedAt = Date.now();
       const runResult = await runHeadlessClaude({
@@ -198,7 +208,7 @@ export async function connectorRun(options: ConnectorRunOptions): Promise<Connec
         executableArgs: options.executableArgs,
         args,
         settings: buildConnectorSettings(planPath),
-        prompt: buildConnectorPrompt(pendingCalls),
+        prompt: buildConnectorPrompt(pendingCalls, options.cuts?.oneTurn === true),
         timeoutMilliseconds,
         runFolder,
         extraEnv: { MAX_MCP_OUTPUT_TOKENS: '200000' },
@@ -206,7 +216,7 @@ export async function connectorRun(options: ConnectorRunOptions): Promise<Connec
       const attemptMilliseconds = Date.now() - startedAt;
 
       const stage = options.stage ?? 1;
-      saveConnectorStream(runResult.stdout, options.runId, stage, attempt);
+      saveConnectorStream(runResult.stdout, options.runId, stage, attempt, runSequence);
       const parsedStream = parseStream(runResult.stdout);
       const hookLogLines: HookLogLine[] = existsSync(logPath)
         ? readFileSync(logPath, 'utf8')
@@ -249,6 +259,7 @@ export async function connectorRun(options: ConnectorRunOptions): Promise<Connec
         runId: options.runId,
         stage,
         attempt,
+        runSequence,
         numTurns: parsedStream.resultMessage?.num_turns ?? null,
         usage: pickUsageNumbers(parsedStream.resultMessage?.usage),
         exitCode: runResult.exitCode,

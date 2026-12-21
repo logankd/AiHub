@@ -661,8 +661,28 @@ test('refresh_ManualInsideFloor_StartsNoRunAndReturnsFloored', async () => {
   assert.equal(runnerStartCount, 1);
   assert.equal(answer.isFloored, true);
   assert.equal(answer.runId, null);
-  assert.deepEqual((answer.flooredSources ?? []).map(flooredSource => ({ source: flooredSource.source, ageSeconds: flooredSource.ageSeconds })), [{ source: 'calendar', ageSeconds: 60 }]);
+  assert.deepEqual(answer.flooredSources.map(flooredSource => ({ source: flooredSource.source, ageSeconds: flooredSource.ageSeconds })), [{ source: 'calendar', ageSeconds: 60 }]);
   assert.equal(store.listRuns(10).length, 1);
+  store.close();
+});
+
+test('refresh_ManualInsideFloorAfterRunLongerThanLease_ReturnsFloored', async () => {
+  let runnerStartCount = 0;
+  const nowHolder = { now: new Date('2026-12-14T08:00:00.000Z') };
+  const { store, hubRefresh } = buildFlooredRefresh('floor-long-run', [calendarAdapter], nowHolder, async ({ calls }) => {
+    runnerStartCount += 1;
+    nowHolder.now = new Date('2026-12-14T08:03:20.000Z');
+    return buildEmptyCalendarResult(calls);
+  });
+
+  hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+  nowHolder.now = new Date('2026-12-14T08:03:30.000Z');
+  const answer = hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+
+  assert.equal(runnerStartCount, 1);
+  assert.equal(answer.isFloored, true);
   store.close();
 });
 
@@ -726,6 +746,6 @@ test('refresh_ManualPartlyFloored_RunsOnlyDueSources', async () => {
   assert.deepEqual(plannedCallIds[1], ['notes-1']);
   assert.equal(answer.isFloored, false);
   assert.deepEqual(answer.sources, ['notes']);
-  assert.deepEqual((answer.flooredSources ?? []).map(flooredSource => flooredSource.source), ['calendar']);
+  assert.deepEqual(answer.flooredSources.map(flooredSource => flooredSource.source), ['calendar']);
   store.close();
 });

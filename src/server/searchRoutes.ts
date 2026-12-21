@@ -3,7 +3,7 @@ import * as config from './config.ts';
 import * as diagnostics from './diagnostics.ts';
 import type { HubRoutesOptions } from './hubRoutes.ts';
 import { calendarSource, notesSource, retentionDaysForSource } from './hubStore.ts';
-import { itemKind, noteKind, retentionCutoff } from './searchIndex.ts';
+import { itemKind, noteKind, retentionCutoff, searchScopes } from './searchIndex.ts';
 import { slackSourcePrefix } from './slackAdapter.ts';
 import type { SearchHit } from './searchIndex.ts';
 
@@ -125,9 +125,15 @@ export function registerSearchRoutes(
       return;
     }
 
+    const scope = typeof request.query.scope === 'string' ? request.query.scope : undefined;
+    if (request.query.scope !== undefined && (scope === undefined || !searchScopes.includes(scope))) {
+      response.status(400).json({ error: `Query scope must be one of: ${searchScopes.join(', ')}` });
+      return;
+    }
+
     const queryText = typeof request.query.q === 'string' ? request.query.q.trim() : '';
     if (queryText === '') {
-      response.json({ query: '', groups: [] });
+      response.json({ query: '', groups: [], scope });
       return;
     }
 
@@ -153,11 +159,15 @@ export function registerSearchRoutes(
     try {
       // The scheduler tick deletes each row at its own source retention; this cutoff only has to admit the longest one (meetings).
       const itemCutoff = retentionCutoff(now, retentionDaysForSource(calendarSource, settings.retentionDays));
-      const hits = store.search.search(queryText, { limit, itemCutoff });
-      response.json({ query: queryText, groups: groupHits(hits) });
+      const hits = store.search.search(queryText, { limit, itemCutoff, scope });
+      if (scope !== undefined) {
+        diagnostics.detail('search_scoped', { scope, hitCount: hits.length });
+      }
+
+      response.json({ query: queryText, groups: groupHits(hits), scope });
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);
-      diagnostics.log('search_query_failed', { queryLength: queryText.length, error: errorMessage, stack: error instanceof Error ? error.stack : undefined });
+      diagnostics.log('search_query_failed', { queryLength: queryText.length, scope, error: errorMessage, stack: error instanceof Error ? error.stack : undefined });
       if (errorMessage.startsWith(fullTextSyntaxErrorPrefix)) {
         response.status(400).json({ error: 'The search text could not be used as a query' });
       } else {

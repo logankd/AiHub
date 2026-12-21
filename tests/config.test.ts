@@ -50,3 +50,27 @@ test('readConfig_StoryRootChanged_LogsASecondConfigRead', async () => {
   assert.equal(lines.length, 2);
   assert.deepEqual(lines[1].storyRoots, ['C:\\Sample\\roots\\second']);
 });
+
+test('readHubConnectorCuts_NoCutsKey_DefaultsOneTurnOn', async () => {
+  const { readHubConnectorCuts, defaultHubSettings } = await import('../src/server/config.ts');
+
+  assert.deepEqual(readHubConnectorCuts(defaultHubSettings), { oneTurn: true });
+});
+
+test('readHubConnectorCuts_OneTurnFalse_ReturnsOff', async () => {
+  const { readHubConnectorCuts, defaultHubSettings } = await import('../src/server/config.ts');
+
+  assert.deepEqual(readHubConnectorCuts({ ...defaultHubSettings, connectorCuts: { oneTurn: false } }), { oneTurn: false });
+});
+
+test('readHubConnectorCuts_NonBooleanValueTwice_FallsBackToDefaultAndWarnsOnce', async () => {
+  const { readHubConnectorCuts, defaultHubSettings } = await import('../src/server/config.ts');
+  const invalidSettings = { ...defaultHubSettings, connectorCuts: { oneTurn: 'yes' as unknown as boolean } };
+
+  assert.deepEqual(readHubConnectorCuts(invalidSettings), { oneTurn: true });
+  assert.deepEqual(readHubConnectorCuts(invalidSettings), { oneTurn: true });
+
+  const logName = `server-${new Date().toISOString().slice(0, 10)}.log`;
+  const lines = (await readFile(join(tempFolder, logName), 'utf8')).trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>);
+  assert.equal(lines.filter(line => line.event === 'hub_connector_cuts_invalid').length, 1);
+});

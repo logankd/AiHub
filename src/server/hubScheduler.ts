@@ -7,6 +7,7 @@ import { isRefreshDue } from './workHours.ts';
 
 export const timerPort = 4317;
 const tickMilliseconds = 60 * 1000;
+const absenceLimitMilliseconds = 60 * 60 * 1000;
 
 export interface HubSchedulerOptions {
   port: number;
@@ -15,6 +16,7 @@ export interface HubSchedulerOptions {
   readSettings: () => Promise<HubSettings>;
   setIntervalFunction?: (callback: () => void, milliseconds: number) => { unref(): unknown };
   now?: () => Date;
+  readClientLastSeenAt?: () => Date | undefined;
 }
 
 export interface HubScheduler {
@@ -28,6 +30,9 @@ export function startHubScheduler(options: HubSchedulerOptions): HubScheduler {
   let lastAttemptAt: Date | undefined;
   let wasEnabled = false;
   let isFirstTick = true;
+  let skippedTicks = 0;
+  let skippedSince: Date | undefined;
+  let hasLoggedPresenceReadFailure = false;
 
   // Every source, including sources no adapter serves any more, follows the one rule in retentionDaysForSource.
   function applyRetention(tickAt: Date, retentionDays: number): void {
@@ -81,13 +86,66 @@ export function startHubScheduler(options: HubSchedulerOptions): HubScheduler {
       return;
     }
 
+    const isClientAbsent = skipForAbsence(tickAt);
     const lastSuccess = options.store.readLastSuccess();
     const lastSuccessAt = lastSuccess === undefined ? undefined : new Date(lastSuccess.startedAt);
     if (isRefreshDue({ now: tickAt, settings, lastSuccessAt, lastAttemptAt })) {
+      if (isClientAbsent) {
+        return;
+      }
+
       lastAttemptAt = tickAt;
       diagnostics.log('hub_timer_refresh', { port: options.port, lastSuccessAt: lastSuccessAt?.toISOString() ?? null });
       options.hubRefresh.refresh({ trigger: 'timer' });
     }
+  }
+
+  function skipForAbsence(tickAt: Date): boolean {
+    if (options.readClientLastSeenAt === undefined) {
+      return false;
+    }
+
+    let lastSeenAt: Date | undefined;
+    try {
+      lastSeenAt = options.readClientLastSeenAt();
+      hasLoggedPresenceReadFailure = false;
+    } catch (error) {
+      if (!hasLoggedPresenceReadFailure) {
+        hasLoggedPresenceReadFailure = true;
+        diagnostics.warn('hub_presence_read_failed', {
+          errorName: error instanceof Error ? error.name : 'unknown',
+          action: 'the timer refreshes as if a client were present; one line per absence of the reader',
+        });
+      }
+      return false;
+    }
+
+    if (lastSeenAt !== undefined && tickAt.getTime() - lastSeenAt.getTime() <= absenceLimitMilliseconds) {
+      if (skippedTicks > 0) {
+        diagnostics.log('hub_timer_catch_up', {
+          skippedTicks,
+          skippedSince: skippedSince!.toISOString(),
+          lastSeenAt: lastSeenAt.toISOString(),
+          meaning: 'a client was seen again after an absence; the absence is closed on this tick, and a refresh that stayed due runs now',
+        });
+      }
+      skippedTicks = 0;
+      skippedSince = undefined;
+      return false;
+    }
+
+    if (skippedTicks === 0) {
+      skippedSince = tickAt;
+      const absentMinutes = lastSeenAt === undefined ? null : Math.floor((tickAt.getTime() - lastSeenAt.getTime()) / 60000);
+      diagnostics.log('hub_timer_skipped', {
+        lastSeenAt: lastSeenAt?.toISOString() ?? null,
+        absentMinutes,
+        reason: lastSeenAt === undefined ? 'no_client_seen' : 'absent_over_60_min',
+        meaning: 'no client was present for over 60 minutes; timer refreshes are skipped and stay due; later ticks only count',
+      });
+    }
+    skippedTicks += 1;
+    return true;
   }
 
   const logTickFailure = (error: unknown) => {

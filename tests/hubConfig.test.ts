@@ -87,6 +87,15 @@ test('mergeConfigForSave_BodyHubWithoutBrief_KeepsBriefFromDisk', () => {
   assert.deepEqual(mergeConfigForSave(body, diskConfig).hub?.brief, brief);
 });
 
+test('writeConfig_HubWithConnectorCuts_RoundTripsCutsAndMergeKeepsDiskCuts', async () => {
+  const connectorCuts = { oneTurn: false };
+  const diskConfig = buildConfig({ ...defaultHubSettings, connectorCuts }) as AiHubConfig;
+  const body = buildConfig(defaultHubSettings) as AiHubConfig;
+  await writeConfig(mergeConfigForSave(body, diskConfig));
+  const { config } = await readConfig();
+  assert.deepEqual(config.hub?.connectorCuts, connectorCuts);
+});
+
 test('readHubSlackSettings_HubWithoutSlack_ReturnsDefaults', () => {
   assert.deepEqual(readHubSlackSettings(defaultHubSettings), defaultHubSlackSettings);
 });

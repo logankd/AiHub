@@ -1,6 +1,8 @@
 import { fetchJson, readErrorMessage } from '../shared/api.ts';
+import { readNotificationPermission } from '../notifications.ts';
 import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
+import { createSkeleton, createSkeletonClock } from '../shared/skeleton.ts';
 import { desktopNotificationsStorageKey } from '../shared/storage.ts';
 import type { ConfigView, PriceView, View } from '../shared/types.ts';
 
@@ -40,6 +42,9 @@ let slackDelayInputElement: HTMLInputElement;
 let hubSlackAliasInputElement: HTMLInputElement;
 let hubSlackUserInputElement: HTMLInputElement;
 let hubSlackChannelsInputElement: HTMLTextAreaElement;
+let skeletonElement: HTMLElement | undefined;
+const skeletonClock = createSkeletonClock('settings');
+let removeSkeleton: (() => void) | undefined;
 let saveButtonElement: HTMLButtonElement;
 let statusElement: HTMLElement;
 
@@ -360,16 +365,28 @@ function buildForm(): HTMLFormElement {
 export const settingsView: View = {
   route: 'settings',
   mount(sectionElement) {
-    sectionElement.append(buildForm());
+    const formElement = buildForm();
+    formElement.hidden = true;
+    skeletonElement = createSkeleton(6, 'settings');
+    removeSkeleton = () => {
+      skeletonElement?.remove();
+      skeletonElement = undefined;
+      formElement.hidden = false;
+      skeletonClock.clear();
+    };
+    sectionElement.append(skeletonElement, formElement);
   },
   show() {
-    enableNotificationsButtonElement.hidden = Notification.permission !== 'default';
+    skeletonClock.start();
+    enableNotificationsButtonElement.hidden = readNotificationPermission() !== 'default';
     if (isFormDirty) {
       return;
     }
 
     loadConfig().catch(error => {
       statusElement.textContent = `The settings could not be loaded: ${String(error)}`;
+    }).finally(() => {
+      removeSkeleton?.();
     });
   },
   hide() {},

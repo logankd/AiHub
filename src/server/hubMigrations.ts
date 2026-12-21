@@ -23,6 +23,16 @@ export function migrateHubDatabase(database: DatabaseSync): string[] {
         addedColumns.push('tasks.snooze_until');
       }
 
+      if (!existingTaskColumns.includes('estimate_minutes')) {
+        database.exec('ALTER TABLE tasks ADD COLUMN estimate_minutes INTEGER');
+        addedColumns.push('tasks.estimate_minutes');
+      }
+
+      if (!existingTaskColumns.includes('planned_for')) {
+        database.exec('ALTER TABLE tasks ADD COLUMN planned_for TEXT');
+        addedColumns.push('tasks.planned_for');
+      }
+
       database.exec("CREATE UNIQUE INDEX IF NOT EXISTS tasks_next_step ON tasks (source, external_id, text) WHERE origin = 'notes'");
     }
 

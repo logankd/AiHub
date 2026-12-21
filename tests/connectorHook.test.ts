@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -127,4 +127,33 @@ test('connectorHookScript_PlanFileMissing_PreToolUseExitsTwo', () => {
 
   assert.equal(hookResult.status, 2);
   assert.equal(hookResult.stderr, 'hook_failed');
+});
+
+test('connectorHookScript_TwoPreHooksAtOnce_GetDistinctCallIds', async () => {
+  const runFolder = mkdtempSync(join(tmpdir(), 'aihub-connector-hook-lock-test-'));
+  try {
+    const resultFolder = join(runFolder, 'results');
+    mkdirSync(resultFolder);
+    const planPath = join(runFolder, 'plan.json');
+    const plan = { ...buildPlan(2), calls: buildPlan(2).calls.map(call => ({ ...call, pinnedInput: {} })), resultFolder, logPath: join(runFolder, 'hook-log.jsonl') };
+    writeFileSync(planPath, JSON.stringify(plan));
+
+    const exitCodes = await Promise.all(
+      ['toolu-1', 'toolu-2'].map(
+        toolUseId =>
+          new Promise<number | null>(resolve => {
+            const hookProcess = spawn(process.execPath, [hookScriptPath, planPath]);
+            hookProcess.on('close', resolve);
+            hookProcess.stdin.end(JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: calendarTool, tool_use_id: toolUseId, tool_input: {} }));
+          }),
+      ),
+    );
+
+    assert.deepEqual(exitCodes, [0, 0]);
+    const preLines = readFileSync(plan.logPath, 'utf8').trim().split('\n').map(hookLine => JSON.parse(hookLine));
+    assert.deepEqual(preLines.map(preLine => preLine.callId).sort(), ['call-1', 'call-2']);
+    assert.equal(existsSync(`${plan.logPath}.lock`), false);
+  } finally {
+    rmSync(runFolder, { recursive: true, force: true });
+  }
 });

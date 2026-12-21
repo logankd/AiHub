@@ -171,10 +171,14 @@ export interface HubTaskRow {
   profile: string | null;
   createdAt: string;
   snoozeUntil?: string | null;
+  estimateMinutes?: number | null;
+  plannedFor?: string | null;
 }
 
 export interface HubTaskWithItemRow extends HubTaskRow {
   snoozeUntil: string | null;
+  estimateMinutes: number | null;
+  plannedFor: string | null;
   itemTitle: string | null;
   itemUrl: string | null;
 }
@@ -188,6 +192,11 @@ export interface ManualTaskInput {
 export interface PatchTaskInput {
   state: string;
   snoozeUntil: string | null;
+}
+
+export interface PatchTaskPlanInput {
+  estimateMinutes?: number | null;
+  plannedFor?: string | null;
 }
 
 export interface StartRunInput {
@@ -271,6 +280,8 @@ export interface HubStore {
   listTasksWithItems(query: { state?: string; limit: number }): HubTaskWithItemRow[];
   insertManualTask(input: ManualTaskInput): HubTaskWithItemRow;
   patchTask(id: string, patch: PatchTaskInput): HubTaskWithItemRow | undefined;
+  patchTaskPlan(id: string, patch: PatchTaskPlanInput): HubTaskWithItemRow | undefined;
+  planTasks(ids: string[], plannedFor: string): number;
   wakeSnoozedTasks(now: Date): number;
   startRun(input: StartRunInput): void;
   finishRun(input: FinishRunInput): boolean;
@@ -394,12 +405,13 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
   const readTaskWithItemStatement = database.prepare(`${taskWithItemSql} WHERE tasks.id = ?`);
   const insertManualTaskStatement = database.prepare("INSERT INTO tasks (id, text, due, state, origin, created_at) VALUES (?, ?, ?, 'open', 'manual', ?)");
   const patchTaskStatement = database.prepare('UPDATE tasks SET state = ?, snooze_until = ? WHERE id = ?');
+  const planTasksStatement = database.prepare("UPDATE tasks SET planned_for = ? WHERE id IN (SELECT value FROM json_each(?)) AND state = 'open'");
   const wakeSnoozedTasksStatement = database.prepare("UPDATE tasks SET state = 'open', snooze_until = NULL WHERE state = 'snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?");
   const insertNextStepStatement = database.prepare("INSERT OR IGNORE INTO tasks (id, text, due, state, origin, source, external_id, created_at) VALUES (?, ?, NULL, 'open', 'notes', ?, ?, ?)");
   const deleteDroppedNextStepsStatement = database.prepare("DELETE FROM tasks WHERE source = ? AND external_id = ? AND origin = 'notes' AND state = 'open' AND text NOT IN (SELECT value FROM json_each(?))");
   const listRunsStatement = database.prepare('SELECT * FROM fetchRuns ORDER BY started_at DESC LIMIT ?');
   const listRunsWithSourceSinceStatement = database.prepare(`SELECT * FROM fetchRuns
-    WHERE started_at > ? AND EXISTS (SELECT 1 FROM json_each(fetchRuns.sources) WHERE json_each.value = ?)
+    WHERE (started_at > ? OR ended_at > ?) AND EXISTS (SELECT 1 FROM json_each(fetchRuns.sources) WHERE json_each.value = ?)
     ORDER BY started_at DESC`);
   const readRunStatement = database.prepare('SELECT * FROM fetchRuns WHERE id = ?');
   const readLastSuccessStatement = database.prepare("SELECT * FROM fetchRuns WHERE status = 'success' ORDER BY ended_at DESC LIMIT 1");
@@ -493,6 +505,8 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
       profile: row.profile as string | null,
       createdAt: row.created_at as string,
       snoozeUntil: row.snooze_until as string | null,
+      estimateMinutes: row.estimate_minutes as number | null,
+      plannedFor: row.planned_for as string | null,
       itemTitle: row.item_title as string | null,
       itemUrl: row.item_url as string | null,
     };
@@ -792,6 +806,37 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
       });
     },
 
+    patchTaskPlan(id, patch) {
+      return runInTransaction(() => {
+        const row = readTaskWithItemStatement.get(id) as Record<string, unknown> | undefined;
+        if (row === undefined) {
+          return undefined;
+        }
+
+        const assignments: string[] = [];
+        const values: (string | number | null)[] = [];
+        if (patch.estimateMinutes !== undefined) {
+          assignments.push('estimate_minutes = ?');
+          values.push(patch.estimateMinutes);
+        }
+
+        if (patch.plannedFor !== undefined) {
+          assignments.push('planned_for = ?');
+          values.push(patch.plannedFor);
+        }
+
+        if (assignments.length > 0) {
+          database.prepare(`UPDATE tasks SET ${assignments.join(', ')} WHERE id = ?`).run(...values, id);
+        }
+
+        return toTaskWithItemRow(readTaskWithItemStatement.get(id) as Record<string, unknown>);
+      });
+    },
+
+    planTasks(ids, plannedFor) {
+      return runInTransaction(() => Number(planTasksStatement.run(plannedFor, JSON.stringify(ids)).changes));
+    },
+
     wakeSnoozedTasks(now) {
       const result = wakeSnoozedTasksStatement.run(now.toISOString());
       return Number(result.changes);
@@ -822,7 +867,7 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
     },
 
     listRunsWithSourceSince(source, sinceIso) {
-      const rows = listRunsWithSourceSinceStatement.all(sinceIso, source) as Record<string, unknown>[];
+      const rows = listRunsWithSourceSinceStatement.all(sinceIso, sinceIso, source) as Record<string, unknown>[];
       return rows.map(toRunRow);
     },
 

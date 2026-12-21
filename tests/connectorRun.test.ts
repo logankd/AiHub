@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, readdir, readFile, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, test } from 'node:test';
 import { connectorRun, sweepStaleConnectorFolders } from '../src/server/connectorRun.ts';
 import { useTempLogFolder } from './helpers/tempLogFolder.ts';
@@ -85,8 +86,17 @@ test('connectorRun_TwoStagesWithOneRunId_LeavesOneStreamFilePerStage', async () 
 
   const streamNames = (await readdir(logFolder)).filter(name => name.startsWith('connector-run-')).sort();
   assert.equal(streamNames.length, 2);
-  assert.match(streamNames[0], /-sample-run-stages-stage-1-attempt-1\.jsonl$/);
-  assert.match(streamNames[1], /-sample-run-stages-stage-2-attempt-1\.jsonl$/);
+  assert.match(streamNames[0], /-sample-run-stages-stage-1-attempt-1-run-\d+\.jsonl$/);
+  assert.match(streamNames[1], /-sample-run-stages-stage-2-attempt-1-run-\d+\.jsonl$/);
+});
+
+test('connectorRun_TwoStageTwoRunsInOneRefresh_KeepsTwoDistinctStreamFiles', async () => {
+  await connectorRun({ calls: sampleCalls, runId: 'sample-run-two-reads', stage: 2, executable: process.execPath, executableArgs: [fakeClaudePath] });
+  await connectorRun({ calls: sampleCalls, runId: 'sample-run-two-reads', stage: 2, executable: process.execPath, executableArgs: [fakeClaudePath] });
+
+  const streamNames = (await readdir(logFolder)).filter(name => name.startsWith('connector-run-'));
+  assert.equal(streamNames.length, 2);
+  assert.equal(new Set(streamNames).size, 2);
 });
 
 test('connectorRun_ResultMessageHasUsage_SavedResultLineHoldsNumbersAndNoText', async () => {
@@ -128,4 +138,35 @@ test('sweepStaleConnectorFolders_FolderOlderThanLease_RemovesIt', async () => {
   sweepStaleConnectorFolders(new Date(), 60 * 60 * 1000);
 
   assert.equal(existsSync(staleFolder), false);
+});
+
+test('connectorRun_OneTurnCut_PromptAsksOneMessageAndSavesBothResults', async () => {
+  const promptRecorderFolder = await mkdtemp(join(tmpdir(), 'aihub-prompt-recorder-'));
+  const promptPath = join(promptRecorderFolder, 'prompt.txt');
+  const recorderPath = join(promptRecorderFolder, 'recorder.ts');
+  await writeFile(recorderPath, `import { readFileSync, writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(promptPath)}, readFileSync(0, 'utf8'));\nprocess.stdin.destroy();\nawait import(${JSON.stringify(pathToFileURL(fakeClaudePath).href)});\n`);
+  process.env.AIHUB_FAKE_CLAUDE_FIXTURE = join(import.meta.dirname, 'fixtures', 'calendar-two-calls-one-message-stream.jsonl');
+  const twoCalls = [
+    { callId: 'call-1', source: 'sample', tool: calendarTool, pinnedInput: { timeZone: 'UTC' } },
+    { callId: 'call-2', source: 'sample', tool: calendarTool, pinnedInput: { timeZone: 'Europe/Amsterdam' } },
+  ];
+
+  const result = await connectorRun({ calls: twoCalls, runId: 'sample-run-one-turn', cuts: { oneTurn: true }, executable: process.execPath, executableArgs: [recorderPath] });
+
+  assert.match(await readFile(promptPath, 'utf8'), /Call all of these tools in one message, in parallel/);
+  assert.deepEqual(result.missingCallIds, []);
+  assert.match(result.results.get('call-1') ?? '', /sample-event-1/);
+  assert.match(result.results.get('call-2') ?? '', /sample-event-2/);
+  assert.equal(result.terminalReason, 'hook_stopped');
+});
+
+test('connectorRun_CutsOff_PromptKeepsOneCallPerMessage', async () => {
+  const promptRecorderFolder = await mkdtemp(join(tmpdir(), 'aihub-prompt-recorder-'));
+  const promptPath = join(promptRecorderFolder, 'prompt.txt');
+  const recorderPath = join(promptRecorderFolder, 'recorder.ts');
+  await writeFile(recorderPath, `import { readFileSync, writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(promptPath)}, readFileSync(0, 'utf8'));\nprocess.stdin.destroy();\nawait import(${JSON.stringify(pathToFileURL(fakeClaudePath).href)});\n`);
+
+  await connectorRun({ calls: sampleCalls, runId: 'sample-run-no-cuts', executable: process.execPath, executableArgs: [recorderPath] });
+
+  assert.match(await readFile(promptPath, 'utf8'), /Make one tool call per message/);
 });

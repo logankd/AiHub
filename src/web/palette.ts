@@ -3,8 +3,10 @@ import { appState } from './shared/appState.ts';
 import { showAlert, showConfirm, showCustom } from './shared/dialog.ts';
 import { createElement } from './shared/dom.ts';
 import type { StoryState } from './shared/types.ts';
-import { createLatestOnly, fetchSearch, filterCommands, resolveLink, toSearchRows } from './search.ts';
-import type { SearchRow } from './search.ts';
+import { createLatestOnly, fetchSearch, filterCommands, markUnscopedRows, parsePaletteQuery, resolveLink, toSearchRows } from './search.ts';
+import type { PaletteQuery, SearchRow } from './search.ts';
+import { openKeyHelp } from './keyHelp.ts';
+import { railLabels } from './shell/rail.ts';
 import { navigate, routes } from './shell/router.ts';
 import { showChat } from './views/agents/actions.ts';
 import { startNewChat } from './views/agents/newChat.ts';
@@ -13,17 +15,44 @@ interface PaletteItem {
   label: string;
   heading?: string;
   detail?: string;
+  shortcut?: string;
+  isStory?: boolean;
   run(): Promise<void> | void;
 }
 
 const searchDebounceMilliseconds = 200;
 const minimumSearchLength = 2;
+const listboxId = 'palette-listbox';
+const optionIdPrefix = 'palette-option-';
+const headingIdPrefix = 'palette-heading-';
+const shortcutKeys = { keyHelp: '?', search: 'Enter' };
+const scopeLabels: Record<string, string> = { mail: 'Mail', slack: 'Slack', stories: 'Stories', commands: 'Commands' };
+const hintTexts: Record<string, string> = {
+  '>': 'Commands: type after > to filter the commands below',
+  '#': 'Stories: type after # to search story files, or pick a story below',
+  '@mail': 'Mail: type your words after @mail to search mail only',
+  '@slack': 'Slack: type your words after @slack to search Slack only',
+};
+
+function readHintText(paletteQuery: PaletteQuery): string | undefined {
+  return paletteQuery.prefix !== '' && paletteQuery.text === '' ? hintTexts[paletteQuery.prefix] : undefined;
+}
+
+function buildCommandMatches(items: PaletteItem[], paletteQuery: PaletteQuery): PaletteItem[] {
+  if (paletteQuery.scope === 'mail' || paletteQuery.scope === 'slack') {
+    return [];
+  }
+
+  const candidates = paletteQuery.scope === 'stories' ? items.filter(item => item.isStory === true) : items;
+  return filterCommands(candidates, paletteQuery.text);
+}
 
 function toSearchItem(row: SearchRow): PaletteItem {
   return {
     label: row.label,
     heading: row.heading,
     detail: row.detail,
+    shortcut: shortcutKeys.search,
     run: () => {
       const target = resolveLink(row.link);
       if (target?.kind === 'route') {
@@ -62,8 +91,8 @@ async function runStory(story: StoryState): Promise<void> {
 }
 
 function buildItems(): PaletteItem[] {
-  const routeItems = routes.map(route => ({ label: `Go to ${route}`, run: () => navigate(route) }));
-  const storyItems = appState.stories.map(story => ({ label: `Story ${story.id}`, run: () => navigate('stories', { story: story.id }) }));
+  const routeItems = routes.map(route => ({ label: `Go to ${railLabels[route]}`, run: () => navigate(route) }));
+  const storyItems = appState.stories.map(story => ({ label: `Story ${story.id}`, isStory: true, run: () => navigate('stories', { story: story.id }) }));
   const chatItems = (appState.sessionsSummary?.sessions ?? []).map(session => ({ label: `Chat ${session.name || session.cwd}`, run: () => showChat(session.pid) }));
   const runItems = appState.stories
     .filter(story => !story.isDone && !hasLiveSession(story))
@@ -75,7 +104,8 @@ function buildItems(): PaletteItem[] {
       await startNewChat();
     },
   };
-  return [...routeItems, ...storyItems, ...chatItems, newChatItem, ...runItems];
+  const keyHelpItem = { label: 'Show the list of keys', shortcut: shortcutKeys.keyHelp, run: () => openKeyHelp() };
+  return [...routeItems, ...storyItems, ...chatItems, newChatItem, keyHelpItem, ...runItems];
 }
 
 export async function openPalette(): Promise<void> {
@@ -86,21 +116,57 @@ export async function openPalette(): Promise<void> {
     const filterElement = document.createElement('input');
     filterElement.type = 'text';
     filterElement.className = 'palette-filter';
-    filterElement.placeholder = 'Type to filter or search';
+    filterElement.placeholder = 'Type to filter or search (Ctrl+K opens this, Ctrl+Shift+K from the terminal)';
+    filterElement.setAttribute('role', 'combobox');
+    filterElement.setAttribute('aria-expanded', 'true');
+    filterElement.setAttribute('aria-controls', listboxId);
+    filterElement.setAttribute('aria-autocomplete', 'list');
     const listElement = createElement('ul', 'palette-list');
+    listElement.id = listboxId;
+    listElement.setAttribute('role', 'listbox');
+    listElement.setAttribute('aria-label', 'Commands and search results');
+    const hintElement = createElement('div', 'palette-hint');
+    hintElement.setAttribute('role', 'note');
+    hintElement.hidden = true;
     let commandMatches = items;
     let searchItems: PaletteItem[] = [];
     let matches = items;
     let activeIndex = 0;
+    let paletteQuery = parsePaletteQuery('');
 
     function renderList(): void {
       const listChildren: HTMLElement[] = [];
+      let pendingHeadingId: string | undefined;
       matches.forEach((item, itemIndex) => {
         if (item.heading !== undefined) {
-          listChildren.push(createElement('li', 'palette-heading', item.heading));
+          pendingHeadingId = `${headingIdPrefix}${itemIndex}`;
+          const headingElement = createElement('li', 'palette-heading');
+          headingElement.setAttribute('role', 'presentation');
+          const headingLabel = createElement('span', 'palette-heading-label', item.heading);
+          headingLabel.id = pendingHeadingId;
+          headingLabel.setAttribute('aria-hidden', 'true');
+          headingElement.append(headingLabel);
+          listChildren.push(headingElement);
         }
 
-        const itemElement = createElement('li', itemIndex === activeIndex ? 'palette-item is-active' : 'palette-item', item.label);
+        const isActive = itemIndex === activeIndex;
+        const itemElement = createElement('li', isActive ? 'palette-item is-active' : 'palette-item', item.label);
+        itemElement.id = `${optionIdPrefix}${itemIndex}`;
+        itemElement.setAttribute('role', 'option');
+        itemElement.setAttribute('aria-selected', String(isActive));
+        if (pendingHeadingId !== undefined) {
+          itemElement.setAttribute('aria-describedby', pendingHeadingId);
+          pendingHeadingId = undefined;
+        }
+
+        if (paletteQuery.scope !== 'all') {
+          itemElement.append(createElement('span', 'palette-chip', scopeLabels[paletteQuery.scope] ?? paletteQuery.scope));
+        }
+
+        if (item.shortcut !== undefined) {
+          itemElement.append(createElement('kbd', 'palette-shortcut', item.shortcut));
+        }
+
         if (item.detail !== undefined && item.detail !== '') {
           itemElement.append(createElement('span', 'palette-detail', item.detail));
         }
@@ -109,32 +175,57 @@ export async function openPalette(): Promise<void> {
         listChildren.push(itemElement);
       });
       listElement.replaceChildren(...listChildren);
+      if (matches.length > 0) {
+        filterElement.setAttribute('aria-activedescendant', `${optionIdPrefix}${activeIndex}`);
+      } else {
+        filterElement.removeAttribute('aria-activedescendant');
+      }
+
       listElement.querySelector('.is-active')?.scrollIntoView({ block: 'nearest' });
     }
 
-    async function runSearch(queryText: string, token: number): Promise<void> {
-      const response = await fetchSearch(queryText);
+    function logQuery(isScopeEchoed: boolean): void {
+      console.debug('AiHub palette: query', {
+        prefix: paletteQuery.prefix,
+        scope: paletteQuery.scope,
+        length: paletteQuery.text.length,
+        commandCount: commandMatches.length,
+        searchCount: searchItems.length,
+        isScopeEchoed,
+      });
+    }
+
+    async function runSearch(queryText: string, scope: string | undefined, token: number): Promise<void> {
+      const response = await fetchSearch(queryText, scope);
       if (!latestSearch.isLatest(token)) {
         return;
       }
 
-      searchItems = toSearchRows(response).map(toSearchItem);
+      const isScopeEchoed = scope === undefined || response?.scope === scope;
+      const rows = toSearchRows(response);
+      searchItems = (isScopeEchoed ? rows : markUnscopedRows(rows)).map(toSearchItem);
       matches = [...commandMatches, ...searchItems];
       activeIndex = Math.max(0, Math.min(matches.length - 1, activeIndex));
       renderList();
+      logQuery(isScopeEchoed);
     }
 
     filterElement.addEventListener('input', () => {
       const token = latestSearch.next();
       clearTimeout(debounceTimer);
       searchItems = [];
-      const filterText = filterElement.value.trim();
-      commandMatches = filterCommands(items, filterText);
+      paletteQuery = parsePaletteQuery(filterElement.value);
+      commandMatches = buildCommandMatches(items, paletteQuery);
       matches = commandMatches;
       activeIndex = 0;
+      const hintText = readHintText(paletteQuery);
+      hintElement.textContent = hintText ?? '';
+      hintElement.hidden = hintText === undefined;
       renderList();
-      if (filterText.length >= minimumSearchLength) {
-        debounceTimer = setTimeout(() => void runSearch(filterText, token), searchDebounceMilliseconds);
+      logQuery(paletteQuery.scope !== 'all');
+      const searchScope = paletteQuery.scope === 'all' ? undefined : paletteQuery.scope;
+      if (paletteQuery.scope !== 'commands' && paletteQuery.text.length >= minimumSearchLength) {
+        debounceTimer = setTimeout(() => void runSearch(paletteQuery.text, searchScope, token), searchDebounceMilliseconds);
       }
     });
     filterElement.addEventListener('keydown', keyEvent => {
@@ -150,7 +241,7 @@ export async function openPalette(): Promise<void> {
         }
       }
     });
-    dialogElement.append(filterElement, listElement);
+    dialogElement.append(filterElement, hintElement, listElement);
     renderList();
   }, undefined);
   clearTimeout(debounceTimer);

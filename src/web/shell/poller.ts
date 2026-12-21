@@ -252,7 +252,7 @@ async function fetchNotificationsQuietly(): Promise<NotificationItem[] | undefin
   }
 }
 
-export function applyLiveData(data: LiveData, shouldWake = true): void {
+export function applyLiveData(data: LiveData, isWakeEnabled = true): void {
   if (data.counts !== undefined) {
     latestTodayCounts = { openGates: data.counts.openGates };
     rememberSlackAskCount(data.counts);
@@ -289,7 +289,7 @@ export function applyLiveData(data: LiveData, shouldWake = true): void {
 
   updateBadges();
   showToasts();
-  if (shouldWake) {
+  if (isWakeEnabled) {
     for (const topic of Object.keys(data)) {
       wakeLoops(topic);
     }
@@ -307,6 +307,7 @@ async function runBadgeTask(): Promise<void> {
     fetchJsonIfAvailable<{ openGates: number }>('/api/today/counts'),
     fetchJsonIfAvailable<HubCounts>('/api/hub/counts'),
   ]);
+  rememberSlackAskCount(hubCounts);
   applyLiveData({
     stories,
     notifications: notifications === undefined ? undefined : { notifications },
@@ -324,6 +325,7 @@ async function runHiddenTask(): Promise<void> {
     fetchJsonIfAvailable<{ openGates: number }>('/api/today/counts'),
     fetchJsonIfAvailable<HubCounts>('/api/hub/counts'),
   ]);
+  rememberSlackAskCount(hubCounts);
   applyLiveData({
     notifications: notifications === undefined ? undefined : { notifications },
     counts: todayCounts === undefined ? undefined : { openGates: todayCounts.openGates, newAsks: hubCounts?.newAsks },

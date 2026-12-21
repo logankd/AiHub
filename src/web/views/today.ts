@@ -1,8 +1,12 @@
 import { fetchJsonIfAvailable } from '../shared/api.ts';
 import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
+import { createSkeleton, createSkeletonClock } from '../shared/skeleton.ts';
 import type { ConfigView, View } from '../shared/types.ts';
+import { readNotificationPermission, requestNotificationPermission } from '../notifications.ts';
 import { createPollLoop } from '../shell/poller.ts';
+import { createMorningPlan } from './todayPlan.ts';
+import type { MorningPlan } from './todayPlan.ts';
 
 interface TodaySummary {
   timeZone: string;
@@ -37,8 +41,10 @@ const pollIntervalMilliseconds = 15000;
 const fallbackText = 'Today needs the restarted AiHub';
 const gatesNote = 'Includes chats that are waiting for you';
 
-let contentElement: HTMLElement | undefined;
+let slotsHostElement: HTMLElement | undefined;
+let morningPlan: MorningPlan | undefined;
 let isShown = false;
+const skeletonClock = createSkeletonClock('today');
 
 function createLink(label: string, hash: string): HTMLElement {
   const linkElement = createElement('a', 'today-link', label) as HTMLAnchorElement;
@@ -66,14 +72,17 @@ function describeConnectors(config: ConfigView | undefined, runs: HubRunView[]):
 
 function buildChecklistRows(config: ConfigView | undefined, runs: HubRunView[]): ChecklistRow[] {
   const connectors = describeConnectors(config, runs);
-  const isNotificationGranted = Notification.permission === 'granted';
+  const notificationPermission = readNotificationPermission();
+  const isNotificationGranted = notificationPermission === 'granted';
+  const isNotificationSupported = notificationPermission !== 'unsupported';
   const enableButton = createElement('button', 'empty-state-fix', 'Enable notifications');
   enableButton.addEventListener('click', () => {
-    void Notification.requestPermission().then(() => load());
+    void requestNotificationPermission().then(() => load());
   });
+  const notificationText = isNotificationGranted ? 'Browser notifications are on' : isNotificationSupported ? `Browser permission is ${notificationPermission}` : 'Browser notifications are not supported here';
   return [
     { label: 'Connectors', isDone: connectors.isDone, text: connectors.text, isCounted: true, fix: connectors.isDone ? undefined : createLink('Open Settings', '#/settings') },
-    { label: 'Notifications', isDone: isNotificationGranted, text: isNotificationGranted ? 'Browser notifications are on' : `Browser permission is ${Notification.permission}`, isCounted: true, fix: isNotificationGranted ? undefined : enableButton },
+    { label: 'Notifications', isDone: isNotificationGranted, text: notificationText, isCounted: true, fix: isNotificationGranted || !isNotificationSupported ? undefined : enableButton },
     { label: 'Work hours', isDone: config?.hub.workHours !== undefined, text: config === undefined ? 'Not read yet' : `${config.hub.workHours.days.join(', ')} ${config.hub.workHours.start}-${config.hub.workHours.end}`, isCounted: true },
     { label: 'Profile', isDone: false, text: 'not available yet', isCounted: false },
   ];
@@ -210,31 +219,39 @@ async function load(): Promise<void> {
     fetchJsonIfAvailable<ConfigView>('/api/config'),
     fetchJsonIfAvailable<HubRunView[]>('/api/hub/runs'),
   ]);
-  if (!isShown || contentElement === undefined) {
+  if (!isShown || slotsHostElement === undefined) {
     return;
   }
 
   if (summary === undefined) {
-    contentElement.replaceChildren(createEmptyState({ title: 'Today', text: fallbackText }));
+    slotsHostElement.replaceChildren(createEmptyState({ title: 'Today', text: fallbackText }));
+    skeletonClock.clear();
     return;
   }
 
   const slotsElement = createElement('div', 'today-slots');
   slotsElement.append(createMeetingSlot(summary), createGatesSlot(summary), createStoriesSlot(summary), createSpendSlot(summary), ...createAsksSlot(summary));
   const checklistElement = createChecklist(buildChecklistRows(config, runs ?? []));
-  contentElement.replaceChildren(...(checklistElement === undefined ? [] : [checklistElement]), slotsElement);
+  slotsHostElement.replaceChildren(...(checklistElement === undefined ? [] : [checklistElement]), slotsElement);
+  skeletonClock.clear();
 }
 
-const todayLoop = createPollLoop(load, pollIntervalMilliseconds);
+const todayLoop = createPollLoop(load, pollIntervalMilliseconds, ['hub', 'stories', 'counts', 'sessions']);
 
 export const todayView: View = {
   route: 'today',
   mount(sectionElement) {
-    contentElement = createElement('div', 'today-content');
+    const contentElement = createElement('div', 'today-content');
+    morningPlan = createMorningPlan();
+    slotsHostElement = createElement('div', 'today-slots-host');
+    slotsHostElement.append(createSkeleton(4, 'today'));
+    contentElement.append(morningPlan.element, slotsHostElement);
     sectionElement.append(contentElement, createElement('div', 'view-mount'));
   },
   show() {
+    skeletonClock.start();
     isShown = true;
+    void morningPlan?.reload();
     todayLoop.start();
   },
   hide() {

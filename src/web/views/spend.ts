@@ -1,6 +1,7 @@
 import { fetchJsonIfAvailable } from '../shared/api.ts';
 import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
+import { createSkeleton, logSkeletonCleared } from '../shared/skeleton.ts';
 import type { SpendGroup, SpendReport, StoryPhaseTime, View } from '../shared/types.ts';
 
 interface GroupColumn {
@@ -189,11 +190,14 @@ async function load(): Promise<void> {
 
   loadCounter += 1;
   const currentLoad = loadCounter;
-  contentElement.replaceChildren(createElement('div', 'spend-loading', 'Loading'));
+  contentElement.replaceChildren(createSkeleton(5, 'spend'));
+  const skeletonStartedAt = performance.now();
   const report = await fetchJsonIfAvailable<SpendReport>(`/api/spend?days=${selectedDays}`);
   if (currentLoad !== loadCounter || contentElement === undefined) {
     return;
   }
+
+  logSkeletonCleared('spend', skeletonStartedAt);
 
   if (report === undefined) {
     contentElement.replaceChildren(createEmptyState({ title: 'Spend is not available', text: 'Spend could not be loaded. If AiHub was started before the spend route existed, restart it; otherwise see the server log.' }));

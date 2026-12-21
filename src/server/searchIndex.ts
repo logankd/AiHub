@@ -4,6 +4,7 @@ import { join, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import * as diagnostics from './diagnostics.ts';
 import { notesSource } from './hubStore.ts';
+import { slackSourcePrefix } from './slackAdapter.ts';
 import { parseProfile } from './spendReport.ts';
 import { isStoryId } from './stories.ts';
 
@@ -15,6 +16,13 @@ const stateFileName = 'state.md';
 export const storyFileKind = 'story-file';
 export const itemKind = 'item';
 export const noteKind = 'note';
+
+const scopeConditionSql: Record<string, string> = {
+  mail: "items.source LIKE 'gmail:%'",
+  slack: `items.source LIKE '${slackSourcePrefix}%'`,
+  stories: `search_docs.kind = '${storyFileKind}'`,
+};
+export const searchScopes = Object.keys(scopeConditionSql);
 
 export interface SearchHit {
   kind: string;
@@ -29,7 +37,7 @@ export interface SearchHit {
 
 export interface SearchIndex {
   syncStoryFiles(storyRoots: string[]): Promise<void>;
-  search(queryText: string, options: { limit: number; itemCutoff: string }): SearchHit[];
+  search(queryText: string, options: { limit: number; itemCutoff: string; scope?: string }): SearchHit[];
   // Drains the dirty item rows in small batches off the request path; a call while one runs is folded into it.
   drainInBackground(trigger: string): void;
 }
@@ -479,11 +487,12 @@ export function createSearchIndex(database: DatabaseSync): SearchIndex {
       }
 
       drainSearchDirty(database);
+      const scopeCondition = options.scope === undefined ? '1 = 1' : (scopeConditionSql[options.scope] ?? '1 = 0');
       return database.prepare(`SELECT search_docs.kind AS kind, search_docs.ref AS ref, search_docs.profile AS profile, search_docs.time AS time, search_docs.title AS title,
           snippet(search_docs, 5, '', '', '...', 12) AS snippet, items.source AS source, items.url AS url
         FROM search_docs
         LEFT JOIN items ON items.rowid = search_docs.rowid AND search_docs.kind <> '${storyFileKind}'
-        WHERE search_docs MATCH ? AND (search_docs.kind = '${storyFileKind}' OR search_docs.time >= ?)
+        WHERE search_docs MATCH ? AND (search_docs.kind = '${storyFileKind}' OR search_docs.time >= ?) AND ${scopeCondition}
         ORDER BY bm25(search_docs, 0, 0, 0, 0, 10.0, 1.0)
         LIMIT ?`).all(matchText, options.itemCutoff, options.limit) as unknown as SearchHit[];
     },

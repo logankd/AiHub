@@ -2,6 +2,7 @@ import type { LedgerData, LedgerList } from '../../server/ledger.ts';
 import { fetchJsonIfAvailable } from '../shared/api.ts';
 import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
+import { createSkeleton, createSkeletonClock } from '../shared/skeleton.ts';
 import type { View } from '../shared/types.ts';
 import { navigate } from '../shell/router.ts';
 import { buildLedgerHash, countChips, findItem, groupSections, matches, summarise } from './ledger/filter.ts';
@@ -25,7 +26,7 @@ const tabs: { tab: LedgerTab; label: string }[] = [
   { tab: 'done', label: 'Done' },
   { tab: 'roadmap', label: 'Roadmap' },
 ];
-const restartText = 'This AiHub was started before the Feature Ledger; restart it to load the lists';
+const restartText = 'This AiHub was started before the feature ledger; restart it to load the lists';
 const settingsHint = 'Set hub.ledgerFolder under Settings, Hub';
 const filterState: FilterState = { list: 'outstanding', query: '', cats: new Set(), tags: new Set(), sizes: new Set(), flags: new Set() };
 const openKeys = new Set<string>();
@@ -34,6 +35,7 @@ const tabCountElements = new Map<LedgerTab, HTMLElement>();
 let data: LedgerData | undefined;
 let currentTab: LedgerTab = 'outstanding';
 let requestCounter = 0;
+const skeletonClock = createSkeletonClock('ledger');
 let rowsByKey = new Map<string, HTMLDetailsElement>();
 let noticeElement: HTMLElement;
 let contentElement: HTMLElement;
@@ -53,7 +55,7 @@ function clearFilters(): void {
 
 function renderNotice(ledgerData: LedgerData | undefined): void {
   if (ledgerData === undefined) {
-    noticeElement.replaceChildren(createEmptyState({ title: 'Feature Ledger is not available', text: restartText }));
+    noticeElement.replaceChildren(createEmptyState({ title: 'Feature ledger is not available', text: restartText }));
     return;
   }
 
@@ -219,6 +221,8 @@ async function load(itemId: string | undefined): Promise<void> {
   }
 
   render();
+  skeletonClock.clear();
+
   if (pendingItemId !== undefined && data !== undefined) {
     focusItem(pendingItemId, data);
   }
@@ -292,9 +296,11 @@ export const ledgerView: View = {
     layoutElement.append(railElement, listElement);
     contentElement.append(headerElement, createTabBar(), layoutElement, roadmapElement);
     contentElement.hidden = true;
+    noticeElement.append(createSkeleton(6, 'feature ledger'));
     sectionElement.append(noticeElement, contentElement);
   },
   show(params) {
+    skeletonClock.start();
     const requestedTab = tabs.find(candidate => candidate.tab === params.view)?.tab;
     if (requestedTab !== undefined && requestedTab !== currentTab) {
       currentTab = requestedTab;

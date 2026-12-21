@@ -1,32 +1,18 @@
-const bannerId = 'server-banner';
-const pillId = 'app-bar-pill';
+import { startMeetingPill } from './meetingPill.ts';
+
+const barElement = document.querySelector<HTMLElement>('#app-bar')!;
+const bannerElement = document.querySelector<HTMLElement>('#server-banner')!;
+const pillElement = document.querySelector<HTMLElement>('#app-bar-pill')!;
 
 let isReachable = true;
-let consecutiveFailures = 0;
-let lastUrl = '';
-
-function appBarElement(): HTMLElement | null {
-  return document.getElementById('app-bar');
-}
 
 function refreshBarVisibility(): void {
-  const bar = appBarElement();
-  if (!bar) {
-    return;
-  }
-
-  const banner = document.getElementById(bannerId);
-  const pill = document.getElementById(pillId);
-  bar.hidden = (banner?.hidden ?? true) && (pill?.hidden ?? true);
+  barElement.hidden = bannerElement.hidden && pillElement.hidden;
 }
 
 export function setServerReachable(nextIsReachable: boolean, reason: string): void {
-  const banner = document.getElementById(bannerId);
-  if (banner) {
-    banner.hidden = nextIsReachable;
-    banner.textContent = nextIsReachable ? '' : `AiHub server unreachable: ${reason}. Retrying.`;
-  }
-
+  bannerElement.hidden = nextIsReachable;
+  bannerElement.textContent = nextIsReachable ? '' : `AiHub server unreachable: ${reason}. Retrying.`;
   refreshBarVisibility();
   if (nextIsReachable === isReachable) {
     return;
@@ -36,23 +22,17 @@ export function setServerReachable(nextIsReachable: boolean, reason: string): vo
   console.info('AiHub app bar: server reachability changed', {
     isReachable: nextIsReachable,
     reason,
-    consecutiveFailures,
-    lastUrl,
-    at: new Date().toISOString()
+    at: new Date().toISOString(),
   });
 }
 
 export function setAppBarPill(element: HTMLElement | undefined): void {
-  const pill = document.getElementById(pillId);
-  if (!pill) {
-    return;
-  }
-
-  pill.replaceChildren(...(element ? [element] : []));
-  pill.hidden = !element;
+  pillElement.replaceChildren(...(element ? [element] : []));
+  pillElement.hidden = !element;
   refreshBarVisibility();
 }
 
 export function startAppBar(): void {
   refreshBarVisibility();
+  startMeetingPill();
 }

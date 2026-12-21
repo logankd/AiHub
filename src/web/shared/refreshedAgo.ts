@@ -5,11 +5,16 @@ const millisecondsPerSecond = 1000;
 const secondsPerMinute = 60;
 const minutesPerHour = 60;
 const goodRunStatuses = ['success', 'partial'];
+const toleratedFailures = ['truncated', 'follow_up_failed'];
+
+function hasGoodSource(run: HubRunRow, sources: string[]): boolean {
+  return run.sources.some(source => sources.includes(source) && !(run.error ?? []).some(sourceFailure => sourceFailure.source === source && !toleratedFailures.includes(sourceFailure.failure)));
+}
 
 export function findLastRefreshedAt(runs: HubRunRow[], sources: string[]): string | undefined {
   const endedAtTimes = runs
-    .filter(run => run.endedAt !== null && goodRunStatuses.includes(run.status) && run.sources.some(source => sources.includes(source)))
-    .map(run => run.endedAt ?? '');
+    .filter((run): run is HubRunRow & { endedAt: string } => run.endedAt !== null && goodRunStatuses.includes(run.status) && hasGoodSource(run, sources))
+    .map(run => run.endedAt);
   return endedAtTimes.sort((leftTime, rightTime) => rightTime.localeCompare(leftTime))[0];
 }
 
@@ -46,16 +51,12 @@ export async function readFlooredText(response: Response): Promise<string | unde
     return undefined;
   }
 
-  try {
-    const body = await response.json() as { isFloored?: boolean; flooredSources?: { refreshedAt: string }[] };
-    if (body.isFloored !== true) {
-      return undefined;
-    }
-
-    const newestRefreshedAt = (body.flooredSources ?? []).map(flooredSource => flooredSource.refreshedAt).sort((leftTime, rightTime) => rightTime.localeCompare(leftTime))[0];
-    const agoText = formatRefreshedAgo(newestRefreshedAt, Date.now());
-    return `${agoText.charAt(0).toUpperCase()}${agoText.slice(1)}; showing stored data`;
-  } catch {
+  const body = await response.json() as { isFloored?: boolean; flooredSources?: { refreshedAt: string }[] };
+  if (body.isFloored !== true) {
     return undefined;
   }
+
+  const newestRefreshedAt = (body.flooredSources ?? []).map(flooredSource => flooredSource.refreshedAt).sort((leftTime, rightTime) => rightTime.localeCompare(leftTime))[0];
+  const agoText = formatRefreshedAgo(newestRefreshedAt, Date.now());
+  return `${agoText.charAt(0).toUpperCase()}${agoText.slice(1)}; showing stored data`;
 }

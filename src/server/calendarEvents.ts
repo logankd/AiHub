@@ -71,7 +71,7 @@ function isHiddenEvent(event: Record<string, any>): boolean {
   return attendees.some(attendee => attendee.self === true && attendee.responseStatus === 'declined');
 }
 
-function readHttpsUrl(value: unknown): string | undefined {
+export function readHttpsUrl(value: unknown): string | undefined {
   if (typeof value !== 'string') {
     return undefined;
   }

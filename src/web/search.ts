@@ -18,6 +18,13 @@ interface SearchGroup {
 export interface SearchResponse {
   query: string;
   groups: SearchGroup[];
+  scope?: string;
+}
+
+export interface PaletteQuery {
+  prefix: string;
+  scope: 'all' | 'commands' | 'stories' | 'mail' | 'slack';
+  text: string;
 }
 
 export interface SearchRow {
@@ -63,8 +70,42 @@ export function resolveLink(link: string): ResolvedLink | undefined {
   return undefined;
 }
 
-export async function fetchSearch(queryText: string): Promise<SearchResponse | undefined> {
-  return await fetchJsonIfAvailable<SearchResponse>(`/api/hub/search?q=${encodeURIComponent(queryText)}`);
+export async function fetchSearch(queryText: string, scope?: string): Promise<SearchResponse | undefined> {
+  const scopeParameter = scope === undefined ? '' : `&scope=${encodeURIComponent(scope)}`;
+  return await fetchJsonIfAvailable<SearchResponse>(`/api/hub/search?q=${encodeURIComponent(queryText)}${scopeParameter}`);
+}
+
+export function parsePaletteQuery(rawText: string): PaletteQuery {
+  const trimmedStart = rawText.trimStart();
+  if (trimmedStart.startsWith('>')) {
+    return { prefix: '>', scope: 'commands', text: trimmedStart.slice(1).trim() };
+  }
+
+  if (trimmedStart.startsWith('#')) {
+    return { prefix: '#', scope: 'stories', text: trimmedStart.slice(1).trim() };
+  }
+
+  for (const scope of ['mail', 'slack'] as const) {
+    const prefix = `@${scope}`;
+    const lowerStart = trimmedStart.toLowerCase();
+    if (lowerStart === prefix) {
+      return { prefix, scope, text: '' };
+    }
+
+    if (lowerStart.startsWith(`${prefix} `)) {
+      return { prefix, scope, text: trimmedStart.slice(prefix.length).trim() };
+    }
+  }
+
+  return { prefix: '', scope: 'all', text: rawText.trim() };
+}
+
+export function markUnscopedRows(rows: SearchRow[]): SearchRow[] {
+  if (rows.length === 0) {
+    return rows;
+  }
+
+  return [{ ...rows[0], heading: 'Unscoped results: scoped search needs the restarted AiHub' }, ...rows.slice(1)];
 }
 
 export function createLatestOnly(): { next(): number; isLatest(token: number): boolean } {

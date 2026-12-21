@@ -16,6 +16,8 @@ function buildTaskRow(overrides: Partial<HubTaskWithItemRow>): HubTaskWithItemRo
     profile: null,
     createdAt: '2026-12-14T08:00:00.000Z',
     snoozeUntil: null,
+    estimateMinutes: null,
+    plannedFor: null,
     itemTitle: null,
     itemUrl: null,
     ...overrides,

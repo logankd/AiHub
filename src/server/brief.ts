@@ -1,3 +1,4 @@
+import { readHttpsUrl } from './calendarEvents.ts';
 import type { TodaySummary } from './todaySummary.ts';
 
 const maximumRowsPerSlot = 5;
@@ -14,6 +15,62 @@ function joinRows(rowTexts: string[]): string {
   const shownRows = rowTexts.slice(0, maximumRowsPerSlot).map(squeezeRow);
   const hiddenCount = rowTexts.length - shownRows.length;
   return (hiddenCount > 0 ? [...shownRows, `+${hiddenCount} more`] : shownRows).join('; ');
+}
+
+export interface BriefBulletLink {
+  kind: 'route' | 'external';
+  href: string;
+}
+
+export interface BriefBullet {
+  slot: 'meeting' | 'gate' | 'ask' | 'story' | 'spend';
+  text: string;
+  link: BriefBulletLink | null;
+}
+
+export function buildBriefBullets(summary: TodaySummary): BriefBullet[] {
+  const bullets: BriefBullet[] = [];
+  if (summary.nextMeeting.meeting !== null) {
+    bullets.push({ slot: 'meeting', text: `Next meeting: ${squeezeRow(summary.nextMeeting.meeting.title)}`, link: { kind: 'route', href: '#/meetings' } });
+  }
+
+  for (const gate of summary.openGates) {
+    const hasSession = gate.sessionId !== '';
+    bullets.push({
+      slot: 'gate',
+      text: squeezeRow(`${gate.story ?? 'chat'}: ${gate.text}`),
+      link: hasSession ? { kind: 'route', href: `#/agents?session=${encodeURIComponent(gate.sessionId)}` } : null,
+    });
+  }
+
+  for (const askGroup of summary.newAsks) {
+    for (const askItem of askGroup.items) {
+      const href = readHttpsUrl(askItem.url) ?? null;
+      bullets.push({
+        slot: 'ask',
+        text: squeezeRow(`${askItem.sender ?? 'unknown'}: ${askItem.title}`),
+        link: href === null ? null : { kind: 'external', href },
+      });
+    }
+  }
+
+  for (const story of summary.runningStories) {
+    bullets.push({
+      slot: 'story',
+      text: squeezeRow(`${story.id} ${story.phase} ${story.slice}${story.costUsd === null ? '' : ` $${story.costUsd.toFixed(2)}`}`),
+      link: story.id === '' ? null : { kind: 'route', href: `#/stories?story=${encodeURIComponent(story.id)}` },
+    });
+  }
+
+  if (summary.yesterdaySpend.agentCount > 0) {
+    bullets.push({
+      slot: 'spend',
+      text: `Yesterday ${summary.yesterdaySpend.label}: $${summary.yesterdaySpend.costUsd.toFixed(2)} across ${summary.yesterdaySpend.agentCount} ${summary.yesterdaySpend.agentCount === 1 ? 'agent' : 'agents'}`,
+      link: { kind: 'route', href: '#/spend' },
+    });
+  }
+
+  return bullets;
 }
 
 export function buildBriefText(summary: TodaySummary, now: Date, timeZone: string): string {

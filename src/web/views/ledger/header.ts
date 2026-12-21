@@ -29,7 +29,7 @@ export function renderHeader(headerElement: HTMLElement, data: LedgerData, summa
   refreshButton.addEventListener('click', handlers.onRefresh);
   const titleRowElement = createElement('div', 'ledger-title-row');
   titleRowElement.append(
-    createElement('h1', 'ledger-title', 'Feature Ledger'),
+    createElement('h1', 'ledger-title', 'Feature ledger'),
     createElement('span', 'ledger-parsed', `Parsed ${new Date(data.parsedAt).toLocaleString()} from ${data.folder === '' ? 'no folder' : data.folder}`),
     refreshButton,
   );

@@ -13,6 +13,7 @@ interface RefreshRow {
   day: string;
   trigger: string;
   stageCosts: Map<number, number>;
+  stageRunCount: number;
   summaryCost: number;
   totalCost: number | undefined;
   tokens: TokenSplit;
@@ -42,7 +43,7 @@ const rowsByRunId = new Map<string, RefreshRow>();
 function rowFor(runId: string, time: string): RefreshRow {
   let row = rowsByRunId.get(runId);
   if (row === undefined) {
-    row = { runId, day: time.slice(0, 10), trigger: 'unknown', stageCosts: new Map(), summaryCost: 0, totalCost: undefined, tokens: { input: 0, output: 0, cacheCreation: 0, cacheRead: 0 }, turns: 0, hasTokenData: false };
+    row = { runId, day: time.slice(0, 10), trigger: 'unknown', stageCosts: new Map(), stageRunCount: 0, summaryCost: 0, totalCost: undefined, tokens: { input: 0, output: 0, cacheCreation: 0, cacheRead: 0 }, turns: 0, hasTokenData: false };
     rowsByRunId.set(runId, row);
   }
 
@@ -67,6 +68,7 @@ for (const logName of logNames) {
       rowFor(entry.runId, entry.time).trigger = String(entry.trigger);
     } else if (entry.event === 'hub_stage_finished') {
       const row = rowFor(entry.runId, entry.time);
+      row.stageRunCount += 1;
       row.stageCosts.set(entry.stage, (row.stageCosts.get(entry.stage) ?? 0) + Number(entry.costUsd ?? 0));
     } else if (entry.event === 'hub_summary_finished') {
       rowFor(entry.runId, entry.time).summaryCost += Number(entry.costUsd ?? 0);
@@ -86,17 +88,21 @@ for (const logName of logNames) {
   }
 }
 
-const finishedRows = [...rowsByRunId.values()].filter(row => row.trigger !== 'unknown' || row.totalCost !== undefined);
+const refreshRows = [...rowsByRunId.values()].filter(row => row.trigger !== 'unknown' || row.totalCost !== undefined);
 const dayTotals = new Map<string, { refreshes: number; cost: number }>();
-for (const row of finishedRows) {
+for (const row of refreshRows) {
   const stageNumbers = [...row.stageCosts.keys()].sort((left, right) => left - right);
   const stageText = stageNumbers.map(stageNumber => `s${stageNumber}=$${row.stageCosts.get(stageNumber)!.toFixed(4)}`).join(' ');
   const tokenText = row.hasTokenData ? `in=${row.tokens.input} out=${row.tokens.output} cacheWrite=${row.tokens.cacheCreation} cacheRead=${row.tokens.cacheRead}` : 'tokens=n/a (logged before the token split existed)';
-  const totalText = row.totalCost === undefined ? 'n/a' : `$${row.totalCost.toFixed(4)}`;
-  console.log(`${row.runId} day=${row.day} trigger=${row.trigger} stages=${stageNumbers.length} ${stageText} summary=$${row.summaryCost.toFixed(4)} total=${totalText} turns=${row.turns} ${tokenText}`);
+  const totalText = row.totalCost === undefined ? 'n/a (unfinished)' : `$${row.totalCost.toFixed(4)}`;
+  console.log(`${row.runId} day=${row.day} trigger=${row.trigger} stages=${row.stageRunCount} ${stageText} summary=$${row.summaryCost.toFixed(4)} total=${totalText} turns=${row.turns} ${tokenText}`);
+  if (row.totalCost === undefined) {
+    continue;
+  }
+
   const dayTotal = dayTotals.get(row.day) ?? { refreshes: 0, cost: 0 };
   dayTotal.refreshes += 1;
-  dayTotal.cost += row.totalCost ?? 0;
+  dayTotal.cost += row.totalCost;
   dayTotals.set(row.day, dayTotal);
 }
 

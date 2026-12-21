@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { defaultHubSettings } from '../src/server/config.ts';
+import { dayLogPath } from '../src/server/diagnostics.ts';
 import type { HubRefresh } from '../src/server/hubRefresh.ts';
 import { startHubScheduler } from '../src/server/hubScheduler.ts';
 import { openHubStore } from '../src/server/hubStore.ts';
@@ -29,7 +31,7 @@ function buildScheduler(port: number, name: string, now: Date, sourceNames: stri
     sourceNames,
     refresh: request => {
       triggers.push(request.trigger);
-      return { runId: 'sample-run', isJoined: false, sources: ['calendar'] };
+      return { isFloored: false, flooredSources: [], runId: 'sample-run', isJoined: false, sources: ['calendar'] };
     },
     whenIdle: async () => undefined,
   } satisfies HubRefresh;
@@ -144,5 +146,100 @@ test('tick_SnoozedTaskPastWake_ReturnsToOpen', async () => {
   assert.equal(tasksById.get(dueTask.id)?.state, 'open');
   assert.equal(tasksById.get(dueTask.id)?.snoozeUntil, null);
   assert.equal(tasksById.get(laterTask.id)?.state, 'snoozed');
+  store.close();
+});
+
+function buildPresenceScheduler(name: string, readClientLastSeenAt: () => Date | undefined) {
+  const store = openHubStore(join(tempLogFolder.path, `${name}.sqlite`), { isPidAlive: () => true });
+  const triggers: string[] = [];
+  const clock = { now: insideWorkHours };
+  const hubRefresh = {
+    sourceNames: ['calendar'],
+    refresh: request => {
+      triggers.push(request.trigger);
+      return { isFloored: false, flooredSources: [], runId: 'sample-run', isJoined: false, sources: ['calendar'] };
+    },
+    whenIdle: async () => undefined,
+  } satisfies HubRefresh;
+  const scheduler = startHubScheduler({
+    port: 4317,
+    store,
+    hubRefresh,
+    readSettings: async () => ({ ...defaultHubSettings, isEnabled: true }),
+    setIntervalFunction: () => ({ unref: () => undefined }),
+    now: () => clock.now,
+    readClientLastSeenAt,
+  });
+  return { store, triggers, scheduler };
+}
+
+function countLogLines(pattern: RegExp): number {
+  const logText = readFileSync(dayLogPath(tempLogFolder.path, new Date()), 'utf8');
+  return logText.split('\n').filter(line => pattern.test(line)).length;
+}
+
+test('tick_ClientAbsentOver60Minutes_SkipsRefreshAndLogsSkipOnce', async () => {
+  const skippedBefore = countLogLines(/"event":"hub_timer_skipped".*absent_over_60_min/);
+  const { store, triggers, scheduler } = buildPresenceScheduler('presence-absent', () => new Date('2026-12-14T07:29:00.000Z'));
+  await waitForStartupTick();
+
+  await scheduler.tick();
+  await scheduler.tick();
+
+  assert.deepEqual(triggers, []);
+  assert.equal(countLogLines(/"event":"hub_timer_skipped".*absent_over_60_min/) - skippedBefore, 1);
+  store.close();
+});
+
+test('tick_NoClientEverSeen_SkipsRefreshWithNoClientSeenReason', async () => {
+  const skippedBefore = countLogLines(/"event":"hub_timer_skipped".*no_client_seen/);
+  const { store, triggers } = buildPresenceScheduler('presence-never', () => undefined);
+
+  await waitForStartupTick();
+
+  assert.deepEqual(triggers, []);
+  assert.equal(countLogLines(/"event":"hub_timer_skipped".*no_client_seen/) - skippedBefore, 1);
+  store.close();
+});
+
+test('tick_ClientPresent_RefreshesWithoutSkipLog', async () => {
+  const skippedBefore = countLogLines(/"event":"hub_timer_skipped"/);
+  const { store, triggers } = buildPresenceScheduler('presence-present', () => new Date('2026-12-14T08:20:00.000Z'));
+
+  await waitForStartupTick();
+
+  assert.deepEqual(triggers, ['timer']);
+  assert.equal(countLogLines(/"event":"hub_timer_skipped"/), skippedBefore);
+  store.close();
+});
+
+test('tick_ClientAbsentThenPresent_RefreshesWithCatchUpLog', async () => {
+  const catchUpBefore = countLogLines(/"event":"hub_timer_catch_up".*"skippedTicks":3/);
+  const lastSeen = { at: new Date('2026-12-14T07:00:00.000Z') as Date | undefined };
+  const { store, triggers, scheduler } = buildPresenceScheduler('presence-catch-up', () => lastSeen.at);
+  await waitForStartupTick();
+  await scheduler.tick();
+  await scheduler.tick();
+  assert.deepEqual(triggers, []);
+
+  lastSeen.at = insideWorkHours;
+  await scheduler.tick();
+
+  assert.deepEqual(triggers, ['timer']);
+  assert.equal(countLogLines(/"event":"hub_timer_catch_up".*"skippedTicks":3/) - catchUpBefore, 1);
+  store.close();
+});
+
+test('tick_PresenceReaderThrows_RefreshesAndWarnsOnce', async () => {
+  const warnedBefore = countLogLines(/"event":"hub_presence_read_failed"/);
+  const { store, triggers, scheduler } = buildPresenceScheduler('presence-throws', () => {
+    throw new Error('sample presence failure');
+  });
+  await waitForStartupTick();
+
+  await scheduler.tick();
+
+  assert.deepEqual(triggers, ['timer']);
+  assert.equal(countLogLines(/"event":"hub_presence_read_failed"/) - warnedBefore, 1);
   store.close();
 });
