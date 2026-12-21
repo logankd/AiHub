@@ -43,6 +43,11 @@ export interface HubSettings {
   brief?: HubBrief;
   ledgerFolder?: string;
   links?: HubLinksSettings;
+  connectorCuts?: HubConnectorCuts;
+}
+
+interface HubConnectorCuts {
+  oneTurn?: boolean;
 }
 
 export interface HubLinksSettings {
@@ -280,6 +285,7 @@ function isHubSettings(value: unknown): boolean {
     (value.slack === undefined || isHubSlackSettings(value.slack)) &&
     (value.brief === undefined || isHubBrief(value.brief)) &&
     (value.links === undefined || isHubLinksSettings(value.links)) &&
+    (value.connectorCuts === undefined || isRecord(value.connectorCuts)) &&
     (value.ledgerFolder === undefined || value.ledgerFolder === '' || isLedgerFolder(value.ledgerFolder)) &&
     typeof value.isEnabled === 'boolean' &&
     typeof value.intervalMinutes === 'number' &&
@@ -351,8 +357,26 @@ export function readHubSettings(config: AiHubConfig): HubSettings {
 }
 
 export function mergeConfigForSave(body: AiHubConfig, diskConfig: AiHubConfig): AiHubConfig {
-  const hub = body.hub === undefined ? diskConfig.hub : { ...body.hub, brief: body.hub.brief ?? diskConfig.hub?.brief, slack: body.hub.slack ?? diskConfig.hub?.slack, ledgerFolder: body.hub.ledgerFolder ?? diskConfig.hub?.ledgerFolder, links: body.hub.links ?? diskConfig.hub?.links };
+  const hub = body.hub === undefined ? diskConfig.hub : { ...body.hub, brief: body.hub.brief ?? diskConfig.hub?.brief, slack: body.hub.slack ?? diskConfig.hub?.slack, ledgerFolder: body.hub.ledgerFolder ?? diskConfig.hub?.ledgerFolder, links: body.hub.links ?? diskConfig.hub?.links, connectorCuts: body.hub.connectorCuts ?? diskConfig.hub?.connectorCuts };
   return { ...body, slack: body.slack ?? diskConfig.slack, hub };
+}
+
+let lastInvalidConnectorCuts: string | undefined;
+
+export function readHubConnectorCuts(settings: HubSettings): Required<HubConnectorCuts> {
+  const rawOneTurn: unknown = settings.connectorCuts?.oneTurn;
+  if (rawOneTurn === undefined || typeof rawOneTurn === 'boolean') {
+    lastInvalidConnectorCuts = undefined;
+    return { oneTurn: rawOneTurn ?? true };
+  }
+
+  const rawText = JSON.stringify(rawOneTurn);
+  if (lastInvalidConnectorCuts !== rawText) {
+    lastInvalidConnectorCuts = rawText;
+    diagnostics.warn('hub_connector_cuts_invalid', { key: 'oneTurn', value: rawOneTurn, fallback: true, action: 'oneTurn must be true or false, so the default (on) is used' });
+  }
+
+  return { oneTurn: true };
 }
 
 export function readHubLinksSettings(settings: HubSettings): HubLinksSettings {
@@ -446,6 +470,7 @@ export async function writeConfig(config: AiHubConfig): Promise<void> {
           brief: config.hub.brief === undefined ? undefined : { isEnabled: config.hub.brief.isEnabled, time: config.hub.brief.time, days: config.hub.brief.days },
           ledgerFolder: config.hub.ledgerFolder || undefined,
           links: config.hub.links === undefined ? undefined : { storyIdPattern: config.hub.links.storyIdPattern },
+          connectorCuts: config.hub.connectorCuts === undefined ? undefined : { oneTurn: config.hub.connectorCuts.oneTurn },
         };
   const hubLog =
     hub === undefined

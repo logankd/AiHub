@@ -1,9 +1,13 @@
+import type { HubRunRow } from '../../server/hubStore.ts';
 import { fetchJsonIfAvailable, postJson, readErrorMessage } from '../shared/api.ts';
 import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
+import { createSkeleton, createSkeletonClock } from '../shared/skeleton.ts';
 import { listHubItems, listHubTasks, patchHubItem, readInboxSource } from '../shared/hubApi.ts';
 import type { HubItemRow, HubTaskRow, InboxConfig } from '../shared/hubApi.ts';
+import { findLastRefreshedAt, formatRefreshedAgo, readFlooredText, startAgoText } from '../shared/refreshedAgo.ts';
 import { askForSnoozeTime } from '../shared/snooze.ts';
+import { peekSubject } from '../shared/triage.ts';
 import type { View } from '../shared/types.ts';
 import { createPollLoop } from '../shell/poller.ts';
 import { createInboxRow, createToolbar, toSafeUrl } from './inbox/render.ts';
@@ -31,12 +35,17 @@ let activeState: InboxStateChip = 'new';
 let activeKind: InboxKindChip | undefined;
 let loadCounter = 0;
 let isShown = false;
+let agoElement: HTMLElement | undefined;
+let lastRefreshedAt: string | undefined;
+let stopAgoText: (() => void) | undefined;
+const skeletonClock = createSkeletonClock('inbox');
 
 function showEmpty(text: string): void {
   snapshotKey = undefined;
   snapshot = undefined;
   visibleRows = [];
   contentElement?.replaceChildren(createEmptyState({ title: 'Inbox', text }));
+  skeletonClock.clear();
 }
 
 async function updateItem(row: HubItemRow, body: object): Promise<void> {
@@ -99,6 +108,7 @@ function render(): void {
   }
 
   contentElement.replaceChildren(listElement);
+  skeletonClock.clear();
 }
 
 async function load(): Promise<void> {
@@ -115,12 +125,20 @@ async function load(): Promise<void> {
   }
 
   const source = readInboxSource(config);
-  const [rows, tasks] = await Promise.all([
+  const [rows, tasks, runs] = await Promise.all([
     listHubItems({ source, state: activeState === 'all' ? undefined : activeState, kind: activeKind, limit: itemsLimit }),
     listHubTasks(),
+    fetchJsonIfAvailable<HubRunRow[]>('/api/hub/runs?limit=50'),
   ]);
   if (currentLoad !== loadCounter) {
     return;
+  }
+
+  if (runs !== undefined) {
+    lastRefreshedAt = findLastRefreshedAt(runs, [source]);
+    if (agoElement !== undefined) {
+      agoElement.textContent = formatRefreshedAgo(lastRefreshedAt, Date.now());
+    }
   }
 
   if (rows === undefined || tasks === undefined) {
@@ -139,7 +157,7 @@ async function load(): Promise<void> {
   render();
 }
 
-const pollLoop = createPollLoop(load, pollIntervalMilliseconds);
+const pollLoop = createPollLoop(load, pollIntervalMilliseconds, ['hub']);
 
 function waitForNextRunPoll(): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, runPollIntervalMilliseconds));
@@ -171,6 +189,17 @@ async function refresh(): Promise<void> {
     return;
   }
 
+  const flooredText = await readFlooredText(response);
+  if (flooredText !== undefined) {
+    toolbar.statusElement.textContent = flooredText;
+    toolbar.refreshButton.disabled = false;
+    if (isShown) {
+      await pollLoop.runNow();
+    }
+
+    return;
+  }
+
   const runStatus = await waitForRunToEnd();
   toolbar.statusElement.textContent = runStatus === 'success' || runStatus === 'hidden' ? '' : `Refresh ended as ${runStatus}`;
   toolbar.refreshButton.disabled = false;
@@ -199,16 +228,26 @@ export const inboxView: View = {
         void refresh();
       },
     });
+    agoElement = createElement('span', 'inbox-status');
+    toolbar.refreshButton.after(agoElement);
     contentElement = createElement('div', 'inbox-content');
+    contentElement.append(createSkeleton(5, 'inbox'));
     sectionElement.append(toolbar.element, contentElement, createElement('div', 'view-mount'));
   },
   show() {
+    skeletonClock.start();
     isShown = true;
+    if (agoElement !== undefined) {
+      stopAgoText = startAgoText(agoElement, () => lastRefreshedAt);
+    }
+
     pollLoop.start();
   },
   hide() {
     isShown = false;
     loadCounter += 1;
+    stopAgoText?.();
+    stopAgoText = undefined;
     pollLoop.stop();
   },
   listKeys: {
@@ -228,10 +267,16 @@ export const inboxView: View = {
         window.open(safeUrl, '_blank', 'noopener,noreferrer');
       }
     },
-    archive() {
+    done() {
       const row = findSelectedRow();
       if (row !== undefined) {
         void updateItem(row, { state: 'done' });
+      }
+    },
+    peek() {
+      const row = findSelectedRow();
+      if (row !== undefined) {
+        peekSubject({ kind: 'item', title: row.title, text: row.text ?? row.summary ?? row.title, onDone: () => void pollLoop.runNow() });
       }
     },
     snooze() {

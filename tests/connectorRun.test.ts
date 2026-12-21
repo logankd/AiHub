@@ -79,6 +79,30 @@ test('connectorRun_StreamHoldsPersistedOutputWrapper_ReturnsHookText', async () 
   assert.equal((result.results.get('call-1') ?? '').includes('persisted-output'), false);
 });
 
+test('connectorRun_TwoStagesWithOneRunId_LeavesOneStreamFilePerStage', async () => {
+  await connectorRun({ calls: sampleCalls, runId: 'sample-run-stages', stage: 1, executable: process.execPath, executableArgs: [fakeClaudePath] });
+  await connectorRun({ calls: sampleCalls, runId: 'sample-run-stages', stage: 2, executable: process.execPath, executableArgs: [fakeClaudePath] });
+
+  const streamNames = (await readdir(logFolder)).filter(name => name.startsWith('connector-run-')).sort();
+  assert.equal(streamNames.length, 2);
+  assert.match(streamNames[0], /-sample-run-stages-stage-1-attempt-1\.jsonl$/);
+  assert.match(streamNames[1], /-sample-run-stages-stage-2-attempt-1\.jsonl$/);
+});
+
+test('connectorRun_ResultMessageHasUsage_SavedResultLineHoldsNumbersAndNoText', async () => {
+  process.env.AIHUB_FAKE_CLAUDE_FIXTURE = join(import.meta.dirname, 'fixtures', 'usage-stream.jsonl');
+
+  await connectorRun({ calls: sampleCalls, runId: 'sample-run-usage', executable: process.execPath, executableArgs: [fakeClaudePath] });
+
+  const streamNames = (await readdir(logFolder)).filter(name => name.startsWith('connector-run-'));
+  const savedStream = await readFile(join(logFolder, streamNames[0]), 'utf8');
+  const resultLine = JSON.parse(savedStream.split('\n').filter(streamLine => streamLine.includes('"type":"result"'))[0]);
+  assert.deepEqual(resultLine.usage, { input_tokens: 11, output_tokens: 22, cache_creation_input_tokens: 33, cache_read_input_tokens: 44 });
+  assert.equal(resultLine.modelUsage['sample-model'].costUSD, 0.012);
+  assert.equal(savedStream.includes(syntheticTitle), false);
+  assert.equal(savedStream.includes('standard'), false);
+});
+
 test('connectorRun_AfterRun_RemovesRunFolder', async () => {
   const savedTemp = { TEMP: process.env.TEMP, TMP: process.env.TMP, TMPDIR: process.env.TMPDIR };
   const isolatedTemp = await mkdtemp(join(tmpdir(), 'aihub-connector-run-temp-'));

@@ -3,6 +3,8 @@ import type { HubRunRow } from '../../server/hubStore.ts';
 import { fetchJsonIfAvailable, postJson, readErrorMessage } from '../shared/api.ts';
 import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
+import { createSkeleton, createSkeletonClock } from '../shared/skeleton.ts';
+import { findLastRefreshedAt, formatRefreshedAgo, readFlooredText, startAgoText } from '../shared/refreshedAgo.ts';
 import type { View } from '../shared/types.ts';
 import { createPollLoop } from '../shell/poller.ts';
 import { prepMeeting } from './hubActions.ts';
@@ -17,11 +19,16 @@ const fallbackText = 'Meetings needs the restarted AiHub';
 const refetchIntervalMilliseconds = 60000;
 const runPollIntervalMilliseconds = 2000;
 const millisecondsPerDay = 86400000;
+const meetingRunSources = ['calendar', 'notes'];
 let contentElement: HTMLElement | undefined;
 let refreshButton: HTMLButtonElement | undefined;
 let refreshStatusElement: HTMLElement | undefined;
+let agoElement: HTMLElement | undefined;
+let lastRefreshedAt: string | undefined;
+let stopAgoText: (() => void) | undefined;
 let loadCounter = 0;
 let isShown = false;
+const skeletonClock = createSkeletonClock('meetings');
 
 function isAgenda(value: unknown): value is Agenda {
   return typeof value === 'object' && value !== null && Array.isArray((value as { days?: unknown }).days);
@@ -245,20 +252,32 @@ async function load(): Promise<void> {
 
   loadCounter += 1;
   const currentLoad = loadCounter;
-  const agenda = await fetchJsonIfAvailable<unknown>('/api/hub/meetings');
+  const [agenda, runs] = await Promise.all([
+    fetchJsonIfAvailable<unknown>('/api/hub/meetings'),
+    fetchJsonIfAvailable<HubRunRow[]>('/api/hub/runs?limit=50'),
+  ]);
   if (currentLoad !== loadCounter || contentElement === undefined) {
     return;
   }
 
+  if (runs !== undefined) {
+    lastRefreshedAt = findLastRefreshedAt(runs, meetingRunSources);
+    if (agoElement !== undefined) {
+      agoElement.textContent = formatRefreshedAgo(lastRefreshedAt, Date.now());
+    }
+  }
+
   if (!isAgenda(agenda)) {
     contentElement.replaceChildren(createEmptyState({ title: 'Meetings', text: fallbackText }));
+    skeletonClock.clear();
     return;
   }
 
   contentElement.replaceChildren(renderAgenda(agenda));
+  skeletonClock.clear();
 }
 
-const refetchLoop = createPollLoop(load, refetchIntervalMilliseconds);
+const refetchLoop = createPollLoop(load, refetchIntervalMilliseconds, ['hub']);
 
 function waitForNextRunPoll(): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, runPollIntervalMilliseconds));
@@ -290,6 +309,17 @@ async function refresh(): Promise<void> {
     return;
   }
 
+  const flooredText = await readFlooredText(response);
+  if (flooredText !== undefined) {
+    refreshStatusElement.textContent = flooredText;
+    refreshButton.disabled = false;
+    if (isShown) {
+      await refetchLoop.runNow();
+    }
+
+    return;
+  }
+
   const runStatus = await waitForRunToEnd();
   refreshStatusElement.textContent = runStatus === 'success' || runStatus === 'hidden' ? '' : `Refresh ended as ${runStatus}`;
   refreshButton.disabled = false;
@@ -306,17 +336,26 @@ export const meetingsView: View = {
     refreshButton.type = 'button';
     refreshButton.addEventListener('click', () => void refresh());
     refreshStatusElement = createElement('span', 'meetings-refresh-status');
-    toolbarElement.append(refreshButton, refreshStatusElement);
+    agoElement = createElement('span', 'meetings-refresh-ago');
+    toolbarElement.append(refreshButton, agoElement, refreshStatusElement);
     contentElement = createElement('div', 'meetings-content');
+    contentElement.append(createSkeleton(5, 'meetings'));
     sectionElement.append(toolbarElement, contentElement, createElement('div', 'view-mount'));
   },
   show() {
+    skeletonClock.start();
     isShown = true;
+    if (agoElement !== undefined) {
+      stopAgoText = startAgoText(agoElement, () => lastRefreshedAt);
+    }
+
     refetchLoop.start();
   },
   hide() {
     isShown = false;
     loadCounter += 1;
+    stopAgoText?.();
+    stopAgoText = undefined;
     refetchLoop.stop();
   },
 };

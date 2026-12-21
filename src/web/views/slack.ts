@@ -4,11 +4,15 @@ import { listHubLinks, patchHubLink } from '../shared/hubApi.ts';
 import { showCustom } from '../shared/dialog.ts';
 import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
+import { createSkeleton, createSkeletonClock } from '../shared/skeleton.ts';
+import { findLastRefreshedAt, formatRefreshedAgo, readFlooredText, startAgoText } from '../shared/refreshedAgo.ts';
 import { slackSourcePrefix } from '../shared/slackSource.ts';
+import { peekSubject } from '../shared/triage.ts';
 import type { View } from '../shared/types.ts';
 import { createPollLoop } from '../shell/poller.ts';
 import { createLinkChips, rememberLinkTitles } from './inbox/render.ts';
 import { draftReply, makeStory } from './hubActions.ts';
+import { moveCursor } from './inbox/rows.ts';
 import { filterThreads, formatSlackText, groupThreads } from './slack/threads.ts';
 import type { SlackChip, SlackThread } from './slack/threads.ts';
 
@@ -55,11 +59,16 @@ let contentElement: HTMLElement | undefined;
 let refreshButton: HTMLButtonElement | undefined;
 let statusElement: HTMLElement | undefined;
 let fetchedElement: HTMLElement | undefined;
+let partialElement: HTMLElement | undefined;
+let lastRefreshedAt: string | undefined;
+let stopAgoText: (() => void) | undefined;
+const skeletonClock = createSkeletonClock('slack');
 let currentSource: string | undefined;
 let snapshot: SlackSnapshot | undefined;
 let snapshotKey: string | undefined;
 let activeChip: SlackChip = 'all';
 let loadCounter = 0;
+let selectedThreadId: string | undefined;
 let isShown = false;
 
 function toSafeSlackUrl(urlText: string | null): string | undefined {
@@ -113,6 +122,7 @@ function showEmpty(text: string): void {
   snapshotKey = undefined;
   snapshot = undefined;
   contentElement?.replaceChildren(createEmptyState({ title: 'Slack', text }));
+  skeletonClock.clear();
 }
 
 function createLabel(thread: SlackThread): string {
@@ -231,6 +241,7 @@ async function decideLink(link: HubLinkRow, status: 'confirmed' | 'rejected'): P
 
 function createThreadCard(thread: SlackThread): HTMLElement {
   const cardElement = createElement('div', 'slack-thread');
+  cardElement.dataset.threadId = thread.threadId;
   const headerElement = createElement('div', 'slack-thread-header');
   headerElement.append(
     createElement('span', 'slack-label', createLabel(thread)),
@@ -282,6 +293,8 @@ function render(): void {
   }
 
   contentElement.replaceChildren(listElement);
+  skeletonClock.clear();
+  applyThreadCursor();
 }
 
 function renderFetchedText(): void {
@@ -290,17 +303,13 @@ function renderFetchedText(): void {
   }
 
   const source = currentSource;
-  const finishedRuns = snapshot.runs
-    .filter(run => run.endedAt !== null && run.status !== 'running' && run.sources.includes(source))
-    .sort((leftRun, rightRun) => (rightRun.endedAt ?? '').localeCompare(leftRun.endedAt ?? ''));
-  if (finishedRuns.length === 0) {
-    fetchedElement.textContent = 'Not fetched yet';
-    return;
+  lastRefreshedAt = findLastRefreshedAt(snapshot.runs, [source]);
+  const lastRun = snapshot.runs.find(run => run.endedAt === lastRefreshedAt && run.sources.includes(source));
+  const isPartial = lastRun?.error?.some(failure => failure.source === source && failure.failure === 'truncated') === true;
+  fetchedElement.textContent = formatRefreshedAgo(lastRefreshedAt, Date.now());
+  if (partialElement !== undefined) {
+    partialElement.textContent = isPartial ? ' (partial: more than 20 results in one search)' : '';
   }
-
-  const lastRun = finishedRuns[0];
-  const isPartial = lastRun.error?.some(failure => failure.source === source && failure.failure === 'truncated') === true;
-  fetchedElement.textContent = `Last fetched ${formatTime(lastRun.endedAt ?? lastRun.startedAt)}${isPartial ? ' (partial: more than 20 results in one search)' : ''}`;
 }
 
 async function load(): Promise<void> {
@@ -325,7 +334,7 @@ async function load(): Promise<void> {
   const [items, askItems, runs, links] = await Promise.all([
     fetchJsonIfAvailable<HubItemRow[]>(`/api/hub/items?source=${encodeURIComponent(source)}&limit=${itemsLimit}`),
     fetchJsonIfAvailable<HubItemRow[]>(`/api/hub/items?source=${encodeURIComponent(source)}&state=new&kind=ask&limit=${itemsLimit}`),
-    fetchJsonIfAvailable<HubRunRow[]>('/api/hub/runs?limit=20'),
+    fetchJsonIfAvailable<HubRunRow[]>('/api/hub/runs?limit=50'),
     listHubLinks(source),
   ]);
   if (currentLoad !== loadCounter) {
@@ -350,7 +359,7 @@ async function load(): Promise<void> {
   render();
 }
 
-const pollLoop = createPollLoop(load, pollIntervalMilliseconds);
+const pollLoop = createPollLoop(load, pollIntervalMilliseconds, ['hub']);
 
 function waitForNextRunPoll(): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, runPollIntervalMilliseconds));
@@ -389,6 +398,17 @@ async function refresh(): Promise<void> {
     return;
   }
 
+  const flooredText = await readFlooredText(response);
+  if (flooredText !== undefined) {
+    statusElement.textContent = flooredText;
+    refreshButton.disabled = false;
+    if (isShown) {
+      await pollLoop.runNow();
+    }
+
+    return;
+  }
+
   const runStatus = await waitForRunToEnd();
   statusElement.textContent = runStatus === 'success' || runStatus === 'hidden' ? '' : `Refresh ended as ${runStatus}`;
   refreshButton.disabled = false;
@@ -414,24 +434,93 @@ function createToolbar(): HTMLElement {
   refreshButton.type = 'button';
   refreshButton.addEventListener('click', () => void refresh());
   fetchedElement = createElement('span', 'slack-fetched');
+  partialElement = createElement('span', 'slack-fetched');
   statusElement = createElement('span', 'slack-status');
-  toolbarElement.append(refreshButton, fetchedElement, statusElement);
+  toolbarElement.append(refreshButton, fetchedElement, partialElement, statusElement);
   return toolbarElement;
 }
+
+function applyThreadCursor(): void {
+  for (const cardElement of contentElement?.querySelectorAll<HTMLElement>('.slack-thread[data-thread-id]') ?? []) {
+    cardElement.classList.toggle('is-selected', cardElement.dataset.threadId === selectedThreadId);
+  }
+}
+
+function listVisibleThreads(): SlackThread[] {
+  if (snapshot === undefined) {
+    return [];
+  }
+
+  return filterThreads(groupThreads(snapshot.rows, { now: new Date(), retentionDays: snapshot.retentionDays, userId: snapshot.userId }), activeChip);
+}
+
+function findSelectedThread(): SlackThread | undefined {
+  return listVisibleThreads().find(thread => thread.threadId === selectedThreadId);
+}
+
+function describeThread(thread: SlackThread): string {
+  return thread.messages.map(message => `${readSenderText(message)}: ${readMessageText(message)}`).join('\n\n');
+}
+
+const slackListKeys: NonNullable<View['listKeys']> = {
+  move(delta) {
+    const nextId = moveCursor(listVisibleThreads().map(thread => thread.threadId), selectedThreadId, delta);
+    if (nextId === undefined) {
+      return;
+    }
+
+    selectedThreadId = nextId;
+    applyThreadCursor();
+    contentElement?.querySelector('.slack-thread.is-selected')?.scrollIntoView({ block: 'nearest' });
+  },
+  open() {
+    const safeUrl = toSafeSlackUrl(findSelectedThread()?.url ?? null);
+    if (safeUrl !== undefined) {
+      window.open(safeUrl, '_blank', 'noopener,noreferrer');
+    }
+  },
+  done() {
+    const thread = findSelectedThread();
+    if (thread !== undefined) {
+      void updateThread(thread, { state: 'done' });
+    }
+  },
+  snooze() {
+    const thread = findSelectedThread();
+    if (thread !== undefined) {
+      void snoozeThread(thread);
+    }
+  },
+  peek() {
+    const thread = findSelectedThread();
+    if (thread !== undefined) {
+      peekSubject({ kind: 'thread', title: createLabel(thread), text: describeThread(thread), onDone: () => void pollLoop.runNow() });
+    }
+  },
+};
 
 export const slackView: View = {
   route: 'slack',
   mount(sectionElement) {
     contentElement = createElement('div', 'slack-content');
+    contentElement.append(createSkeleton(5, 'slack'));
     sectionElement.append(createToolbar(), contentElement, createElement('div', 'view-mount'));
   },
   show() {
+    skeletonClock.start();
     isShown = true;
+    if (fetchedElement !== undefined) {
+      stopAgoText = startAgoText(fetchedElement, () => lastRefreshedAt);
+    }
+
     pollLoop.start();
   },
   hide() {
     isShown = false;
     loadCounter += 1;
+    stopAgoText?.();
+    stopAgoText = undefined;
     pollLoop.stop();
   },
+  listKeys: slackListKeys,
 };

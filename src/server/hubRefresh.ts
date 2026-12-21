@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { ConnectorRunResult } from './connectorRun.ts';
-import { readHubLinksSettings } from './config.ts';
+import { readHubConnectorCuts, readHubLinksSettings } from './config.ts';
 import type { HubSettings } from './config.ts';
 import * as diagnostics from './diagnostics.ts';
 import { calendarSource, meetingSources, minimumMeetingRetentionDays, notesSource } from './hubStore.ts';
-import type { HubItemInput, HubRunFailure, HubStore, ReplaceWindow, RuleLinkInput, ThreadDetailInput } from './hubStore.ts';
+import type { HubItemInput, HubRunFailure, HubRunRow, HubStore, ReplaceWindow, RuleLinkInput, ThreadDetailInput } from './hubStore.ts';
 import { matchLinks } from './linkMatch.ts';
 import type { LinkMatchCalendarItem, LinkMatchContext, LinkMatchItem } from './linkMatch.ts';
 import { slackSourcePrefix } from './slackAdapter.ts';
@@ -14,7 +14,7 @@ import type { ConnectorSourceAdapter } from './sourceAdapter.ts';
 export interface HubRefreshOptions {
   store: HubStore;
   adapters: ConnectorSourceAdapter[];
-  runConnector: (request: { calls: ConnectorPlanCall[]; runId: string }) => Promise<ConnectorRunResult>;
+  runConnector: (request: { calls: ConnectorPlanCall[]; runId: string; stage?: number; cuts: { oneTurn: boolean } }) => Promise<ConnectorRunResult>;
   readSettings: () => Promise<HubSettings>;
   port: number;
   pid: number;
@@ -22,6 +22,7 @@ export interface HubRefreshOptions {
   leaseMilliseconds: number;
   summarize?: (context: { runId: string; startedAt: Date; retentionDays: number }) => Promise<{ costUsd: number }>;
   listStoryIds?: () => Promise<string[]>;
+  manualFloorMinutes?: number;
 }
 
 export interface RefreshRequest {
@@ -29,15 +30,33 @@ export interface RefreshRequest {
   sources?: string[];
 }
 
+export interface FlooredSource {
+  source: string;
+  refreshedAt: string;
+  ageSeconds: number;
+}
+
 export interface RefreshStarted {
+  isFloored: false;
+  flooredSources: FlooredSource[];
   runId: string;
   isJoined: boolean;
   sources: string[];
 }
 
+export interface RefreshFloored {
+  isFloored: true;
+  flooredSources: FlooredSource[];
+  runId: null;
+  isJoined: false;
+  sources: [];
+}
+
+export type RefreshAnswer = RefreshStarted | RefreshFloored;
+
 export interface HubRefresh {
   sourceNames: string[];
-  refresh(request: RefreshRequest): RefreshStarted;
+  refresh(request: RefreshRequest): RefreshAnswer;
   whenIdle(): Promise<void>;
 }
 
@@ -65,6 +84,14 @@ const millisecondsPerMinute = 60 * 1000;
 const followUpFailureWord = 'follow_up_failed';
 const knownFailureWords = ['not_json', 'tool_error', 'hook_missing', 'no_result', 'timed_out', 'interrupted', 'claude_not_resolved', 'store_failed', 'truncated', 'bad_shape'];
 const scheduledTriggers = ['timer', 'view'];
+export const defaultManualFloorMinutes = 2;
+
+function isGoodRunForSource(run: HubRunRow, source: string): boolean {
+  return (
+    (run.status === 'success' || run.status === 'partial') &&
+    !(run.error ?? []).some(sourceFailure => sourceFailure.source === source && sourceFailure.failure !== 'truncated' && sourceFailure.failure !== followUpFailureWord)
+  );
+}
 
 export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
   let inFlight: { runId: string; sources: string[] } | undefined;
@@ -76,11 +103,27 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
     }
 
     const windowStart = new Date(now.getTime() - adapter.minimumIntervalMinutes * millisecondsPerMinute).toISOString();
-    return options.store.listRunsWithSourceSince(adapter.source, windowStart).some(
-      run =>
-        (run.status === 'success' || run.status === 'partial') &&
-        !(run.error ?? []).some(sourceFailure => sourceFailure.source === adapter.source && sourceFailure.failure !== 'truncated' && sourceFailure.failure !== followUpFailureWord),
-    );
+    return options.store.listRunsWithSourceSince(adapter.source, windowStart).some(run => isGoodRunForSource(run, adapter.source));
+  }
+
+  function findFlooredSource(source: string, now: Date): FlooredSource | undefined {
+    if (options.manualFloorMinutes === undefined) {
+      return undefined;
+    }
+
+    const floorMilliseconds = options.manualFloorMinutes * millisecondsPerMinute;
+    const windowStart = new Date(now.getTime() - floorMilliseconds - options.leaseMilliseconds).toISOString();
+    const floorStart = now.getTime() - floorMilliseconds;
+    const newest = options.store
+      .listRunsWithSourceSince(source, windowStart)
+      .filter(run => run.endedAt !== null && Date.parse(run.endedAt) >= floorStart && isGoodRunForSource(run, source))
+      .sort((leftRun, rightRun) => Date.parse(rightRun.endedAt as string) - Date.parse(leftRun.endedAt as string))[0];
+    if (newest === undefined) {
+      return undefined;
+    }
+
+    const endedAt = newest.endedAt as string;
+    return { source, refreshedAt: endedAt, ageSeconds: Math.max(0, Math.round((now.getTime() - Date.parse(endedAt)) / 1000)) };
   }
 
   async function buildLinkContext(settings: HubSettings, parsed: ParsedStage, startedAt: Date, runId: string): Promise<LinkMatchContext> {
@@ -140,12 +183,12 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
     let costUsd: number | undefined;
     let terminalReason: string | undefined;
 
-    async function runStage(stageNumber: number, stageCalls: ConnectorPlanCall[]): Promise<ConnectorRunResult | undefined> {
+    async function runStage(stageNumber: number, stageCalls: ConnectorPlanCall[], cuts: { oneTurn: boolean }): Promise<ConnectorRunResult | undefined> {
       if (stageCalls.length === 0) {
         return undefined;
       }
 
-      const stageRun = await options.runConnector({ calls: stageCalls, runId });
+      const stageRun = await options.runConnector({ calls: stageCalls, runId, stage: stageNumber, cuts });
       attempts += stageRun.attempts;
       costUsd = (costUsd ?? 0) + stageRun.costUsd;
       terminalReason = stageRun.terminalReason;
@@ -269,6 +312,7 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
     try {
       const settings = await options.readSettings();
       const timeZone = settings.workHours.timeZone;
+      const cuts = readHubConnectorCuts(settings);
       const calls = adapters.flatMap(adapter => adapter.planCalls(options.store.readLastFetchedAt(adapter.source), startedAt, timeZone));
       const storedMeetingTitles = options.store
         .listItems({ source: calendarSource, since: startedAt.toISOString(), until: new Date(startedAt.getTime() + meetingTitleLookAheadMilliseconds).toISOString(), limit: meetingTitleLimit })
@@ -277,7 +321,7 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
         itemCounts[adapter.source] = 0;
       }
 
-      const stageOneRun = await runStage(1, calls);
+      const stageOneRun = await runStage(1, calls, cuts);
       const stageOne = stageOneRun === undefined ? undefined : parseStage(calls, stageOneRun, timeZone, settings, storedMeetingTitles);
       if (stageOne !== undefined) {
         failures.push(...stageOne.failures);
@@ -297,7 +341,7 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
             listItems: query => options.store.listItems(query),
             listItemsWithoutDetails: query => options.store.listItemsWithoutDetails(query),
           });
-          const stageTwoRun = await runStage(2, followUpCalls);
+          const stageTwoRun = await runStage(2, followUpCalls, cuts);
           if (stageTwoRun !== undefined) {
             const stageTwo = parseStage(followUpCalls, stageTwoRun, timeZone, settings, storedMeetingTitles);
             for (const missingCall of stageTwo.missingCalls) {
@@ -381,9 +425,30 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
             return !isLeftOut;
           })
           .map(adapter => adapter.source);
+      let dueSources = requestedSources;
+      let flooredSources: FlooredSource[] = [];
+      if (request.trigger === 'manual' && options.manualFloorMinutes !== undefined) {
+        const checkedAt = options.now();
+        flooredSources = requestedSources.flatMap(source => findFlooredSource(source, checkedAt) ?? []);
+        dueSources = requestedSources.filter(source => !flooredSources.some(flooredSource => flooredSource.source === source));
+        if (flooredSources.length > 0) {
+          diagnostics.log('hub_refresh_floored', {
+            trigger: request.trigger,
+            floorMinutes: options.manualFloorMinutes,
+            flooredSources,
+            dueSources,
+            meaning: dueSources.length === 0 ? 'no connector run started; the client reloads from the store' : 'the floored sources are left out; the run covers only the due sources',
+          });
+        }
+
+        if (dueSources.length === 0) {
+          return { isFloored: true, runId: null, isJoined: false, sources: [], flooredSources };
+        }
+      }
+
       if (inFlight !== undefined) {
         diagnostics.log('hub_refresh_joined', { runId: inFlight.runId, trigger: request.trigger, holder: 'this_process' });
-        return { runId: inFlight.runId, isJoined: true, sources: inFlight.sources };
+        return { isFloored: false, flooredSources, runId: inFlight.runId, isJoined: true, sources: inFlight.sources };
       }
 
       const runId = randomUUID();
@@ -391,20 +456,20 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
       const lock = options.store.tryAcquireLock({ runId, pid: options.pid, port: options.port, leaseMilliseconds: options.leaseMilliseconds, now: startedAt });
       if (!lock.isAcquired) {
         const holderSources = options.store.readRun(lock.holderRunId)?.sources ?? [];
-        diagnostics.log('hub_refresh_joined', { runId: lock.holderRunId, trigger: request.trigger, holder: 'other_process', requestedSources, holderSources });
-        return { runId: lock.holderRunId, isJoined: true, sources: holderSources };
+        diagnostics.log('hub_refresh_joined', { runId: lock.holderRunId, trigger: request.trigger, holder: 'other_process', requestedSources: dueSources, holderSources });
+        return { isFloored: false, flooredSources, runId: lock.holderRunId, isJoined: true, sources: holderSources };
       }
 
       try {
-        options.store.startRun({ id: runId, trigger: request.trigger, sources: requestedSources, startedAt: startedAt.toISOString(), attempt: 1 });
+        options.store.startRun({ id: runId, trigger: request.trigger, sources: dueSources, startedAt: startedAt.toISOString(), attempt: 1 });
       } catch (error) {
         options.store.releaseLock(runId);
         throw error;
       }
 
-      diagnostics.log('hub_refresh_started', { runId, trigger: request.trigger, sources: requestedSources });
-      const adapters = options.adapters.filter(adapter => requestedSources.includes(adapter.source));
-      inFlight = { runId, sources: requestedSources };
+      diagnostics.log('hub_refresh_started', { runId, trigger: request.trigger, sources: dueSources });
+      const adapters = options.adapters.filter(adapter => dueSources.includes(adapter.source));
+      inFlight = { runId, sources: dueSources };
       pendingPromise = executeRun(runId, adapters, startedAt)
         .catch(error => {
           diagnostics.warn('hub_refresh_crashed', { runId, errorName: error instanceof Error ? error.name : 'unknown', action: 'the run row may stay running until the next start closes it' });
@@ -413,7 +478,7 @@ export function createHubRefresh(options: HubRefreshOptions): HubRefresh {
           options.store.releaseLock(runId);
           inFlight = undefined;
         });
-      return { runId, isJoined: false, sources: requestedSources };
+      return { isFloored: false, flooredSources, runId, isJoined: false, sources: dueSources };
     },
 
     whenIdle() {

@@ -17,6 +17,8 @@ import { runTool } from './mcpTool.ts';
 import type { McpCallContext } from './mcpTool.ts';
 import { eventKinds, logRunEvent } from './runLog.ts';
 import { isStoryId, listStories } from './stories.ts';
+import { applyStoryRules, createRuleStore } from './storyRules.ts';
+import type { RuleDeps } from './storyRules.ts';
 
 const serverVersion = '0.1.0';
 const startedAt = new Date().toISOString();
@@ -38,7 +40,16 @@ async function readDoneStoryIds(): Promise<Set<string>> {
   return new Set((await listStories()).filter(storyState => storyState.isDone).map(storyState => storyState.id));
 }
 
-export const agentCommsStore = createFileStore({ dataFolder: join(import.meta.dirname, '..', '..', 'data'), port, readDoneStoryIds });
+const dataFolder = join(import.meta.dirname, '..', '..', 'data');
+
+export const agentCommsStore = createFileStore({ dataFolder, port, readDoneStoryIds });
+export const storyRuleStore = createRuleStore({ dataFolder, port, readDoneStoryIds });
+
+const ruleDeps: RuleDeps = {
+  store: agentCommsStore,
+  rules: storyRuleStore,
+  logRunEvent: (storyRef, kind, fields) => logRunEvent(storyRef.folder, storyRef.story, 'aihub', kind, fields).then(() => undefined),
+};
 
 async function readStoryState(story: string) {
   const storyState = (await listStories()).find(candidate => candidate.id === story);
@@ -63,7 +74,12 @@ const agentMcpDeps: AgentMcpDeps = {
   readStatuses: createCachedStatusReader(story => listAgentStatuses(story)),
   readStoryFolder,
   logStoryEvent,
+  applyStoryRules: (storyRef, item) => applyStoryRules(ruleDeps, storyRef, item.id, 'intake'),
 };
+
+export function resolveLiveAgent(story: string, agentId: string): Promise<string> {
+  return resolveRecipient(agentMcpDeps, story, agentId);
+}
 
 export async function withProgressSummaries<TStatus extends { story: string; agentId: string; state: string; summary: string }>(statuses: TStatus[]): Promise<TStatus[]> {
   const summarizedByKey = new Map<string, TStatus>();
@@ -88,6 +104,19 @@ async function readOrchestratorStory(story: string, sessionId: string, action: s
   }
 
   return { story, folder: join(storyState.root, storyState.id) };
+}
+
+async function applyRulesAfterEscalation(storyRef: StoryRef, requestId: string) {
+  try {
+    return await applyStoryRules(ruleDeps, storyRef, requestId, 'escalation');
+  } catch (error) {
+    if (!(error instanceof CommsRefusedError)) {
+      throw error;
+    }
+
+    diagnostics.log('story_rule_skipped', { requestId, story: storyRef.story, step: 'escalation', reason: error.message });
+    return undefined;
+  }
 }
 
 function createMcpServer(context: McpCallContext = {}): McpServer {
@@ -308,7 +337,8 @@ function createMcpServer(context: McpCallContext = {}): McpServer {
         try {
           const answer = await agentCommsStore.decideRequest(storyRef, { requestId, decider: 'orchestrator', outcome, text, stagedPath });
           await logStoryEvent(story, 'access_answer', { itemId: answer.id, requestId, from: answer.from, to: answer.to, outcome, text, stagedPath });
-          return { id: answer.id };
+          const autoDecision = outcome === 'escalated' ? await applyRulesAfterEscalation(storyRef, requestId) : undefined;
+          return { id: answer.id, ...(autoDecision === undefined ? {} : { autoDecision }) };
         } catch (error) {
           if (error instanceof CommsRefusedError) {
             await logRefusal(agentMcpDeps, 'answer_request', story, orchestratorName, error.message);

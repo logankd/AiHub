@@ -5,7 +5,8 @@ import type { Route } from './router.ts';
 const svgNamespace = 'http://www.w3.org/2000/svg';
 const railElement = document.querySelector<HTMLElement>('#rail')!;
 
-const labels: Record<Route, string> = {
+export const railLabels: Record<Route, string> = {
+  needs: 'Needs you',
   today: 'Today',
   meetings: 'Meetings',
   agents: 'Agents',
@@ -15,10 +16,11 @@ const labels: Record<Route, string> = {
   tasks: 'Tasks',
   spend: 'Spend',
   settings: 'Settings',
-  ledger: 'Feature Ledger',
+  ledger: 'Feature ledger',
 };
 
 const iconPaths: Record<Route, string[]> = {
+  needs: ['M6 17V11a6 6 0 0 1 12 0v6', 'M4 17h16', 'M10 20h4'],
   today: ['M12 3v2', 'M12 19v2', 'M3 12h2', 'M19 12h2', 'M7 12a5 5 0 1 0 10 0a5 5 0 1 0 -10 0'],
   meetings: ['M4 6h16v14H4z', 'M4 10h16', 'M8 3v4', 'M16 3v4'],
   agents: ['M5 8h14v10H5z', 'M12 4v4', 'M9 13h.01', 'M15 13h.01'],
@@ -58,7 +60,7 @@ export function renderRail(): void {
     linkElement.dataset.route = route;
     const badgeElement = createElement('span', 'rail-badge');
     badgeElement.hidden = true;
-    linkElement.append(createIcon(route), createElement('span', 'rail-label', labels[route]), badgeElement);
+    linkElement.append(createIcon(route), createElement('span', 'rail-label', railLabels[route]), badgeElement);
     return linkElement;
   }));
 }

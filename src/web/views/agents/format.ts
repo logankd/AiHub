@@ -1,6 +1,7 @@
-import { listPanelRequests } from '../../comms.ts';
 import { createElement } from '../../shared/dom.ts';
 import type { AgentSummary, HostedChatRow, SessionSummary, SessionView, StoryState, StoryStatus, TokenTotals, TranscriptView } from '../../shared/types.ts';
+import { type FoldGroup, foldTranscriptEntries, readToolName } from './fold.ts';
+import { listPanelRequests } from './rowState.ts';
 import { agentsState, placeholderClass } from './state.ts';
 
 const agentHueSteps = 12;
@@ -22,14 +23,86 @@ const activityByTool: Record<string, string> = {
   ToolSearch: 'Loading tools',
 };
 
-export function createEntryElements(transcript: TranscriptView, entryCount: number): HTMLElement[] {
+const openFoldKeys = new Set<string>();
+const maxFoldSummaryLength = 80;
+
+type TranscriptEntry = TranscriptView['entries'][number];
+
+function bindOpenKey(detailsElement: HTMLDetailsElement, openKey: string): void {
+  detailsElement.open = openFoldKeys.has(openKey);
+  detailsElement.addEventListener('toggle', () => {
+    if (detailsElement.open) {
+      openFoldKeys.add(openKey);
+    } else {
+      openFoldKeys.delete(openKey);
+    }
+  });
+}
+
+function formatToolJson(rawJson: string): string {
+  try {
+    return JSON.stringify(JSON.parse(rawJson), null, 2);
+  } catch {
+    return rawJson;
+  }
+}
+
+function createSingleEntryElement(entry: TranscriptEntry, openKey: string): HTMLElement {
+  const className = `entry is-${entry.role} is-${entry.kind}`;
+  const separatorIndex = entry.text.indexOf(' ');
+  if (entry.kind !== 'tool_use' || separatorIndex < 0) {
+    return createElement('div', className, entry.text);
+  }
+
+  const entryElement = createElement('div', className);
+  const detailsElement = createElement('details', 'entry-details') as HTMLDetailsElement;
+  detailsElement.append(
+    createElement('summary', 'entry-tool-name', readToolName(entry.text)),
+    createElement('pre', 'entry-json', formatToolJson(entry.text.slice(separatorIndex + 1))),
+  );
+  bindOpenKey(detailsElement, openKey);
+  entryElement.append(detailsElement);
+  return entryElement;
+}
+
+function describeFoldSummary(group: FoldGroup<TranscriptEntry>): string {
+  const label = group.first.kind === 'tool_use' ? readToolName(group.first.text) : group.first.text.slice(0, maxFoldSummaryLength);
+  return `${label} ×${group.count}`;
+}
+
+function createGroupElement(group: FoldGroup<TranscriptEntry>, scopeKey: string, firstIndex: number): HTMLElement {
+  if (group.count === 1) {
+    return createSingleEntryElement(group.first, `${scopeKey}|tool|${firstIndex}`);
+  }
+
+  const detailsElement = createElement('details', `entry entry-group is-${group.first.role} is-${group.first.kind}`) as HTMLDetailsElement;
+  detailsElement.append(createElement('summary', 'entry-group-summary', describeFoldSummary(group)));
+  group.items.forEach((item, itemIndex) => {
+    detailsElement.append(createSingleEntryElement(item, `${scopeKey}|tool|${firstIndex + itemIndex}`));
+  });
+
+  bindOpenKey(detailsElement, `${scopeKey}|group|${firstIndex}`);
+  return detailsElement;
+}
+
+export function createEntryElements(transcript: TranscriptView, entryCount: number, scopeKey: string): HTMLElement[] {
   if (transcript.entries.length === 0 && transcript.isTailTooLarge) {
     return [createElement('div', placeholderClass, 'latest entry too large to show')];
   }
 
-  return transcript.entries
-    .slice(-entryCount)
-    .map(entry => createElement('div', `entry is-${entry.role} is-${entry.kind}`, entry.text));
+  const visibleEntries = transcript.entries.slice(-entryCount);
+  const groups = foldTranscriptEntries(visibleEntries);
+  const largestGroup = Math.max(0, ...groups.map(group => group.count));
+  if (largestGroup > 1) {
+    console.debug('AiHub timeline: folded', { view: 'agents', entryCount: visibleEntries.length, groupCount: groups.length, largestGroup });
+  }
+
+  let nextIndex = 0;
+  return groups.map(group => {
+    const groupElement = createGroupElement(group, scopeKey, nextIndex);
+    nextIndex += group.items.length;
+    return groupElement;
+  });
 }
 
 export function describeChatStatus(session: SessionView | undefined, story: StoryState | undefined, chat: HostedChatRow | undefined, lostChats: HostedChatRow[]): StoryStatus | undefined {

@@ -13,7 +13,7 @@ import { WebSocketServer } from 'ws';
 import { answerRun } from './answerRun.ts';
 import { agySource, agyTranscriptPath, isConversationId, lookUpAgyExecutable, readConversationTranscript } from './sources/agySource.ts';
 import { claudeExecutablePath, claudeSource, findTranscriptPath, isPidAlive, listSessionsShared, resolveClaudeExecutable, sessionIdPattern } from './sources/claudeSource.ts';
-import { CommsRefusedError, mapProgressByRowId, orchestratorName, panelName } from './agentComms.ts';
+import { mapProgressByRowId, orchestratorName } from './agentComms.ts';
 import type { CommsItem, StoryRef } from './agentComms.ts';
 import { checkLiveness, registerAgent } from './agentIdentity.ts';
 import { assertRealPathUnder } from './agentProfiles.ts';
@@ -22,16 +22,21 @@ import type { AgentRecord, AgentStatus } from './agents.ts';
 import { calendarAdapter } from './calendarAdapter.ts';
 import * as config from './config.ts';
 import { connectorMaximumAttempts, connectorRun, connectorTimeoutMilliseconds, sweepStaleConnectorFolders } from './connectorRun.ts';
+import { readClientLastSeenAt, registerEventRoutes, startLiveEvents } from './events.ts';
 import { createGmailAdapter } from './gmailAdapter.ts';
-import { createHubRefresh } from './hubRefresh.ts';
+import { createHubRefresh, defaultManualFloorMinutes } from './hubRefresh.ts';
 import { meetingHistoryAdapter } from './meetingHistoryAdapter.ts';
 import { baseSlackCallCount, createSlackAdapter, pickSlackWindow } from './slackAdapter.ts';
 import { connectorStartDelayMilliseconds, killLiveHeadlessChildren } from './headlessRun.ts';
+import { registerDayPlanRoutes } from './dayPlanRoutes.ts';
 import { registerHubActionRoutes } from './hubActionRoutes.ts';
 import { createHubLaunchers } from './hubLaunch.ts';
 import { registerHubRoutes } from './hubRoutes.ts';
 import { startHubScheduler } from './hubScheduler.ts';
 import { registerLedgerRoutes } from './ledgerRoutes.ts';
+import { createNeedsStore } from './needsStore.ts';
+import { buildNeedsResponse, registerNeedsRoutes } from './needsRoutes.ts';
+import { createRequestAnswerHandler } from './requestAnswer.ts';
 import { calendarSource, openHubStore } from './hubStore.ts';
 import type { HubStore } from './hubStore.ts';
 import * as hostedChats from './hostedChats.ts';
@@ -452,12 +457,13 @@ if (hubStoreHolder.store !== undefined) {
   diagnostics.log('hub_summary_mode', { isHubSummaryOff, isStubbed: fakeClaudePath !== undefined, fakeSummaryFixturePath: fakeSummaryFixturePath ?? null, source: gmailAdapter.source });
   const listStoryIds = async () => (await stories.listStories()).map(story => story.id);
   hubRefresh = createHubRefresh({
+    manualFloorMinutes: defaultManualFloorMinutes,
     listStoryIds,
     store: hubStoreHolder.store,
     adapters: [calendarAdapter, meetingHistoryAdapter, gmailAdapter, slackAdapter],
-    runConnector: ({ calls, runId }) => {
+    runConnector: async ({ calls, runId, stage, cuts }) => {
       if (fakeClaudePath !== undefined) {
-        return connectorRun({ calls, runId, executable: process.execPath, executableArgs: [fakeClaudePath] });
+        return connectorRun({ calls, runId, stage, cuts, executable: process.execPath, executableArgs: [fakeClaudePath] });
       }
 
       let executable: string;
@@ -467,7 +473,7 @@ if (hubStoreHolder.store !== undefined) {
         throw new Error('claude_not_resolved');
       }
 
-      return connectorRun({ calls, runId, executable });
+      return connectorRun({ calls, runId, stage, cuts, executable });
     },
     readSettings: readHubSettingsNow,
     port,
@@ -520,6 +526,30 @@ const hubChatsFolder = join(repoFolder, 'data', 'hub-chats');
 const hubLaunchers = createHubLaunchers({ fakeLaunchPath: process.env.AIHUB_HUB_FAKE_LAUNCH });
 registerHubActionRoutes(app, { storeHolder: hubStoreHolder, chatsFolder: hubChatsFolder, launchers: hubLaunchers, readStoryRoot: async () => (await config.readConfig()).config.storyRoots[0], readSettings: readHubSettingsNow });
 registerLedgerRoutes(app, { readConfig: async () => (await config.readConfig()).config });
+registerNeedsRoutes(app, {
+  listStories: () => stories.listStories(),
+  listRequests: storyRef => mcp.agentCommsStore.listRequests(storyRef),
+  listAgents: story => mcp.agentCommsStore.listAgents(story),
+  peekOrchestratorUnread: storyRef => mcp.agentCommsStore.peekUnread(storyRef, orchestratorName),
+  readOpenEvents: async () => {
+    await notifier.runPassIfStale(mcp.agentCommsStore);
+    return notifier.listOpenEventsNow();
+  },
+  listNotifications: () => notifier.listNotifications(),
+  listChats: () => hostedChats.listChats(),
+  listRecords,
+  listLiveSessionIds: async () => new Set((await listSessionsShared()).map(session => session.sessionId)),
+  readSettings: readHubSettingsNow,
+  hubStore: () => hubStoreHolder.store,
+  needsStore: createNeedsStore({ dataFolder: join(repoFolder, 'data'), port }),
+}, {
+  readItems: storyRef => mcp.agentCommsStore.readItems(storyRef),
+  appendMessage: (storyRef, newItem) => mcp.agentCommsStore.appendItem(storyRef, newItem),
+  resolveAsker: (story, agentId) => mcp.resolveLiveAgent(story, agentId),
+  logRunEvent: async (storyRef, kind, fields) => {
+    await logRunEvent(storyRef.folder, storyRef.story, 'aihub', kind, fields);
+  },
+});
 
 app.get('/api/agents', async (request, response) => {
   const storyId = request.query.story;
@@ -833,52 +863,14 @@ app.get('/api/stories/:story/messages', async (request, response) => {
   response.json({ items: await mcp.agentCommsStore.readItems(storyRef), requests: await mcp.agentCommsStore.listRequests(storyRef), progressByAgentId });
 });
 
-app.post('/api/stories/:story/requests/:id/answer', async (request, response) => {
-  if (!stories.isStoryId(request.params.story)) {
-    response.status(400).json({ error: storyIdError });
-    return;
-  }
-
-  const story = (await stories.listStories()).find(candidate => candidate.id === request.params.story);
-  if (story === undefined) {
-    response.status(404).json({ error: missingStoryError });
-    return;
-  }
-
-  diagnostics.log('request_answer_received', { story: story.id, requestId: request.params.id, body: request.body });
-  const { decision, reason } = request.body ?? {};
-  if ((decision !== 'approve' && decision !== 'refuse') || (reason !== undefined && typeof reason !== 'string')) {
-    response.status(400).json({ error: "Body must be { decision: 'approve' | 'refuse', reason?: string }" });
-    return;
-  }
-
-  const storyRef = { story: story.id, folder: join(story.root, story.id) };
-  if (!(await mcp.agentCommsStore.listRequests(storyRef)).some(candidate => candidate.requestId === request.params.id)) {
-    response.status(404).json({ error: `Story "${story.id}" has no access request "${request.params.id}"` });
-    return;
-  }
-
-  try {
-    const outcome = decision === 'approve' ? 'approved' : 'refused';
-    const answer = await mcp.agentCommsStore.decideRequest(storyRef, { requestId: request.params.id, decider: 'panel', outcome, text: reason ?? '' });
-    try {
-      await logRunEvent(storyRef.folder, story.id, 'aihub', 'access_answer', { itemId: answer.id, requestId: request.params.id, from: panelName, to: answer.to, outcome, text: reason ?? '' });
-    } catch (logError) {
-      diagnostics.warn('access_answer_log_failed', { story: story.id, requestId: request.params.id, itemId: answer.id, reason: String(logError), action: 'the answer is stored; the run log has no access_answer event, and the log error is in the response' });
-      response.json({ id: answer.id, logError: String(logError) });
-      return;
-    }
-
-    response.json({ id: answer.id });
-  } catch (error) {
-    if (error instanceof CommsRefusedError) {
-      response.status(409).json({ error: error.message });
-      return;
-    }
-
-    throw error;
-  }
-});
+app.post('/api/stories/:story/requests/:id/answer', createRequestAnswerHandler({
+  listStories: () => stories.listStories(),
+  store: mcp.agentCommsStore,
+  rules: mcp.storyRuleStore,
+  logRunEvent: async (storyRef, kind, fields) => {
+    await logRunEvent(storyRef.folder, storyRef.story, 'aihub', kind, fields);
+  },
+}));
 
 app.get('/api/stories/:story/runs', async (request, response) => {
   if (!stories.isStoryId(request.params.story)) {
@@ -912,6 +904,10 @@ registerSpendRoutes(app, {
 });
 
 app.get('/api/sessions', async (_request, response) => {
+  response.json(await buildSessionsResponse());
+});
+
+async function buildSessionsResponse() {
   const sessionLists = await Promise.all(sources.map(source => (source === claudeSource ? listSessionsShared() : source.listSessions())));
   const allSessions = sessionLists.flat();
   const storyList = await stories.listStories();
@@ -1013,8 +1009,8 @@ app.get('/api/sessions', async (_request, response) => {
   const runs: RunCard[] = [...(await mcp.withProgressSummaries(recentRuns)), ...olderRuns]
     .sort((leftRun, rightRun) => Date.parse(rightRun.startedAt) - Date.parse(leftRun.startedAt));
 
-  response.json({ sessions: sessionViews, runs, headless: headlessSessions });
-});
+  return { sessions: sessionViews, runs, headless: headlessSessions };
+}
 
 function readResolveQuery(query: express.Request['query']): ResolveQuery | string {
   const given = (['story', 'name', 'id'] as const).filter(kind => typeof query[kind] === 'string' && query[kind] !== '');
@@ -1262,6 +1258,8 @@ const todaySummaryDeps: TodaySummaryDeps = {
   readAgentCost: async (agentId, event, prices) => await readAgentCost(agentId, event, prices),
 };
 
+registerDayPlanRoutes(app, { storeHolder: hubStoreHolder, readSettings: readHubSettingsNow, readTodaySummary: () => buildTodaySummary(todaySummaryDeps, new Date()) });
+
 app.get('/api/today', async (_request, response) => {
   response.json(await buildTodaySummary(todaySummaryDeps, new Date()));
 });
@@ -1274,6 +1272,33 @@ app.get('/api/today/counts', async (_request, response) => {
 app.get('/api/hosted-chats', async (_request, response) => {
   response.json({ chats: await hostedChats.listChats() });
 });
+
+startLiveEvents({
+  startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(),
+  readTopics: {
+    stories: () => stories.listStories(),
+    notifications: async () => {
+      await notifier.runPassIfStale(mcp.agentCommsStore);
+      return { notifications: notifier.listNotifications() };
+    },
+    sessions: () => buildSessionsResponse(),
+    chats: async () => ({ chats: await hostedChats.listChats() }),
+    focus: async () => terminals.readFocusRequest(),
+    counts: async () => {
+      await notifier.runPassIfStale(mcp.agentCommsStore);
+      const openGates = notifier.listOpenEventsNow().filter(event => event.kind === 'gate' || event.kind === 'request').length;
+      const store = hubStoreHolder.store;
+      const newAsks = store === undefined || !(await readHubSettingsNow()).isEnabled ? [] : store.countNewAsks();
+      return { openGates, newAsks };
+    },
+    hub: async () => hubStoreHolder.store?.readChangeStamp() ?? null,
+    needs: async () => {
+      const { generatedAt: _generatedAt, ...stableNeeds } = await buildNeedsResponse();
+      return stableNeeds;
+    },
+  },
+});
+registerEventRoutes(app);
 
 app.post('/api/hosted-chats/:sessionId/resume', async (request, response) => {
   const sessionId = request.params.sessionId;
@@ -1491,7 +1516,7 @@ const webClientReady = registerWebClient(app, { mode: webMode, webRoot: join(imp
 void lookUpAgyExecutable('startup');
 await Promise.all([hostedChats.loadChats(), resolveClaudeExecutable('startup')]);
 if (hubStoreHolder.store !== undefined && hubRefresh !== undefined) {
-  startHubScheduler({ port, store: hubStoreHolder.store, hubRefresh, readSettings: readHubSettingsNow });
+  startHubScheduler({ port, store: hubStoreHolder.store, hubRefresh, readSettings: readHubSettingsNow, readClientLastSeenAt });
 }
 
 httpServer.listen(port, '127.0.0.1', () => {

@@ -13,6 +13,8 @@
    literal values until a change touches them. */
 @layer reset, tokens, base, vendor, components, views;
 @import '@xterm/xterm/css/xterm.css' layer(vendor);
+@import './polish.css';
+@import './u1-attention-core.css' layer(views);
 
 /* Reset: element defaults. */
 @layer reset {

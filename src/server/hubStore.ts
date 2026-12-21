@@ -251,6 +251,7 @@ export interface HubStore {
   patchItem(source: string, externalId: string, patch: PatchItemInput): HubItemRow | undefined;
   patchThread(source: string, threadId: string, patch: { state: string; snoozeUntil: string | null }, untilTime: string): number;
   countNewAsks(): { source: string; count: number }[];
+  readChangeStamp(): number;
   wakeSnoozedItems(now: Date): number;
   readLastFetchedAt(source: string): Date | undefined;
   countInsertedEligible(query: { source: string; seenAt: string }): number;
@@ -340,6 +341,7 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
   const patchItemStatement = database.prepare('UPDATE items SET state = ?, snooze_until = ?, kind_override = ? WHERE source = ? AND external_id = ?');
   const patchThreadStatement = database.prepare("UPDATE items SET state = ?, snooze_until = ? WHERE source = ? AND thread_id = ? AND time <= ? AND (? = 0 OR state <> 'done')");
   const countNewAsksStatement = database.prepare("SELECT source, COUNT(*) AS ask_count FROM items WHERE state = 'new' AND COALESCE(kind_override, kind) = 'ask' GROUP BY source ORDER BY source");
+  const readChangeStampStatement = database.prepare('SELECT total_changes() AS changes');
   const wakeSnoozedStatement = database.prepare("UPDATE items SET state = 'new', snooze_until = NULL WHERE state = 'snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?");
   const readLastFetchedAtStatement = database.prepare('SELECT MAX(fetched_at) AS last_fetched_at FROM items WHERE source = ?');
   const eligibleKindsSql = "COALESCE(kind_override, kind) IN ('ask', 'meeting', 'fyi')";
@@ -620,6 +622,11 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
     countNewAsks() {
       const rows = countNewAsksStatement.all() as { source: string; ask_count: number }[];
       return rows.map(row => ({ source: row.source, count: row.ask_count }));
+    },
+
+    readChangeStamp() {
+      const row = readChangeStampStatement.get() as { changes: number | bigint };
+      return Number(row.changes);
     },
 
     wakeSnoozedItems(now) {

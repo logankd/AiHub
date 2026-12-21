@@ -2,12 +2,13 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 // xterm's own CSS is imported by styles.css into the "vendor" cascade layer, so it sits under the app's components and views.
 
-const terminalTheme = {
+const fallbackTheme = {
   background: '#161a22',
   foreground: '#e4e7ee',
   cursor: '#7d9bff',
   selectionBackground: '#2e3a5f',
 };
+const openTerminals = new Set<Terminal>();
 const terminalFontFamily = "'JetBrains Mono', Consolas, monospace";
 const terminalFontSize = 13;
 // xterm measures the cell width once, from the font that is loaded at that moment. If the web font arrives
@@ -34,6 +35,29 @@ const fontReady: Promise<string> = Promise.race([
   new Promise<string>(resolve => setTimeout(() => resolve('timed out'), fontWaitMilliseconds)),
 ]).catch(error => `failed: ${error}`);
 
+function readTerminalTheme(): typeof fallbackTheme {
+  const styles = getComputedStyle(document.documentElement);
+  const readToken = (name: string, fallback: string) => styles.getPropertyValue(name).trim() || fallback;
+  return {
+    background: readToken('--terminal-bg', fallbackTheme.background),
+    foreground: readToken('--terminal-fg', fallbackTheme.foreground),
+    cursor: readToken('--terminal-cursor', fallbackTheme.cursor),
+    selectionBackground: readToken('--terminal-selection', fallbackTheme.selectionBackground),
+  };
+}
+
+function applyThemeToOpenTerminals(reason: string): void {
+  const theme = readTerminalTheme();
+  for (const liveTerminal of openTerminals) {
+    liveTerminal.options.theme = theme;
+  }
+
+  console.debug('AiHub terminal: theme applied', { reason, background: theme.background, foreground: theme.foreground, terminalCount: openTerminals.size });
+}
+
+window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => applyThemeToOpenTerminals('os color scheme changed'));
+new MutationObserver(() => applyThemeToOpenTerminals('data-theme changed')).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+
 function copySelection(terminal: Terminal): void {
   const selectedText = terminal.getSelection();
   navigator.clipboard.writeText(selectedText)
@@ -47,8 +71,9 @@ export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: 
     fontSize: terminalFontSize,
     lineHeight: 1.2,
     scrollback: terminalScrollback,
-    theme: terminalTheme,
+    theme: readTerminalTheme(),
   });
+  openTerminals.add(terminal);
   const fitAddon = new FitAddon();
   terminal.loadAddon(fitAddon);
 
@@ -129,6 +154,16 @@ export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: 
     const isKeyDown = keyboardEvent.type === 'keydown';
     const key = keyboardEvent.key.toLowerCase();
 
+    if (keyboardEvent.ctrlKey && keyboardEvent.shiftKey && !keyboardEvent.altKey && keyboardEvent.code === 'KeyK') {
+      if (isKeyDown) {
+        keyboardEvent.preventDefault();
+        console.debug('AiHub terminal: palette chord', { pid });
+        void import('./palette.ts').then(module => module.openPalette()).catch(error => console.warn('AiHub terminal: palette failed to load', error));
+      }
+
+      return false;
+    }
+
     // Ctrl+C copies when text is selected; with no selection it stays an interrupt.
     const isCopyShortcut = keyboardEvent.ctrlKey && !keyboardEvent.altKey && key === 'c';
     if (isCopyShortcut && terminal.hasSelection()) {
@@ -194,6 +229,7 @@ export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: 
     resizeObserver.disconnect();
     window.removeEventListener('focus', onFocus);
     socket.close();
+    openTerminals.delete(terminal);
     terminal.dispose();
   };
 }

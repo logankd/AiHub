@@ -1,5 +1,7 @@
 import type { CommsItem, ProgressRecord, RequestView } from '../server/agentComms.ts';
 import { showAlert } from './shared/dialog.ts';
+import { listPanelRequests } from './views/agents/rowState.ts';
+import { agentsState } from './views/agents/state.ts';
 
 export interface CommsData {
   items: CommsItem[];
@@ -29,14 +31,6 @@ export async function fetchComms(storyId: string): Promise<CommsData | undefined
   }
 }
 
-export function listPanelRequests(data: CommsData | undefined): RequestView[] {
-  if (data === undefined) {
-    return [];
-  }
-
-  return data.requests.filter(request => (request.requestKind === 'other' && request.status === 'pending') || request.status === 'escalated');
-}
-
 export function describeCommsSignature(data: CommsData | undefined): string {
   if (data === undefined) {
     return '';
@@ -60,11 +54,29 @@ export function createProgressElement(data: CommsData | undefined, agentId: stri
   return progressText === undefined ? undefined : createCommsElement('div', 'agent-progress', `Progress: ${progressText}`);
 }
 
-async function answerRequest(storyId: string, requestId: string, decision: 'approve' | 'refuse', reason: string): Promise<boolean> {
+export interface AnswerExtras {
+  scope?: 'once' | 'story';
+  option?: number;
+}
+
+export async function answerRequest(storyId: string, requestId: string, decision: 'approve' | 'refuse', reason: string, extras: AnswerExtras = {}): Promise<boolean> {
+  const answerBody: Record<string, unknown> = { decision };
+  if (reason !== '') {
+    answerBody.reason = reason;
+  }
+
+  if (extras.scope !== undefined) {
+    answerBody.scope = extras.scope;
+  }
+
+  if (extras.option !== undefined) {
+    answerBody.option = extras.option;
+  }
+
   const response = await fetch(`/api/stories/${encodeURIComponent(storyId)}/requests/${encodeURIComponent(requestId)}/answer`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(reason === '' ? { decision } : { decision, reason }),
+    body: JSON.stringify(answerBody),
   });
   if (response.ok) {
     return true;
@@ -77,7 +89,11 @@ async function answerRequest(storyId: string, requestId: string, decision: 'appr
 
 export function createRequestCardElements(storyId: string, data: CommsData | undefined, onAnswered: () => void): HTMLElement[] {
   return listPanelRequests(data).map(request => {
-    const cardElement = createCommsElement('div', 'request-card');
+    const cardId = `request:${request.requestId}`;
+    const cardElement = createCommsElement('div', cardId === agentsState.cursorCardId ? 'request-card is-cursor' : 'request-card');
+    cardElement.dataset.cardId = cardId;
+    cardElement.dataset.requestId = request.requestId;
+    cardElement.dataset.storyId = storyId;
     const headerElement = createCommsElement('div', 'request-header');
     headerElement.append(
       createCommsElement('span', 'request-title', request.status === 'escalated' ? 'Escalated access request' : 'Access request'),

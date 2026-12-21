@@ -1,9 +1,11 @@
 import { readErrorMessage } from '../shared/api.ts';
 import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
+import { createSkeleton, createSkeletonClock } from '../shared/skeleton.ts';
 import { listMergedTasks, patchTask, postTask } from '../shared/hubApi.ts';
 import type { MergedTask } from '../shared/hubApi.ts';
 import { askForSnoozeTime } from '../shared/snooze.ts';
+import { peekSubject } from '../shared/triage.ts';
 import type { View } from '../shared/types.ts';
 import { createPollLoop } from '../shell/poller.ts';
 import { moveCursor } from './inbox/rows.ts';
@@ -24,12 +26,14 @@ let activeState: TaskStateChip = 'open';
 let activeSource: TaskSourceChip | undefined;
 let loadCounter = 0;
 let isAdding = false;
+const skeletonClock = createSkeletonClock('tasks');
 
 function showEmpty(text: string): void {
   snapshotKey = undefined;
   allTasks = [];
   visibleTasks = [];
   contentElement?.replaceChildren(createEmptyState({ title: 'Tasks', text }));
+  skeletonClock.clear();
 }
 
 async function updateTask(task: MergedTask, body: object): Promise<void> {
@@ -106,6 +110,7 @@ function render(): void {
   }
 
   contentElement.replaceChildren(listElement);
+  skeletonClock.clear();
 }
 
 async function load(): Promise<void> {
@@ -131,7 +136,7 @@ async function load(): Promise<void> {
   render();
 }
 
-const pollLoop = createPollLoop(load, pollIntervalMilliseconds);
+const pollLoop = createPollLoop(load, pollIntervalMilliseconds, ['hub']);
 
 function findSelectedTask(): MergedTask | undefined {
   return visibleTasks.find(task => task.id === selectedId);
@@ -155,9 +160,11 @@ export const tasksView: View = {
       },
     });
     contentElement = createElement('div', 'inbox-content');
+    contentElement.append(createSkeleton(5, 'tasks'));
     sectionElement.append(toolbar.element, contentElement, createElement('div', 'view-mount'));
   },
   show() {
+    skeletonClock.start();
     pollLoop.start();
   },
   hide() {
@@ -189,7 +196,13 @@ export const tasksView: View = {
 
       window.open(taskLink.href, '_blank', 'noopener,noreferrer');
     },
-    archive() {
+    peek() {
+      const task = findSelectedTask();
+      if (task !== undefined) {
+        peekSubject({ kind: 'task', title: task.sourceLabel, text: task.text, onDone: () => void pollLoop.runNow() });
+      }
+    },
+    done() {
       const task = findSelectedTask();
       if (task !== undefined && !task.isReadOnly && task.state !== 'done') {
         void updateTask(task, { state: 'done' });

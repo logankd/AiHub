@@ -2,14 +2,19 @@ import { fetchJson, fetchJsonIfAvailable } from '../shared/api.ts';
 import { appState, onChange } from '../shared/appState.ts';
 import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
+import { createSkeleton, createSkeletonClock } from '../shared/skeleton.ts';
 import type { ConfigView, CostSummary, HostedChatRow, RunEvent, StoryRuns, StoryState, TokenTotals, View } from '../shared/types.ts';
 import { createPollLoop } from '../shell/poller.ts';
 import { navigate } from '../shell/router.ts';
 import { describeChatStatus } from './agents/format.ts';
+import { foldRunEvents } from './agents/fold.ts';
 import { createLostChatButtons } from './agents/lostChats.ts';
 import { storyFieldClass, storyNameClass } from './agents/state.ts';
+import { createStepper } from './agents/stepper.ts';
+import { getStoryCostUsd } from './agents/storyCosts.ts';
 
 const pollIntervalMilliseconds = 3000;
+const openTimelineKeys = new Set<string>();
 
 const hideDoneInputElement = document.querySelector<HTMLInputElement>('#hide-done')!;
 const storiesListElement = document.querySelector<HTMLElement>('#stories-list')!;
@@ -21,6 +26,8 @@ let storyRoots: string[] = [];
 let timelineStoryId: string | undefined;
 let cursorStoryId: string | undefined;
 let timelineRuns: StoryRuns | undefined;
+let skeletonElement: HTMLElement | undefined;
+const skeletonClock = createSkeletonClock('stories');
 
 function listLostChats(): HostedChatRow[] {
   return appState.hostedChats.filter(chat => chat.state === 'lost' && chat.sessionId !== undefined);
@@ -57,8 +64,41 @@ function createCostElement(cost: CostSummary): HTMLElement {
   return costElement;
 }
 
+function bindOpenKey(detailsElement: HTMLDetailsElement, openKey: string): void {
+  detailsElement.open = openTimelineKeys.has(openKey);
+  detailsElement.addEventListener('toggle', () => {
+    if (detailsElement.open) {
+      openTimelineKeys.add(openKey);
+    } else {
+      openTimelineKeys.delete(openKey);
+    }
+  });
+}
+
+function createEventElement(runId: string, event: RunEvent, eventIndex: number): HTMLElement {
+  const eventElement = createElement('div', 'run-event');
+  eventElement.append(
+    createElement('span', 'run-time', event.ts.slice(11, 19)),
+    createElement('span', 'run-kind', event.kind),
+    createElement('span', 'run-source', event.source),
+    createElement('span', 'run-text', event.text ?? ''),
+  );
+  const { ts, runId: eventRunId, story, sessionId, source, kind, text, ...detailFields } = event as RunEvent & Record<string, unknown>;
+  if (Object.keys(detailFields).length > 0) {
+    const detailsElement = createElement('details', 'run-details') as HTMLDetailsElement;
+    detailsElement.append(createElement('summary', 'run-summary', 'details'), createElement('pre', 'run-json', JSON.stringify(detailFields, null, 2)));
+    bindOpenKey(detailsElement, `event|${runId}|${eventIndex}`);
+    eventElement.append(detailsElement);
+  }
+
+  return eventElement;
+}
+
 function createTimelineElement(storyRuns: StoryRuns): HTMLElement {
   const timelineElement = createElement('div', 'story-timeline');
+  let entryCount = 0;
+  let groupCount = 0;
+  let largestGroup = 0;
   if (storyRuns.cost !== undefined) {
     timelineElement.append(createCostElement(storyRuns.cost));
   }
@@ -70,25 +110,34 @@ function createTimelineElement(storyRuns: StoryRuns): HTMLElement {
   for (const run of [...storyRuns.runs].reverse()) {
     const runElement = createElement('div', 'run');
     runElement.append(createElement('strong', 'run-id', `run ${run.runId}`));
-    for (const event of run.events) {
-      const eventElement = createElement('div', 'run-event');
-      eventElement.append(
-        createElement('span', 'run-time', event.ts.slice(11, 19)),
-        createElement('span', 'run-kind', event.kind),
-        createElement('span', 'run-source', event.source),
-        createElement('span', 'run-text', event.text ?? ''),
-      );
-      const { ts, runId, story, sessionId, source, kind, text, ...detailFields } = event as RunEvent & Record<string, unknown>;
-      if (Object.keys(detailFields).length > 0) {
-        const detailsElement = createElement('details', 'run-details');
-        detailsElement.append(createElement('summary', 'run-summary', 'details'), createElement('pre', 'run-json', JSON.stringify(detailFields, null, 2)));
-        eventElement.append(detailsElement);
+    const groups = foldRunEvents(run.events);
+    entryCount += run.events.length;
+    groupCount += groups.length;
+    largestGroup = Math.max(largestGroup, ...groups.map(group => group.count));
+    let nextEventIndex = 0;
+    for (const group of groups) {
+      const firstEventIndex = nextEventIndex;
+      nextEventIndex += group.count;
+      if (group.count === 1) {
+        runElement.append(createEventElement(run.runId, group.first, firstEventIndex));
+        continue;
       }
 
-      runElement.append(eventElement);
+      const groupElement = createElement('details', 'run-group') as HTMLDetailsElement;
+      groupElement.append(createElement('summary', 'run-group-summary', `${group.first.kind} ${group.first.source} ×${group.count}`));
+      group.items.forEach((event, eventOffset) => {
+        groupElement.append(createEventElement(run.runId, event, firstEventIndex + eventOffset));
+      });
+
+      bindOpenKey(groupElement, `group|${run.runId}|${firstEventIndex}`);
+      runElement.append(groupElement);
     }
 
     timelineElement.append(runElement);
+  }
+
+  if (largestGroup > 1) {
+    console.debug('AiHub timeline: folded', { view: 'stories', entryCount, groupCount, largestGroup });
   }
 
   return timelineElement;
@@ -144,7 +193,8 @@ const storiesListKeys = {
 function renderStoriesList(): void {
   const lostChats = listLostChats();
   const visibleStories = listVisibleStories();
-  const signature = JSON.stringify([hideDoneInputElement.checked, visibleStories, timelineStoryId, timelineRuns, lostChats, cursorStoryId, stories.length, storyRoots]);
+  const storyCosts = visibleStories.map(story => getStoryCostUsd(story.id));
+  const signature = JSON.stringify([hideDoneInputElement.checked, visibleStories, timelineStoryId, timelineRuns, lostChats, cursorStoryId, stories.length, storyRoots, storyCosts]);
   if (signature === storiesListSignature) {
     return;
   }
@@ -157,16 +207,22 @@ function renderStoriesList(): void {
     storiesListElement.append(createEmptyState({ title: 'Stories', text: 'All stories are done: untick hide done to see them' }));
   }
 
-  for (const story of visibleStories) {
+  visibleStories.forEach((story, storyIndex) => {
     const rowClasses = ['story-row', story.isDone ? 'is-done' : '', story.id === cursorStoryId ? 'is-cursor' : ''];
     const rowElement = createElement('div', rowClasses.filter(className => className !== '').join(' '));
-    rowElement.append(
-      createElement('strong', storyNameClass, story.id),
-      createElement('span', storyFieldClass, `phase: ${story.phase}`),
-      createElement('span', storyFieldClass, `slice: ${story.slice}`),
-      createElement('span', storyFieldClass, `gate: ${story.gate}`),
-      createElement('span', storyFieldClass, `next: ${story.next}`),
-    );
+    const stepperElement = createStepper(story, storyCosts[storyIndex]);
+    rowElement.append(createElement('strong', storyNameClass, story.id));
+    if (stepperElement === undefined) {
+      rowElement.append(
+        createElement('span', storyFieldClass, `phase: ${story.phase}`),
+        createElement('span', storyFieldClass, `slice: ${story.slice}`),
+        createElement('span', storyFieldClass, `gate: ${story.gate}`),
+      );
+    } else {
+      rowElement.append(stepperElement, createElement('span', storyFieldClass, `slice ${story.slice}`));
+    }
+
+    rowElement.append(createElement('span', storyFieldClass, `next: ${story.next}`));
     if (story.unparsedLines.length > 0) {
       rowElement.append(createElement('span', 'story-status', `unparsed state.md lines: ${story.unparsedLines.join(' | ')}`));
     }
@@ -183,7 +239,7 @@ function renderStoriesList(): void {
     if (story.id === timelineStoryId && timelineRuns !== undefined) {
       storiesListElement.append(createTimelineElement(timelineRuns));
     }
-  }
+  });
 }
 
 async function refreshStories(): Promise<void> {
@@ -196,12 +252,26 @@ async function refreshStories(): Promise<void> {
   renderStoriesList();
 }
 
-const storiesLoop = createPollLoop(refreshStories, pollIntervalMilliseconds);
+async function refreshStoriesAndClearSkeleton(): Promise<void> {
+  try {
+    await refreshStories();
+  } finally {
+    if (skeletonElement !== undefined) {
+      skeletonElement.remove();
+      skeletonElement = undefined;
+      skeletonClock.clear();
+    }
+  }
+}
+
+const storiesLoop = createPollLoop(refreshStoriesAndClearSkeleton, pollIntervalMilliseconds, ['stories', 'sessions']);
 
 export const storiesView: View = {
   route: 'stories',
   listKeys: storiesListKeys,
   mount() {
+    skeletonElement = createSkeleton(5, 'stories');
+    storiesListElement.append(skeletonElement);
     hideDoneInputElement.addEventListener('change', renderStoriesList);
     onChange(() => {
       if (isActive) {
@@ -210,6 +280,7 @@ export const storiesView: View = {
     });
   },
   show(params) {
+    skeletonClock.start();
     isActive = true;
     if (params.story !== undefined) {
       cursorStoryId = params.story;

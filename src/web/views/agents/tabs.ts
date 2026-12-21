@@ -45,22 +45,53 @@ export function renderTabs(visibleSessions: SessionView[]): void {
   newChatButton.addEventListener('click', () => void startNewChat());
   tabsElement.append(newChatButton);
 
+  const tabListElement = createElement('div', 'tab-list');
+  tabListElement.style.display = 'contents';
+  tabListElement.setAttribute('role', 'tablist');
+  tabListElement.setAttribute('aria-label', 'Chats');
+  tabListElement.addEventListener('keydown', keyEvent => {
+    if (keyEvent.key !== 'ArrowLeft' && keyEvent.key !== 'ArrowRight') {
+      return;
+    }
+
+    const tabButtons = [...tabListElement.querySelectorAll<HTMLElement>('[role="tab"]')];
+    const currentIndex = tabButtons.findIndex(tabButton => tabButton === document.activeElement);
+    if (currentIndex < 0 || tabButtons.length === 0) {
+      return;
+    }
+
+    keyEvent.preventDefault();
+    const step = keyEvent.key === 'ArrowRight' ? 1 : -1;
+    const nextButton = tabButtons[(currentIndex + step + tabButtons.length) % tabButtons.length];
+    nextButton.tabIndex = 0;
+    nextButton.focus();
+  });
+  tabsElement.append(tabListElement);
+
   for (const [sessionIndex, session] of visibleSessions.entries()) {
-    const tabElement = createElement('div', session.pid === agentsState.selectedPid ? 'tab is-selected' : 'tab');
+    const isSelected = session.pid === agentsState.selectedPid;
+    const tabElement = createElement('div', isSelected ? 'tab is-selected' : 'tab');
     if (attentionFlags[sessionIndex]) {
       tabElement.classList.add('is-attention');
     }
 
     tabElement.title = session.cwd;
-    tabElement.append(
+    const tabButton = createElement('button', 'tab-select');
+    tabButton.setAttribute('type', 'button');
+    tabButton.setAttribute('role', 'tab');
+    tabButton.setAttribute('aria-selected', String(isSelected));
+    tabButton.tabIndex = isSelected ? 0 : -1;
+    tabButton.style.cssText = 'display:flex;align-items:center;gap:8px;min-width:0;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:inherit;white-space:inherit;';
+    tabButton.append(
       createElement('span', `dot is-${session.status}`),
       createElement('span', 'tab-label', tabLabels[sessionIndex]),
     );
     const badge = badges[sessionIndex];
     if (badge !== undefined) {
-      tabElement.append(createElement('span', `tab-badge is-${badge}`, badge));
+      tabButton.append(createElement('span', `tab-badge is-${badge}`, badge));
     }
 
+    tabElement.append(tabButton);
     tabElement.addEventListener('click', () => {
       agentsState.selectedPid = session.pid;
       agentsState.selectedCardId = undefined;
@@ -68,6 +99,8 @@ export function renderTabs(visibleSessions: SessionView[]): void {
     });
 
     const closeButton = createElement('button', 'tab-close', closeSymbol);
+    closeButton.setAttribute('type', 'button');
+    closeButton.setAttribute('aria-label', `Close ${tabLabels[sessionIndex]}`);
     closeButton.addEventListener('click', async clickEvent => {
       clickEvent.stopPropagation();
       if (agentsState.pendingResumes.has(session.pid)) {
@@ -94,7 +127,7 @@ export function renderTabs(visibleSessions: SessionView[]): void {
     });
     tabElement.append(closeButton);
 
-    tabsElement.append(tabElement);
+    tabListElement.append(tabElement);
   }
 
   tabsElement.scrollLeft = scrollLeft;

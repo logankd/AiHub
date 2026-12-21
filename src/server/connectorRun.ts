@@ -15,6 +15,7 @@ export interface ConnectorRunOptions {
   executableArgs?: string[];
   timeoutMilliseconds?: number;
   maximumAttempts?: number;
+  stage?: number;
 }
 
 export interface ConnectorCallFailure {
@@ -39,6 +40,27 @@ export const connectorMaximumAttempts = 2;
 const connectorFolderPrefix = 'aihub-connector-';
 const hookScriptPath = join(import.meta.dirname, '..', '..', 'scripts', 'connector-hook.ts');
 
+function pickUsageNumbers(usage: Record<string, any> | undefined): Record<string, number> | null {
+  if (usage === undefined || usage === null) {
+    return null;
+  }
+
+  return {
+    input_tokens: Number(usage.input_tokens ?? 0),
+    output_tokens: Number(usage.output_tokens ?? 0),
+    cache_creation_input_tokens: Number(usage.cache_creation_input_tokens ?? 0),
+    cache_read_input_tokens: Number(usage.cache_read_input_tokens ?? 0),
+  };
+}
+
+function pickModelUsageNumbers(modelUsage: Record<string, Record<string, any>> | undefined): Record<string, Record<string, number>> | null {
+  if (modelUsage === undefined || modelUsage === null) {
+    return null;
+  }
+
+  return Object.fromEntries(Object.entries(modelUsage).map(([modelName, usage]) => [modelName, Object.fromEntries(Object.entries(usage).filter(([, value]) => typeof value === 'number')) as Record<string, number>]));
+}
+
 function projectStreamLine(line: string): Record<string, unknown> {
   let message: Record<string, any>;
   try {
@@ -53,6 +75,7 @@ function projectStreamLine(line: string): Record<string, unknown> {
       type: 'assistant',
       toolUses: content.filter(block => block.type === 'tool_use').map(block => ({ id: block.id, name: block.name })),
       textBlockCount: content.filter(block => block.type === 'text').length,
+      usage: pickUsageNumbers(message.message?.usage),
     };
   }
 
@@ -72,6 +95,8 @@ function projectStreamLine(line: string): Record<string, unknown> {
       num_turns: message.num_turns,
       total_cost_usd: message.total_cost_usd,
       duration_ms: message.duration_ms,
+      usage: pickUsageNumbers(message.usage),
+      modelUsage: pickModelUsageNumbers(message.modelUsage),
       permission_denials: (message.permission_denials ?? []).map((denial: Record<string, any>) => ({ tool_name: denial.tool_name })),
     };
   }
@@ -79,8 +104,8 @@ function projectStreamLine(line: string): Record<string, unknown> {
   return { type: message.type, subtype: message.subtype };
 }
 
-function saveConnectorStream(stdout: string, runId: string, attempt: number): void {
-  const path = join(diagnostics.logFolder(), `connector-run-${new Date().toISOString().slice(0, 10)}-${runId}-attempt-${attempt}.jsonl`);
+function saveConnectorStream(stdout: string, runId: string, stage: number, attempt: number): void {
+  const path = join(diagnostics.logFolder(), `connector-run-${new Date().toISOString().slice(0, 10)}-${runId}-stage-${stage}-attempt-${attempt}.jsonl`);
   const projection = stdout
     .split(/\r?\n/)
     .filter(streamLine => streamLine.trim() !== '')
@@ -89,7 +114,7 @@ function saveConnectorStream(stdout: string, runId: string, attempt: number): vo
   const redactedProjection = redactSecrets(projection);
   mkdirSync(diagnostics.logFolder(), { recursive: true });
   writeFileSync(path, redactedProjection);
-  diagnostics.log('connector_run_stream_saved', { path, bytes: Buffer.byteLength(redactedProjection), stdoutBytes: Buffer.byteLength(stdout), attempt, runId });
+  diagnostics.log('connector_run_stream_saved', { path, bytes: Buffer.byteLength(redactedProjection), stdoutBytes: Buffer.byteLength(stdout), attempt, runId, stage });
 }
 
 function buildConnectorSettings(planPath: string): object {
@@ -180,7 +205,8 @@ export async function connectorRun(options: ConnectorRunOptions): Promise<Connec
       });
       const attemptMilliseconds = Date.now() - startedAt;
 
-      saveConnectorStream(runResult.stdout, options.runId, attempt);
+      const stage = options.stage ?? 1;
+      saveConnectorStream(runResult.stdout, options.runId, stage, attempt);
       const parsedStream = parseStream(runResult.stdout);
       const hookLogLines: HookLogLine[] = existsSync(logPath)
         ? readFileSync(logPath, 'utf8')
@@ -221,7 +247,10 @@ export async function connectorRun(options: ConnectorRunOptions): Promise<Connec
       terminalReason = runResult.isTimedOut ? 'timed_out' : String(parsedStream.resultMessage?.terminal_reason ?? 'no_result');
       diagnostics.log('connector_run_exit', {
         runId: options.runId,
+        stage,
         attempt,
+        numTurns: parsedStream.resultMessage?.num_turns ?? null,
+        usage: pickUsageNumbers(parsedStream.resultMessage?.usage),
         exitCode: runResult.exitCode,
         isTimedOut: runResult.isTimedOut,
         callCount: pendingCalls.length,

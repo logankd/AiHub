@@ -622,3 +622,110 @@ test('refresh_SameNotesReadTwice_AddsNoDuplicateNextStep', async () => {
   assert.equal(tasks[0].origin, 'notes');
   store.close();
 });
+
+function buildFlooredRefresh(name: string, adapters: ConnectorSourceAdapter[], nowHolder: { now: Date }, runConnector: HubRefreshOptions['runConnector']) {
+  const store = openHubStore(join(tempFolder, `${name}.sqlite`), { isPidAlive: () => true });
+  const hubRefresh = createHubRefresh({
+    store,
+    adapters,
+    runConnector,
+    readSettings: async () => defaultHubSettings,
+    port: 4999,
+    pid: process.pid,
+    now: () => nowHolder.now,
+    leaseMilliseconds: 60000,
+    manualFloorMinutes: 2,
+  });
+  return { store, hubRefresh };
+}
+
+function buildEmptyCalendarResult(calls: ConnectorPlanCall[]): ConnectorRunResult {
+  const rawByCallId: Record<string, string> = { 'calendar-1': JSON.stringify({ events: [] }), 'notes-1': '[]' };
+  return buildRunResult(new Map(calls.map(call => [call.callId, rawByCallId[call.callId]])), []);
+}
+
+test('refresh_ManualInsideFloor_StartsNoRunAndReturnsFloored', async () => {
+  let runnerStartCount = 0;
+  const nowHolder = { now: new Date('2026-12-14T08:00:00.000Z') };
+  const { store, hubRefresh } = buildFlooredRefresh('floor-inside', [calendarAdapter], nowHolder, async ({ calls }) => {
+    runnerStartCount += 1;
+    return buildEmptyCalendarResult(calls);
+  });
+
+  hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+  nowHolder.now = new Date('2026-12-14T08:01:00.000Z');
+  const answer = hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+
+  assert.equal(runnerStartCount, 1);
+  assert.equal(answer.isFloored, true);
+  assert.equal(answer.runId, null);
+  assert.deepEqual((answer.flooredSources ?? []).map(flooredSource => ({ source: flooredSource.source, ageSeconds: flooredSource.ageSeconds })), [{ source: 'calendar', ageSeconds: 60 }]);
+  assert.equal(store.listRuns(10).length, 1);
+  store.close();
+});
+
+test('refresh_ManualAfterFloor_StartsRun', async () => {
+  let runnerStartCount = 0;
+  const nowHolder = { now: new Date('2026-12-14T08:00:00.000Z') };
+  const { store, hubRefresh } = buildFlooredRefresh('floor-after', [calendarAdapter], nowHolder, async ({ calls }) => {
+    runnerStartCount += 1;
+    return buildEmptyCalendarResult(calls);
+  });
+
+  hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+  nowHolder.now = new Date('2026-12-14T08:03:00.000Z');
+  const answer = hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+
+  assert.equal(runnerStartCount, 2);
+  assert.equal(answer.isFloored, false);
+  store.close();
+});
+
+test('refresh_ManualInsideFloorAfterFailedRun_StartsRun', async () => {
+  let runnerStartCount = 0;
+  const nowHolder = { now: new Date('2026-12-14T08:00:00.000Z') };
+  const { store, hubRefresh } = buildFlooredRefresh('floor-failed', [calendarAdapter], nowHolder, async ({ calls }) => {
+    runnerStartCount += 1;
+    if (runnerStartCount === 1) {
+      throw new Error('no_result');
+    }
+
+    return buildEmptyCalendarResult(calls);
+  });
+
+  hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+  nowHolder.now = new Date('2026-12-14T08:01:00.000Z');
+  const answer = hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+
+  assert.equal(store.listRuns(10).map(run => run.status).sort().join(','), 'failed,success');
+  assert.equal(answer.isFloored, false);
+  assert.equal(runnerStartCount, 2);
+  store.close();
+});
+
+test('refresh_ManualPartlyFloored_RunsOnlyDueSources', async () => {
+  const plannedCallIds: string[][] = [];
+  const nowHolder = { now: new Date('2026-12-14T08:00:00.000Z') };
+  const { store, hubRefresh } = buildFlooredRefresh('floor-partly', [calendarAdapter, buildStubAdapter('notes')], nowHolder, async ({ calls }) => {
+    plannedCallIds.push(calls.map(call => call.callId));
+    return buildEmptyCalendarResult(calls);
+  });
+
+  hubRefresh.refresh({ trigger: 'manual', sources: ['calendar'] });
+  await hubRefresh.whenIdle();
+  nowHolder.now = new Date('2026-12-14T08:01:00.000Z');
+  const answer = hubRefresh.refresh({ trigger: 'manual' });
+  await hubRefresh.whenIdle();
+
+  assert.deepEqual(plannedCallIds[1], ['notes-1']);
+  assert.equal(answer.isFloored, false);
+  assert.deepEqual(answer.sources, ['notes']);
+  assert.deepEqual((answer.flooredSources ?? []).map(flooredSource => flooredSource.source), ['calendar']);
+  store.close();
+});

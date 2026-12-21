@@ -6,6 +6,7 @@ export type DecisionOutcome = 'approved' | 'refused' | 'granted' | 'escalated';
 export type Decider = 'panel' | 'orchestrator';
 export type RequestStatus = 'pending' | 'approved' | 'escalated' | 'granted' | 'refused';
 export type IdentityKind = 'subagent' | 'headless' | 'visible';
+export type DecisionScope = 'once' | 'story';
 
 export const orchestratorName = 'orchestrator';
 export const panelName = 'panel';
@@ -30,11 +31,15 @@ export interface CommsItem {
   requestKind?: RequestKind;
   outcome?: DecisionOutcome;
   stagedPath?: string;
+  target?: string;
+  scope?: DecisionScope;
+  option?: number;
+  ruleId?: string;
 }
 
 export type NewItem =
   | { kind: 'message'; from: string; to: string; text: string }
-  | { kind: 'access_request'; from: string; requestKind: RequestKind; text: string };
+  | { kind: 'access_request'; from: string; requestKind: RequestKind; text: string; target?: string };
 
 export interface AppendResult {
   item: CommsItem;
@@ -47,6 +52,9 @@ export interface Decision {
   outcome: DecisionOutcome;
   text: string;
   stagedPath?: string;
+  scope?: DecisionScope;
+  option?: number;
+  ruleId?: string;
 }
 
 export interface DecisionRoute {
@@ -58,6 +66,7 @@ export interface RequestView {
   requestId: string;
   from: string;
   requestKind: RequestKind;
+  target?: string;
   text: string;
   requestedAt: string;
   status: RequestStatus;
@@ -154,6 +163,7 @@ export function foldRequests(items: CommsItem[]): RequestView[] {
         status: 'pending',
         isPanelDecided: false,
         answers: [],
+        ...(item.target === undefined ? {} : { target: item.target }),
       });
       continue;
     }

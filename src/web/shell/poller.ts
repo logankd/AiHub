@@ -1,4 +1,5 @@
 import { fetchNotifications, renderToasts } from '../notifications.ts';
+import type { NotificationItem } from '../notifications.ts';
 import { fetchJsonIfAvailable } from '../shared/api.ts';
 import { appState, updateAppState } from '../shared/appState.ts';
 import { slackSourcePrefix } from '../shared/slackSource.ts';
@@ -6,6 +7,7 @@ import type { FocusRequest, HostedChatRow, SessionsResponse, StoryState } from '
 import { processPendingResumes } from '../views/agents/actions.ts';
 import { processFocusRequest } from '../views/agents/focus.ts';
 import { agentsState } from '../views/agents/state.ts';
+import { startLiveStream } from './events.ts';
 import { setBadge } from './rail.ts';
 import { resumeActiveView, suspendActiveView } from './router.ts';
 
@@ -26,13 +28,54 @@ interface HubCounts {
   newAsks: { source: string; count: number }[];
 }
 
-export function createPollLoop(task: () => Promise<void>, intervalMilliseconds: number): PollLoop {
+interface WakeControl {
+  isRunning(): boolean;
+  topics: readonly string[];
+  wake(topic: string): void;
+  reload(): Promise<void>;
+  resumeAfterStreamDown(): void;
+}
+
+export interface LiveData {
+  stories?: StoryState[];
+  notifications?: { notifications: NotificationItem[] };
+  sessions?: SessionsResponse;
+  chats?: { chats: HostedChatRow[] };
+  focus?: FocusRequest | null;
+  counts?: { openGates: number; newAsks?: HubCounts['newAsks'] };
+  hub?: number | null;
+}
+
+const wakeControls = new Set<WakeControl>();
+let isStreamUp = false;
+
+export function createPollLoop(task: () => Promise<void>, intervalMilliseconds: number, wakeTopics?: readonly string[]): PollLoop {
   let isStopped = true;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let wakeTimer: ReturnType<typeof setTimeout> | undefined;
   let inFlight: Promise<void> | undefined;
+  let lastRunAt = 0;
+  let isWakePending = false;
+
+  function isWakeDriven(): boolean {
+    return wakeTopics !== undefined && isStreamUp;
+  }
+
+  function scheduleWake(): void {
+    if (wakeTimer !== undefined) {
+      return;
+    }
+
+    const waitMilliseconds = Math.max(0, lastRunAt + intervalMilliseconds - Date.now());
+    wakeTimer = setTimeout(() => {
+      wakeTimer = undefined;
+      void runNow();
+    }, waitMilliseconds);
+  }
 
   async function tick(): Promise<void> {
     timer = undefined;
+    lastRunAt = Date.now();
     try {
       await task();
     } catch (error) {
@@ -40,8 +83,15 @@ export function createPollLoop(task: () => Promise<void>, intervalMilliseconds: 
     }
 
     inFlight = undefined;
-    if (!isStopped) {
+    if (isStopped) {
+      return;
+    }
+
+    if (!isWakeDriven()) {
       timer = setTimeout(() => void runNow(), intervalMilliseconds);
+    } else if (isWakePending) {
+      isWakePending = false;
+      scheduleWake();
     }
   }
 
@@ -51,8 +101,36 @@ export function createPollLoop(task: () => Promise<void>, intervalMilliseconds: 
     }
 
     clearTimeout(timer);
+    clearTimeout(wakeTimer);
+    wakeTimer = undefined;
+    isWakePending = false;
     inFlight = tick();
     return inFlight;
+  }
+
+  if (wakeTopics !== undefined) {
+    wakeControls.add({
+      isRunning: () => !isStopped,
+      topics: wakeTopics,
+      wake(topic) {
+        if (isStopped || !isStreamUp || !wakeTopics.includes(topic)) {
+          return;
+        }
+
+        if (inFlight !== undefined) {
+          isWakePending = true;
+          return;
+        }
+
+        scheduleWake();
+      },
+      reload: () => runNow(),
+      resumeAfterStreamDown() {
+        if (!isStopped && timer === undefined && inFlight === undefined) {
+          void runNow();
+        }
+      },
+    });
   }
 
   return {
@@ -62,19 +140,57 @@ export function createPollLoop(task: () => Promise<void>, intervalMilliseconds: 
       }
 
       isStopped = false;
+      if (wakeTopics?.length === 0 && isStreamUp) {
+        return;
+      }
+
       void runNow();
     },
     stop() {
       isStopped = true;
       clearTimeout(timer);
+      clearTimeout(wakeTimer);
       timer = undefined;
+      wakeTimer = undefined;
+      isWakePending = false;
     },
     runNow,
   };
 }
 
+export function setStreamUp(isUp: boolean): void {
+  if (isStreamUp === isUp) {
+    return;
+  }
+
+  isStreamUp = isUp;
+  console.info('AiHub poller: live stream state changed', { isStreamUp, at: new Date().toISOString(), meaning: isUp ? 'the badge and view loops stop polling and wait for stream topics' : 'the badge and view loops poll again' });
+  if (!isUp) {
+    for (const control of wakeControls) {
+      control.resumeAfterStreamDown();
+    }
+  }
+}
+
+export function wakeLoops(topic: string): void {
+  for (const control of wakeControls) {
+    control.wake(topic);
+  }
+}
+
+export function reloadRunningLoops(): Promise<void> {
+  const reloads: Promise<void>[] = [];
+  for (const control of wakeControls) {
+    if (control.isRunning() && control.topics.length > 0) {
+      reloads.push(control.reload());
+    }
+  }
+
+  return Promise.all(reloads).then(() => undefined);
+}
+
 async function reloadWhenServerRestarted(): Promise<void> {
-  if (!import.meta.env.PROD) {
+  if (!import.meta.env.PROD || isStreamUp) {
     return;
   }
 
@@ -106,7 +222,7 @@ function updateBadges(): void {
   setBadge('slack', latestSlackAskCount);
 }
 
-function rememberSlackAskCount(hubCounts: HubCounts | undefined): void {
+function rememberSlackAskCount(hubCounts: Partial<HubCounts> | undefined): void {
   if (hubCounts === undefined || !Array.isArray(hubCounts.newAsks)) {
     return;
   }
@@ -127,54 +243,96 @@ async function resumePendingChatsQuietly(): Promise<void> {
   }
 }
 
+async function fetchNotificationsQuietly(): Promise<NotificationItem[] | undefined> {
+  try {
+    return await fetchNotifications();
+  } catch (error) {
+    console.warn(`AiHub could not fetch the notifications: ${String(error)}. The last list stays until the next tick.`);
+    return undefined;
+  }
+}
+
+export function applyLiveData(data: LiveData, shouldWake = true): void {
+  if (data.counts !== undefined) {
+    latestTodayCounts = { openGates: data.counts.openGates };
+    rememberSlackAskCount(data.counts);
+  }
+
+  const patch: Parameters<typeof updateAppState>[0] = {};
+  if (data.stories !== undefined) {
+    patch.stories = data.stories;
+  }
+
+  if (data.notifications !== undefined && Array.isArray(data.notifications.notifications)) {
+    patch.notifications = data.notifications.notifications;
+  }
+
+  if (data.sessions !== undefined) {
+    patch.sessionsSummary = data.sessions;
+  }
+
+  if (data.chats !== undefined && Array.isArray(data.chats.chats)) {
+    patch.hostedChats = data.chats.chats;
+  }
+
+  if (Object.keys(patch).length > 0) {
+    updateAppState(patch);
+  }
+
+  if (data.focus !== undefined && data.focus !== null) {
+    processFocusRequest(data.focus);
+  }
+
+  if (data.sessions !== undefined) {
+    void resumePendingChatsQuietly();
+  }
+
+  updateBadges();
+  showToasts();
+  if (shouldWake) {
+    for (const topic of Object.keys(data)) {
+      wakeLoops(topic);
+    }
+  }
+}
+
 async function runBadgeTask(): Promise<void> {
   await reloadWhenServerRestarted();
-  const [stories, notifications, sessionsSummary, hostedChats, focusRequest, todayCounts, hubCounts] = await Promise.all([
+  const [stories, notifications, sessions, chats, focus, todayCounts, hubCounts] = await Promise.all([
     fetchJsonIfAvailable<StoryState[]>('/api/stories'),
-    fetchNotifications(),
+    fetchNotificationsQuietly(),
     fetchJsonIfAvailable<SessionsResponse>('/api/sessions'),
     fetchJsonIfAvailable<{ chats: HostedChatRow[] }>('/api/hosted-chats'),
     fetchJsonIfAvailable<FocusRequest>('/api/focus'),
     fetchJsonIfAvailable<{ openGates: number }>('/api/today/counts'),
     fetchJsonIfAvailable<HubCounts>('/api/hub/counts'),
   ]);
-  latestTodayCounts = todayCounts;
-  rememberSlackAskCount(hubCounts);
-  updateAppState({
-    stories: stories ?? appState.stories,
-    notifications: notifications ?? appState.notifications,
-    sessionsSummary: sessionsSummary ?? appState.sessionsSummary,
-    hostedChats: hostedChats?.chats ?? appState.hostedChats,
-  });
-  if (focusRequest !== undefined) {
-    processFocusRequest(focusRequest);
-  }
-
-  await resumePendingChatsQuietly();
-  updateBadges();
-  showToasts();
+  applyLiveData({
+    stories,
+    notifications: notifications === undefined ? undefined : { notifications },
+    sessions,
+    chats,
+    focus,
+    counts: todayCounts === undefined ? undefined : { openGates: todayCounts.openGates, newAsks: hubCounts?.newAsks },
+  }, false);
 }
 
 async function runHiddenTask(): Promise<void> {
   await reloadWhenServerRestarted();
   const [notifications, todayCounts, hubCounts] = await Promise.all([
-    fetchNotifications(),
+    fetchNotificationsQuietly(),
     fetchJsonIfAvailable<{ openGates: number }>('/api/today/counts'),
     fetchJsonIfAvailable<HubCounts>('/api/hub/counts'),
   ]);
-  latestTodayCounts = todayCounts;
-  rememberSlackAskCount(hubCounts);
-  if (notifications !== undefined) {
-    updateAppState({ notifications });
-  }
-
+  applyLiveData({
+    notifications: notifications === undefined ? undefined : { notifications },
+    counts: todayCounts === undefined ? undefined : { openGates: todayCounts.openGates, newAsks: hubCounts?.newAsks },
+  }, false);
   await resumePendingChatsQuietly();
-  updateBadges();
-  showToasts();
 }
 
-const badgeLoop = createPollLoop(runBadgeTask, badgeIntervalMilliseconds);
-const hiddenLoop = createPollLoop(runHiddenTask, hiddenIntervalMilliseconds);
+const badgeLoop = createPollLoop(runBadgeTask, badgeIntervalMilliseconds, []);
+const hiddenLoop = createPollLoop(runHiddenTask, hiddenIntervalMilliseconds, []);
 
 export function runBadgePollNow(): Promise<void> {
   return badgeLoop.runNow();
@@ -194,11 +352,23 @@ export function startBadgePoll(): void {
     badgeLoop.start();
   }
 
+  function refreshBadgesWithoutFetch(): void {
+    if (isStreamUp && !document.hidden) {
+      updateBadges();
+      showToasts();
+    }
+  }
+
   document.addEventListener('visibilitychange', applyVisibility);
+  window.addEventListener('focus', refreshBadgesWithoutFetch);
+  window.addEventListener('hashchange', refreshBadgesWithoutFetch);
+  setInterval(refreshBadgesWithoutFetch, badgeIntervalMilliseconds);
   if (document.hidden) {
     suspendActiveView();
     hiddenLoop.start();
   } else {
     badgeLoop.start();
   }
+
+  startLiveStream();
 }

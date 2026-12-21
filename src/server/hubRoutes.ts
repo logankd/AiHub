@@ -361,7 +361,8 @@ export function registerHubRoutes(app: Express, options: HubRoutesOptions): void
       return;
     }
 
-    response.status(202).json(hubRefresh.refresh({ trigger: body.trigger, sources }));
+    const answer = hubRefresh.refresh({ trigger: body.trigger, sources });
+    response.status(answer.isFloored ? 200 : 202).json(answer);
   });
 
   app.get('/api/hub/runs', (request, response) => {

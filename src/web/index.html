@@ -8,14 +8,12 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" type="image/png" sizes="32x32" href="/icons/aihub-32.png">
   <link rel="icon" type="image/png" sizes="192x192" href="/icons/aihub-192.png">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@500;600&display=swap">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <nav id="rail" aria-label="Views"></nav>
   <main id="views">
+    <header id="app-bar" hidden><div id="server-banner" role="status" hidden></div><div id="app-bar-pill" hidden></div></header>
     <section id="today-view" data-view="today" hidden></section>
     <section id="meetings-view" data-view="meetings" hidden></section>
     <section id="agents-view" data-view="agents" hidden>
@@ -48,7 +46,7 @@
     </section>
     <section id="ledger-view" data-view="ledger" hidden></section>
   </main>
-  <div id="toasts"></div>
+  <div id="toasts" aria-live="polite" aria-relevant="additions"></div>
   <script type="module" src="/main.ts"></script>
 </body>
 </html>

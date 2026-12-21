@@ -22,7 +22,56 @@ const maxStoredKeys = 500;
 const noStoryLabel = 'chat';
 const toastsElement = document.querySelector<HTMLElement>('#toasts')!;
 const enableButtonElement = document.querySelector<HTMLButtonElement>('#enable-notifications')!;
+const statusToastMilliseconds = 2500;
 let toastsSignature = '';
+let hasWarnedUnsupported = false;
+
+type PermissionState = NotificationPermission | 'unsupported';
+
+function warnUnsupportedOnce(error: unknown): void {
+  if (hasWarnedUnsupported) {
+    return;
+  }
+
+  hasWarnedUnsupported = true;
+  console.warn('AiHub notifications: Notification API unavailable', { userAgent: navigator.userAgent, error });
+}
+
+export function readNotificationPermission(): PermissionState {
+  if (!('Notification' in window)) {
+    warnUnsupportedOnce(undefined);
+    return 'unsupported';
+  }
+
+  try {
+    return Notification.permission;
+  } catch (error) {
+    warnUnsupportedOnce(error);
+    return 'unsupported';
+  }
+}
+
+export async function requestNotificationPermission(): Promise<PermissionState> {
+  if (readNotificationPermission() === 'unsupported') {
+    return 'unsupported';
+  }
+
+  try {
+    return await Notification.requestPermission();
+  } catch (error) {
+    warnUnsupportedOnce(error);
+    return 'unsupported';
+  }
+}
+
+export function showStatusToast(text: string): void {
+  const toastElement = document.createElement('div');
+  toastElement.className = 'toast is-status';
+  toastElement.textContent = text;
+  toastsElement.append(toastElement);
+  console.debug('AiHub notifications: status toast shown', { text, milliseconds: statusToastMilliseconds });
+  setTimeout(() => toastElement.remove(), statusToastMilliseconds);
+}
 
 function readKeyList(storageKey: string): string[] {
   return JSON.parse(localStorage.getItem(storageKey) ?? '[]') as string[];
@@ -79,13 +128,17 @@ export function renderToasts(notifications: NotificationItem[], focusContext: Fo
     }
 
     toastNotifications.push(notification);
-    if (localStorage.getItem(desktopNotificationsStorageKey) !== 'false' && Notification.permission === 'granted' && !desktopNotifiedKeys.has(notification.key)) {
+    if (localStorage.getItem(desktopNotificationsStorageKey) !== 'false' && readNotificationPermission() === 'granted' && !desktopNotifiedKeys.has(notification.key)) {
       addKey(desktopNotifiedKeysStorageKey, notification.key);
-      const desktopNotification = new Notification(`AiHub · ${notification.story ?? noStoryLabel}`, { body: notification.text, tag: notification.key });
-      desktopNotification.onclick = () => {
-        desktopNotification.close();
-        openSession(notification.sessionId);
-      };
+      try {
+        const desktopNotification = new Notification(`AiHub · ${notification.story ?? noStoryLabel}`, { body: notification.text, tag: notification.key });
+        desktopNotification.onclick = () => {
+          desktopNotification.close();
+          openSession(notification.sessionId);
+        };
+      } catch (error) {
+        warnUnsupportedOnce(error);
+      }
     }
   }
 
@@ -95,6 +148,7 @@ export function renderToasts(notifications: NotificationItem[], focusContext: Fo
   }
 
   toastsSignature = signature;
+  const statusToastElements = [...toastsElement.querySelectorAll('.is-status')];
   toastsElement.replaceChildren(...toastNotifications.map(notification => {
     const toastElement = document.createElement('div');
     toastElement.className = 'toast';
@@ -109,6 +163,7 @@ export function renderToasts(notifications: NotificationItem[], focusContext: Fo
     closeElement.type = 'button';
     closeElement.textContent = '×';
     closeElement.title = 'Dismiss';
+    closeElement.setAttribute('aria-label', `Dismiss ${notification.story ?? noStoryLabel} ${notification.kind}`);
     closeElement.addEventListener('click', event => {
       event.stopPropagation();
       addKey(dismissedKeysStorageKey, notification.key);
@@ -119,12 +174,13 @@ export function renderToasts(notifications: NotificationItem[], focusContext: Fo
     toastElement.append(titleElement, textElement, closeElement);
     return toastElement;
   }));
+  toastsElement.append(...statusToastElements);
 }
 
 export function setUpEnableButton(): void {
-  enableButtonElement.hidden = Notification.permission !== 'default';
+  enableButtonElement.hidden = readNotificationPermission() !== 'default';
   enableButtonElement.addEventListener('click', () => {
-    void Notification.requestPermission().then(() => {
+    void requestNotificationPermission().then(() => {
       enableButtonElement.hidden = true;
     });
   });

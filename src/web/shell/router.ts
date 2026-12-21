@@ -1,11 +1,17 @@
 import type { View } from '../shared/types.ts';
 import { markCurrentRoute } from './rail.ts';
 
-export const routes = ['today', 'meetings', 'agents', 'stories', 'inbox', 'slack', 'tasks', 'spend', 'settings', 'ledger'] as const;
+export const routes = ['needs', 'today', 'meetings', 'agents', 'stories', 'inbox', 'slack', 'tasks', 'spend', 'settings', 'ledger'] as const;
 
 export type Route = typeof routes[number];
 
-const defaultRoute: Route = 'today';
+const defaultRoute: Route = 'needs';
+
+let wasDefaulted = false;
+
+export function wasRouteDefaulted(): boolean {
+  return wasDefaulted;
+}
 
 let registeredViews: View[] = [];
 let activeView: View | undefined;
@@ -15,6 +21,7 @@ function readRoute(): { route: Route; params: Record<string, string> } {
   const queryIndex = hashText.indexOf('?');
   const routeText = queryIndex === -1 ? hashText : hashText.slice(0, queryIndex);
   const route = routes.find(candidate => candidate === routeText);
+  wasDefaulted = route === undefined;
   if (route === undefined) {
     history.replaceState(null, '', `#/${defaultRoute}`);
     return { route: defaultRoute, params: {} };

@@ -1,15 +1,6 @@
+import { openKeyHelp } from './keyHelp.ts';
 import { openPalette } from './palette.ts';
-import { showAlert } from './shared/dialog.ts';
 import { getActiveView } from './shell/router.ts';
-
-const keyHelp = [
-  { keys: 'Ctrl+K', action: 'Open the command palette' },
-  { keys: '?', action: 'Show this list of keys' },
-  { keys: 'j / k', action: 'Move down / up in the list' },
-  { keys: 'Enter', action: 'Open the selected row' },
-  { keys: 'e', action: 'Archive (Inbox)' },
-  { keys: 's', action: 'Snooze (Inbox)' },
-];
 
 const typingSelector = '.xterm, input, textarea, select, [contenteditable]';
 const interactiveSelector = 'button, a, summary';
@@ -35,7 +26,7 @@ function handleKey(keyEvent: KeyboardEvent): void {
 
   const listKeys = getActiveView()?.listKeys;
   if (keyEvent.key === '?') {
-    void showAlert(keyHelp.map(help => `${help.keys.padEnd(8)}${help.action}`).join('\n'));
+    void openKeyHelp();
   } else if (keyEvent.key === 'j') {
     listKeys?.move(1);
   } else if (keyEvent.key === 'k') {
@@ -43,9 +34,16 @@ function handleKey(keyEvent: KeyboardEvent): void {
   } else if (keyEvent.key === 'Enter' && (document.activeElement ?? document.body).closest(interactiveSelector) === null) {
     listKeys?.open();
   } else if (keyEvent.key === 'e') {
-    listKeys?.archive?.();
-  } else if (keyEvent.key === 's') {
+    (listKeys?.done ?? listKeys?.archive)?.();
+  } else if (keyEvent.key === 'h') {
     listKeys?.snooze?.();
+  } else if (keyEvent.key === 'a') {
+    listKeys?.approve?.();
+  } else if (keyEvent.key === 'x') {
+    listKeys?.refuse?.();
+  } else if (keyEvent.key === ' ' && listKeys?.peek !== undefined && (document.activeElement ?? document.body).closest(interactiveSelector) === null) {
+    keyEvent.preventDefault();
+    listKeys.peek();
   }
 }
 

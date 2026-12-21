@@ -1,19 +1,22 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { CommsRefusedError, orchestratorName, routeRequest } from './agentComms.ts';
-import type { AgentCommsStore, AgentIdentity, StoryRef } from './agentComms.ts';
+import type { AgentCommsStore, AgentIdentity, CommsItem, StoryRef } from './agentComms.ts';
 import { checkLiveness, findLiveAgent } from './agentIdentity.ts';
 import type { ReadStatuses } from './agentIdentity.ts';
 import * as diagnostics from './diagnostics.ts';
 import { dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from './idleCaches.ts';
 import { runTool } from './mcpTool.ts';
 import type { McpCallContext } from './mcpTool.ts';
+import { computeTarget } from './storyRules.ts';
+import type { AutoDecision } from './storyRules.ts';
 
 export interface AgentMcpDeps {
   store: AgentCommsStore;
   readStatuses: ReadStatuses;
   readStoryFolder: (story: string) => Promise<string>;
   logStoryEvent: (story: string, kind: string, fields: Record<string, unknown>) => Promise<void>;
+  applyStoryRules?: (storyRef: StoryRef, item: CommsItem) => Promise<AutoDecision | undefined>;
 }
 
 export const agentToolNames = ['report_progress', 'send_message', 'read_messages', 'list_agents', 'request_access'];
@@ -193,7 +196,7 @@ export function registerAgentTools(server: McpServer, deps: AgentMcpDeps, contex
   server.registerTool(
     'request_access',
     {
-      description: 'run-story agents: asks for access you do not have. AiHub routes the request and never grants it; read the answer with read_messages. At most 5 requests may wait at once.',
+      description: 'run-story agents: asks for access you do not have. AiHub routes the request; a story rule the user set can grant or refuse it at once; read the answer with read_messages. At most 5 requests may wait at once.',
       inputSchema: {
         token: z.string().describe('Token from your brief'),
         kind: z.enum(['read-file', 'other']).describe('read-file goes to the orchestrator, other goes to the user'),
@@ -205,9 +208,21 @@ export function registerAgentTools(server: McpServer, deps: AgentMcpDeps, contex
     ({ token, kind, what, why, risk }) =>
       callAgentTool('request_access', token, { kind, textLength: what.length + why.length + risk.length }, async (agent, storyRef) => {
         const text = `what: ${what}\nwhy: ${why}\nrisk: ${risk}`;
-        const { item } = await deps.store.appendItem(storyRef, { kind: 'access_request', from: agent.agentId, requestKind: kind, text });
-        await deps.logStoryEvent(agent.story, 'access_request', { requestId: item.id, from: agent.agentId, requestKind: kind, text });
-        return { requestId: item.id, routedTo: routeRequest(kind) };
+        const target = computeTarget(kind, what, storyRef.folder);
+        const { item } = await deps.store.appendItem(storyRef, { kind: 'access_request', from: agent.agentId, requestKind: kind, text, target });
+        await deps.logStoryEvent(agent.story, 'access_request', { requestId: item.id, from: agent.agentId, requestKind: kind, target, text });
+        let autoDecision: AutoDecision | undefined;
+        try {
+          autoDecision = await deps.applyStoryRules?.(storyRef, item);
+        } catch (error) {
+          if (!(error instanceof CommsRefusedError)) {
+            throw error;
+          }
+
+          diagnostics.log('story_rule_skipped', { requestId: item.id, story: agent.story, requestKind: kind, target, step: 'intake', reason: error.message });
+        }
+
+        return { requestId: item.id, routedTo: routeRequest(kind), ...(autoDecision === undefined ? {} : { autoDecision }) };
       }),
   );
 }

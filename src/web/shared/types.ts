@@ -175,6 +175,10 @@ interface ListKeys {
   open(): void;
   archive?(): void;
   snooze?(): void;
+  done?(): void;
+  approve?(): void;
+  refuse?(): void;
+  peek?(): void;
 }
 
 export interface SpendGroup {

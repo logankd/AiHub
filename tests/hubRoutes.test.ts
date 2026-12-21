@@ -261,3 +261,38 @@ test('getTasks_UnknownState_Returns400', async () => {
 
   assert.equal(response.status, 400);
 });
+
+test('postRefresh_ManualInsideFloor_Returns200Floored', async () => {
+  const flooredStore = openHubStore(join(tempLogFolder.path, 'routes-floored.sqlite'), { isPidAlive: () => true });
+  const flooredRefresh = createHubRefresh({
+    store: flooredStore,
+    adapters: [calendarAdapter],
+    runConnector: async () => ({ results: new Map([['calendar-1', JSON.stringify({ events: [] })]]), missingCallIds: [], failures: [], attempts: 1, costUsd: 0, durationMs: 1, terminalReason: 'hook_stopped', deniedTools: [] }),
+    readSettings: async () => defaultHubSettings,
+    port: 4997,
+    pid: process.pid,
+    now: () => new Date(),
+    leaseMilliseconds: 60000,
+    manualFloorMinutes: 2,
+  });
+  const flooredApp = express();
+  flooredApp.use(express.json());
+  registerHubRoutes(flooredApp, { storeHolder: { store: flooredStore }, hubRefresh: flooredRefresh, readSettings: async () => defaultHubSettings });
+  const flooredServer = flooredApp.listen(0, '127.0.0.1');
+  await new Promise(resolve => flooredServer.once('listening', resolve));
+  const flooredUrl = `http://127.0.0.1:${(flooredServer.address() as AddressInfo).port}/api/hub/refresh`;
+  const post = () => fetch(flooredUrl, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ trigger: 'manual' }) });
+
+  const firstResponse = await post();
+  await flooredRefresh.whenIdle();
+  const secondResponse = await post();
+  const body = (await secondResponse.json()) as { isFloored: boolean; runId: string | null; flooredSources: { source: string }[] };
+  flooredServer.close();
+  flooredStore.close();
+
+  assert.equal(firstResponse.status, 202);
+  assert.equal(secondResponse.status, 200);
+  assert.equal(body.isFloored, true);
+  assert.equal(body.runId, null);
+  assert.deepEqual(body.flooredSources.map(flooredSource => flooredSource.source), ['calendar']);
+});

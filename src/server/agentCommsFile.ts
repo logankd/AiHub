@@ -478,6 +478,10 @@ export function createFileStore({ dataFolder, port, now = Date.now, readDoneStor
           newItem.kind === 'message'
             ? { id, ts: new Date(nowMilliseconds).toISOString(), from: newItem.from, to, kind: 'message', text: newItem.text }
             : { id, ts: new Date(nowMilliseconds).toISOString(), from: newItem.from, to, kind: 'access_request', text: newItem.text, requestId: id, requestKind: newItem.requestKind };
+        if (newItem.kind === 'access_request' && newItem.target !== undefined) {
+          item.target = newItem.target;
+        }
+
         await appendJournalItem(storyRef.folder, item);
         if (newItem.kind === 'message') {
           recentSends.push({ to, textHash, itemId: id, ts: nowMilliseconds });
@@ -525,6 +529,18 @@ export function createFileStore({ dataFolder, port, now = Date.now, readDoneStor
         const item: CommsItem = { id: randomUUID(), ts: new Date(now()).toISOString(), from, to, kind: 'access_answer', text: decision.text, requestId: request.requestId, outcome: decision.outcome };
         if (decision.stagedPath !== undefined) {
           item.stagedPath = decision.stagedPath;
+        }
+
+        if (decision.scope !== undefined) {
+          item.scope = decision.scope;
+        }
+
+        if (decision.option !== undefined) {
+          item.option = decision.option;
+        }
+
+        if (decision.ruleId !== undefined) {
+          item.ruleId = decision.ruleId;
         }
 
         await appendJournalItem(storyRef.folder, item);
