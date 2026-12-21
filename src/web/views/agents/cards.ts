@@ -2,20 +2,16 @@ import { type CommsData, createMessagesThreadElement, createRequestCardElements,
 import { showAlert } from '../../shared/dialog.ts';
 import { createElement } from '../../shared/dom.ts';
 import { readErrorMessage } from '../../shared/api.ts';
-import { describeAge } from '../../shared/age.ts';
 import { readStringSet, writeStringSet } from '../../shared/storage.ts';
 import type { AgentSummary, RunCard, RunDetail, SessionSummary, TranscriptView } from '../../shared/types.ts';
 import { getNeeds, markNeedSeen } from '../../shell/needsBadge.ts';
 import { agentsElement } from './elements.ts';
 import { describeActivity, describeAgentCard, headlessCardId, hueFor, humanizeAgentType } from './format.ts';
 import { refresh } from './refresh.ts';
-import { describeLatestProgress, describeRunRow, describeSessionRow, describeSubagentRow, findChatReviewNeedId, findRunReviewNeedId, rowGroupHeadings, rowGroupOrder } from './rowState.ts';
-import type { RowDescription, RowMark } from './rowState.ts';
-import { agentsState, closeSymbol, dismissedAgentsKey, hiddenSessionsKey, selectedPidKey } from './state.ts';
-import { updateStoryPills } from './storyPills.ts';
-import type { StoryChild } from './storyPills.ts';
+import { describeRunRow, describeSubagentRow, findChatReviewNeedId, findRunReviewNeedId, rowGroupHeadings, rowGroupOrder } from './rowState.ts';
+import type { RowGroup, RowMark } from './rowState.ts';
+import { agentsState, closeSymbol, dismissedAgentsKey } from './state.ts';
 
-const millisecondsPerMinute = 60000;
 const subRowClass = 'is-sub-row';
 const selectedClass = 'is-selected';
 const rowLineClass = 'row-line';
@@ -164,113 +160,37 @@ function createHeadlessRowElement(headlessSession: SessionSummary, detail: RunDe
   return rowElement;
 }
 
-interface SessionRowModel {
-  session: SessionSummary;
-  name: string;
-  description: RowDescription;
-  progressText: string | undefined;
-  ageText: string;
+interface AgentRowModel {
+  group: RowGroup;
+  element: HTMLElement;
 }
 
-function createSessionRowElement(model: SessionRowModel): HTMLElement {
-  const cardId = `session:${model.session.pid}`;
-  const rowElement = createRowElement(cardId, ['session-row', model.session.pid === agentsState.selectedPid ? selectedClass : '']);
-  rowElement.dataset.group = model.description.group;
-  rowElement.title = model.session.cwd;
-  rowElement.append(
-    createMarkElement(model.description.mark),
-    createElement('span', 'row-name', model.name),
-    createElement('span', 'row-text', model.description.text),
-  );
-  if (model.progressText !== undefined) {
-    rowElement.append(createElement('span', rowLineClass, model.progressText));
-  }
+const seenChatReviewNeedIds = new Set<string>();
 
-  if (model.ageText !== '') {
-    rowElement.append(createElement('span', 'row-age', model.ageText));
-  }
-
-  rowElement.addEventListener('click', () => selectSession(model.session));
-  return rowElement;
-}
-
-export function selectSession(session: SessionSummary): void {
-  agentsState.selectedPid = session.pid;
-  localStorage.setItem(selectedPidKey, String(session.pid));
-  agentsState.selectedCardId = undefined;
+function markSelectedChatSeen(session: SessionSummary): void {
   const needId = findChatReviewNeedId(getNeeds(), session.sessionId);
-  if (needId !== undefined) {
-    void markNeedSeen(needId);
+  if (needId === undefined || seenChatReviewNeedIds.has(needId)) {
+    return;
   }
 
-  void refresh();
-}
-
-function buildSessionRowModels(nowMilliseconds: number): SessionRowModel[] {
-  const hiddenSessions = readStringSet(hiddenSessionsKey);
-  const needs = getNeeds();
-  let unnamedCount = 0;
-  return agentsState.latestSessions.filter(candidate => !hiddenSessions.has(candidate.sessionId)).map(candidate => {
-    const story = agentsState.stories.find(storyCandidate => storyCandidate.session === candidate.sessionId);
-    const chat = agentsState.hostedChatRows.find(chatCandidate => chatCandidate.sessionId === candidate.sessionId);
-    const comms = story === undefined ? undefined : agentsState.commsByStory.get(story.id);
-    const description = describeSessionRow(candidate, story, chat, comms, agentsState.lostChats, needs, agentsState.runs);
-    let name = story?.id ?? candidate.name;
-    if (!name) {
-      unnamedCount += 1;
-      name = `Unnamed session ${unnamedCount}`;
-    }
-
-    return {
-      session: candidate,
-      name,
-      description,
-      progressText: describeLatestProgress(comms),
-      ageText: description.group === 'input' ? describeAge(description.sinceMilliseconds, nowMilliseconds) : '',
-    };
-  });
+  seenChatReviewNeedIds.add(needId);
+  void markNeedSeen(needId);
 }
 
 export function renderAgents(session: SessionSummary, agentTranscripts: Map<string, TranscriptView>, visibleAgents: AgentSummary[], visibleRuns: RunCard[], runDetails: Map<string, RunDetail>): void {
+  markSelectedChatSeen(session);
   const sessionStory = agentsState.stories.find(candidate => candidate.session === session.sessionId);
   const comms = sessionStory === undefined ? undefined : agentsState.commsByStory.get(sessionStory.id);
   const needs = getNeeds();
-  const nowMilliseconds = Date.now();
-  const storyRuns = sessionStory === undefined ? [] : visibleRuns.filter(run => run.story === sessionStory.id);
-  const otherRuns = visibleRuns.filter(run => !storyRuns.includes(run));
   const runIds = new Set(visibleRuns.map(run => run.agentId));
-  const roleAgents = sessionStory === undefined ? [] : visibleAgents.filter(agent => agent.roleName !== undefined && !runIds.has(agent.agentId));
-  const plainAgents = visibleAgents.filter(agent => !roleAgents.includes(agent) && !runIds.has(agent.agentId));
-  const children: StoryChild[] = [
-    ...storyRuns.map(run => ({
-      agentId: run.agentId,
-      role: humanizeAgentType(run.role),
-      mark: describeRunRow(run, needs).mark,
-      progressText: describeProgress(comms, run.agentId) ?? run.summary,
-      latestText: undefined,
-      isRun: true,
-    })),
-    ...roleAgents.map(agent => ({
-      agentId: agent.agentId,
-      role: humanizeAgentType(agent.roleName!),
-      mark: describeSubagentRow(agent).mark,
-      progressText: describeProgress(comms, agent.agentId),
-      latestText: agentTranscripts.get(agent.agentId)?.entries.findLast(entry => entry.role === 'assistant' && entry.kind === 'text')?.text,
-      isRun: false,
-    })),
-  ];
-  updateStoryPills(children);
-
-  const rowModels = buildSessionRowModels(nowMilliseconds);
+  const plainAgents = visibleAgents.filter(agent => !runIds.has(agent.agentId));
   const signature = JSON.stringify([
     describeCommsSignature(comms),
     session.pid,
     agentsState.isShowingDismissed,
     agentsState.selectedCardId,
     agentsState.cursorCardId,
-    rowModels.map(model => [model.session.pid, model.name, model.description, model.progressText, model.ageText]),
     needs.map(need => need.id),
-    Math.floor(nowMilliseconds / millisecondsPerMinute),
     visibleAgents.map(agent => [agent.agentId, agent.agentType, agent.description, agent.roleName, agent.model, agent.isFinished, agentTranscripts.get(agent.agentId)!.version]),
     visibleRuns.map(run => [run.agentId, run.state, run.summary, run.terminalPid, run.tokens, run.costUsd, runDetails.get(run.agentId)?.transcript.version, runDetails.get(run.agentId)?.tokens, runDetails.get(run.agentId)?.costUsd]),
     agentsState.headlessSessions.map(headlessSession => [headlessSession.pid, headlessSession.sessionId, headlessSession.name, headlessSession.status, runDetails.get(headlessCardId(headlessSession))?.transcript.version, runDetails.get(headlessCardId(headlessSession))?.tokens, runDetails.get(headlessCardId(headlessSession))?.costUsd]),
@@ -304,35 +224,32 @@ export function renderAgents(session: SessionSummary, agentTranscripts: Map<stri
     }
   }
 
+  // One-line rows for the selected tab's agents only; the tabs at the top stay the session picker.
+  const rowModels: AgentRowModel[] = [
+    ...agentsState.headlessSessions.map(headlessSession => ({
+      group: (headlessSession.status === 'busy' ? 'working' : 'done') as RowGroup,
+      element: createHeadlessRowElement(headlessSession, runDetails.get(headlessCardId(headlessSession))),
+    })),
+    ...visibleRuns.map(run => ({
+      group: describeRunRow(run, needs).group,
+      element: createRunRowElement(session.sessionId, run, runDetails.get(run.agentId), agentsState.commsByStory.get(run.story) ?? comms),
+    })),
+    ...plainAgents.map(agent => ({
+      group: describeSubagentRow(agent).group,
+      element: createSubagentRowElement(session.sessionId, agent, agentTranscripts.get(agent.agentId)!, comms),
+    })),
+  ];
   for (const group of rowGroupOrder) {
-    const groupModels = rowModels.filter(model => model.description.group === group);
+    const groupModels = rowModels.filter(model => model.group === group);
     if (groupModels.length === 0) {
       continue;
     }
 
     const headingElement = createElement('div', 'agent-group-heading', rowGroupHeadings[group]);
     headingElement.dataset.group = group;
-    agentsElement.append(headingElement);
-    for (const model of groupModels) {
-      agentsElement.append(createSessionRowElement(model));
-      if (model.session.pid !== session.pid) {
-        continue;
-      }
-
-      for (const headlessSession of agentsState.headlessSessions) {
-        agentsElement.append(createHeadlessRowElement(headlessSession, runDetails.get(headlessCardId(headlessSession))));
-      }
-
-      for (const run of otherRuns) {
-        agentsElement.append(createRunRowElement(session.sessionId, run, runDetails.get(run.agentId), agentsState.commsByStory.get(run.story)));
-      }
-
-      for (const agent of plainAgents) {
-        agentsElement.append(createSubagentRowElement(session.sessionId, agent, agentTranscripts.get(agent.agentId)!, comms));
-      }
-    }
+    agentsElement.append(headingElement, ...groupModels.map(model => model.element));
   }
 
-  console.debug('AiHub agents: rows rendered', { sessionRows: rowModels.length, children: children.length, otherRuns: otherRuns.length, plainAgents: plainAgents.length, needs: needs.length });
+  console.debug('AiHub agents: rows rendered', { session: session.pid, rows: rowModels.length, runs: visibleRuns.length, subagents: plainAgents.length, headless: agentsState.headlessSessions.length, needs: needs.length });
   agentsElement.scrollTop = scrollTop;
 }

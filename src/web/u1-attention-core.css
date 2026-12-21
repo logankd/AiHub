@@ -279,12 +279,6 @@ dialog.peek:focus {
   outline: 2px solid var(--st-run);
 }
 
-.session-row .row-name {
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
-.session-row .row-text,
 .agent-row .agent-name {
   font-size: var(--t-xs);
   color: var(--fg-muted);
@@ -305,40 +299,4 @@ dialog.peek:focus {
 
 .agent-row.is-sub-row {
   margin-left: var(--s4);
-}
-
-#story-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--s2);
-  align-items: center;
-  padding: var(--s1) var(--s3);
-}
-
-#story-pills[hidden] {
-  display: none;
-}
-
-.story-pill {
-  display: inline-flex;
-  gap: var(--s2);
-  align-items: center;
-  min-height: var(--tap);
-  padding: 0 var(--s3);
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--surface);
-  cursor: pointer;
-}
-
-.story-pill[aria-pressed="true"] {
-  border-color: var(--st-run);
-  outline: 2px solid var(--st-run);
-}
-
-.story-pill-text {
-  flex-basis: 100%;
-  font-size: var(--t-sm);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }

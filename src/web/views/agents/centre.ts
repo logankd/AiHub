@@ -7,7 +7,6 @@ import { centreElement, storyStripElement } from './elements.ts';
 import { createEntryElements, describeChatStatus, describeUsage } from './format.ts';
 import { agentsState, placeholderClass, storyFieldClass, storyNameClass } from './state.ts';
 import { createStepper } from './stepper.ts';
-import { renderStoryPills } from './storyPills.ts';
 import { getStoryCostUsd } from './storyCosts.ts';
 
 const narrowQuery = window.matchMedia('(max-width: 900px)');
@@ -147,7 +146,6 @@ export function renderCardCentre(cardId: string, stateText: string, terminalPid:
 }
 
 export function renderStoryStrip(session: SessionView | undefined): void {
-  renderStoryPills(session);
   const story = session === undefined ? undefined : agentsState.stories.find(candidate => candidate.session === session.sessionId);
   const chat = session === undefined ? undefined : agentsState.hostedChatRows.find(candidate => candidate.sessionId === session.sessionId);
   const status = session === undefined || story === undefined ? undefined : describeChatStatus(session, story, chat, agentsState.lostChats);

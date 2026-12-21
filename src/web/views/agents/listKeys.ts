@@ -3,12 +3,10 @@ import { answerRequest } from '../../comms.ts';
 import { peekSubject } from '../../shared/triage.ts';
 import { getCapabilities } from '../../shell/needsBadge.ts';
 import { agentsElement } from './elements.ts';
-import { selectSession } from './cards.ts';
 import { refresh } from './refresh.ts';
 import { agentsState } from './state.ts';
 
 const cursorClass = 'is-cursor';
-const sessionRowPrefix = 'session:';
 const cardSelector = '.request-card[data-card-id], .agent-panel[data-card-id]';
 
 function listCardElements(): HTMLElement[] {
@@ -82,15 +80,6 @@ export const agentsListKeys = {
 
     if (findCursorRequestCard() !== undefined) {
       peekCursorRequest();
-      return;
-    }
-
-    if (agentsState.cursorCardId.startsWith(sessionRowPrefix)) {
-      const cursorSession = agentsState.latestSessions.find(candidate => `${sessionRowPrefix}${candidate.pid}` === agentsState.cursorCardId);
-      if (cursorSession !== undefined) {
-        selectSession(cursorSession);
-      }
-
       return;
     }
 
