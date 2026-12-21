@@ -268,7 +268,17 @@ function resizeTerminal(terminal: HostedTerminal, cols: unknown, rows: unknown):
   diagnostics.detail('pty_resized', { ptyPid: terminal.pid, previousCols, previousRows, cols, rows, viewCount: terminal.clients.size });
 }
 
-export function attach(pid: number, socket: WebSocket): void {
+export function isClaudeChat(pid: number): boolean {
+  return terminals.get(pid)?.kind === 'claude';
+}
+
+export interface AttachOptions {
+  canWrite?: () => boolean;
+  canResize?: boolean;
+  onRefusedInput?: () => void;
+}
+
+export function attach(pid: number, socket: WebSocket, options: AttachOptions = {}): void {
   const terminal = terminals.get(pid)!;
   // The empty write's callback runs once the mirror has parsed every chunk written before it, so the snapshot
   // holds exactly the output up to now; later chunks are held for this socket until the snapshot is sent.
@@ -285,8 +295,18 @@ export function attach(pid: number, socket: WebSocket): void {
     }
 
     if (message.type === 'input') {
+      if (options.canWrite !== undefined && !options.canWrite()) {
+        options.onRefusedInput?.();
+        return;
+      }
+
       terminal.pty.write(message.data);
     } else if (message.type === 'resize') {
+      if (options.canResize === false) {
+        diagnostics.detail('pty_resize_ignored', { ptyPid: terminal.pid, reason: 'this view may not resize the terminal', meaning: 'a read-only phone view asked for a size; the desk size is kept' });
+        return;
+      }
+
       resizeTerminal(terminal, message.cols, message.rows);
     }
   });

@@ -7,6 +7,8 @@ import { listChats } from './hostedChats.ts';
 import type { HostedChatRow } from './hostedChats.ts';
 import { createNotificationStore, defaultPort } from './notificationStore.ts';
 import type { NotificationStore } from './notificationStore.ts';
+import type { ChannelReading, PlannedPush, planPush } from './pushQueue.ts';
+import type { PushPayload, SendOutcome } from './pushSender.ts';
 import { redactSecrets } from './redact.ts';
 import { logEvidence, logRunEvent, readRunId } from './runLog.ts';
 import { buildSlackLine, planSlack, slackOverflowLine } from './slackQueue.ts';
@@ -56,6 +58,41 @@ export interface OpenSnapshot {
   requests: RequestInput[];
 }
 
+export interface PushDelivery {
+  deviceId: string;
+  endpointHost: string;
+  outcome: SendOutcome;
+}
+
+export interface PresenceReading {
+  isDeskPresent: boolean;
+  anyClientLastSeenAt: string | undefined;
+}
+
+export interface PushChannelHooks {
+  readChannel: () => ChannelReading;
+  planPush: typeof planPush;
+  sendPush: (payload: PushPayload) => Promise<PushDelivery[]>;
+  readPresence?: () => PresenceReading;
+}
+
+interface CollectedState {
+  openEvents: OpenEvent[];
+  sessionLostEvents: SessionLostInput[];
+  storyById: Map<string, stories.StoryState>;
+}
+
+interface NotifierOverrides {
+  store?: NotificationStore;
+  collect?: (commsStore: AgentCommsStore, sessionLostInputs: SessionLostInput[]) => Promise<CollectedState>;
+  sendSlack?: typeof slackSender.send;
+}
+
+const pushTimerMilliseconds = 30000;
+let pushChannel: PushChannelHooks | undefined;
+let lastLoggedChannel: ChannelReading | undefined;
+let hasLoggedMissingPresence = false;
+const heldLoggedKeys = new Set<string>();
 const hashCharacters = 16;
 const staleGapMilliseconds = 5000;
 const sessionLostByStory = new Map<string, SessionLostInput>();
@@ -141,13 +178,13 @@ export function findNewEvents(openEvents: OpenEvent[], sessionLostInputs: Sessio
   return newEvents;
 }
 
-async function sendSlackMessage(slackPlan: SlackPlan, target: string, storyById: Map<string, stories.StoryState>): Promise<void> {
+async function sendSlackMessage(slackPlan: SlackPlan, target: string, storyById: Map<string, stories.StoryState>, overrides: NotifierOverrides | undefined): Promise<void> {
   const text = slackPlan.isOverflow ? slackOverflowLine : buildSlackLine(slackPlan.eventsToSend);
   const eventKeys = slackPlan.eventsToSend.map(event => event.key);
   const storyIds = [...new Set(slackPlan.eventsToSend.flatMap(event => (event.story === undefined ? [] : [event.story])))];
   let result: SlackSendResult;
   try {
-    result = await slackSender.send({ target, text, caller: 'notifier' });
+    result = await (overrides?.sendSlack ?? slackSender.send)({ target, text, caller: 'notifier' });
   } catch (error) {
     result = { isSuccess: false, reasons: [`the sender could not run: ${String(error)}`] };
   }
@@ -176,10 +213,75 @@ async function sendSlackMessage(slackPlan: SlackPlan, target: string, storyById:
   }
 }
 
-async function runPassNow(commsStore: AgentCommsStore, sessionLostInputs: SessionLostInput[]): Promise<void> {
-  const dataFolder = join(import.meta.dirname, '..', '..', 'data');
-  notificationStore ??= createNotificationStore({ dataFolder, port: Number(process.env.AIHUB_PORT ?? defaultPort) });
-  const store = notificationStore;
+function logChannelIfChanged(reading: ChannelReading): void {
+  if (lastLoggedChannel?.channel === reading.channel && lastLoggedChannel.subscriptions === reading.subscriptions) {
+    return;
+  }
+
+  lastLoggedChannel = reading;
+  diagnostics.log('notify_channel', { channel: reading.channel, subscriptions: reading.subscriptions, reason: reading.reason, meaning: reading.channel === 'push' ? 'new gates, requests and lost sessions go to the paired phones as push; no Slack direct message is sent for them' : 'new gates, requests and lost sessions go to Slack direct messages as before' });
+}
+
+function readPresenceNow(hooks: PushChannelHooks): PresenceReading {
+  if (hooks.readPresence === undefined) {
+    if (!hasLoggedMissingPresence) {
+      hasLoggedMissingPresence = true;
+      diagnostics.warn('push_presence_reader_missing', { meaning: 'no desk presence reader is wired, so the desk counts as not present', action: 'push is sent without the one-minute desk hold' });
+    }
+
+    return { isDeskPresent: false, anyClientLastSeenAt: undefined };
+  }
+
+  return hooks.readPresence();
+}
+
+function logPushDeliveries(event: OpenEvent, deliveries: PushDelivery[]): void {
+  for (const delivery of deliveries) {
+    const details = { kind: event.kind, key: event.key, deviceId: delivery.deviceId, endpointHost: delivery.endpointHost, status: delivery.outcome };
+    if (delivery.outcome === 'sent') {
+      diagnostics.log('push_sent', { ...details, meaning: 'one push for this event left for the phone with ids only' });
+    } else if (delivery.outcome === 'failed') {
+      diagnostics.warn('push_failed', { ...details, action: 'not retried; the need stays on the Needs list' });
+    } else {
+      diagnostics.log('push_not_delivered', { ...details, meaning: 'the subscription was removed, replaced or refused before or during the send', action: 'not retried; with no subscription left the next pass falls back to Slack' });
+    }
+  }
+}
+
+async function sendPlannedPushes(hooks: PushChannelHooks, pushes: PlannedPush[]): Promise<void> {
+  for (const { event, payload } of pushes) {
+    try {
+      logPushDeliveries(event, await hooks.sendPush(payload));
+    } catch (error) {
+      diagnostics.warn('push_failed', { kind: event.kind, key: event.key, reason: String(error), action: 'not retried; the need stays on the Needs list' });
+    }
+  }
+}
+
+async function runPushStep(hooks: PushChannelHooks, store: NotificationStore, openEvents: OpenEvent[], sessionLostEvents: OpenEvent[]): Promise<void> {
+  const presence = readPresenceNow(hooks);
+  const pushPlan = hooks.planPush(openEvents, sessionLostEvents, store, { isDeskPresent: presence.isDeskPresent, count: openEvents.length }, Date.now());
+  for (const event of pushPlan.held) {
+    if (!heldLoggedKeys.has(event.key)) {
+      heldLoggedKeys.add(event.key);
+      diagnostics.log('push_held', { kind: event.kind, key: event.key, reason: 'desk_present', isClientPresent: presence.isDeskPresent, anyClientLastSeenAt: presence.anyClientLastSeenAt ?? null, meaning: 'the desk had focus within the last minute, so this event waits unmarked and is sent once the desk has been away for a minute and the event is still open' });
+    }
+  }
+
+  for (const event of pushPlan.capped) {
+    diagnostics.warn('push_failed', { kind: event.kind, key: event.key, reason: 'hourly_cap', action: 'not retried; the need stays on the Needs list' });
+  }
+
+  if (pushPlan.isStoreChanged) {
+    await store.save();
+  }
+
+  if (pushPlan.pushes.length > 0) {
+    void sendPlannedPushes(hooks, pushPlan.pushes);
+  }
+}
+
+async function collectOpenState(commsStore: AgentCommsStore, sessionLostInputs: SessionLostInput[]): Promise<CollectedState> {
   for (const sessionLostInput of sessionLostInputs) {
     sessionLostByStory.set(sessionLostInput.story, sessionLostInput);
   }
@@ -217,8 +319,14 @@ async function runPassNow(commsStore: AgentCommsStore, sessionLostInputs: Sessio
   }
 
   const openEvents = listOpenEvents({ gates, chatRows, requests });
+  return { openEvents, sessionLostEvents: [...sessionLostByStory.values()], storyById };
+}
+
+async function runPassNow(commsStore: AgentCommsStore, sessionLostInputs: SessionLostInput[], overrides: NotifierOverrides | undefined): Promise<void> {
+  const dataFolder = join(import.meta.dirname, '..', '..', 'data');
+  const store = overrides?.store ?? (notificationStore ??= createNotificationStore({ dataFolder, port: Number(process.env.AIHUB_PORT ?? defaultPort) }));
+  const { openEvents, sessionLostEvents, storyById } = await (overrides?.collect ?? collectOpenState)(commsStore, sessionLostInputs);
   latestOpenEvents = openEvents;
-  const sessionLostEvents = [...sessionLostByStory.values()];
   const nowIso = new Date().toISOString();
 
   if (store.isFresh) {
@@ -255,7 +363,14 @@ async function runPassNow(commsStore: AgentCommsStore, sessionLostInputs: Sessio
     await store.save();
   }
 
-  if (!isSlackSending) {
+  const channelReading = pushChannel === undefined ? undefined : pushChannel.readChannel();
+  if (channelReading !== undefined) {
+    logChannelIfChanged(channelReading);
+  }
+
+  if (pushChannel !== undefined && channelReading?.channel === 'push') {
+    await runPushStep(pushChannel, store, openEvents, sessionLostEvents.map(buildSessionLostEvent));
+  } else if (!isSlackSending) {
     const slackSettings = config.readSlackSettings((await config.readConfig()).config);
     const slackPlan = planSlack(openEvents, sessionLostEvents.map(buildSessionLostEvent), store, slackSettings, Date.now());
     if (slackPlan.isStoreChanged) {
@@ -264,7 +379,7 @@ async function runPassNow(commsStore: AgentCommsStore, sessionLostInputs: Sessio
 
     if (slackPlan.eventsToSend.length > 0 || slackPlan.isOverflow) {
       isSlackSending = true;
-      void sendSlackMessage(slackPlan, slackSettings.target, storyById).finally(() => {
+      void sendSlackMessage(slackPlan, slackSettings.target, storyById, overrides).finally(() => {
         isSlackSending = false;
       });
     }
@@ -276,8 +391,8 @@ async function runPassNow(commsStore: AgentCommsStore, sessionLostInputs: Sessio
     .map(event => ({ ...event, notifiedAt: stored[event.key].notifiedAt }));
 }
 
-export function runPass(commsStore: AgentCommsStore, sessionLostInputs: SessionLostInput[] = []): Promise<void> {
-  const pass = passChain.then(() => runPassNow(commsStore, sessionLostInputs));
+export function runPass(commsStore: AgentCommsStore, sessionLostInputs: SessionLostInput[] = [], overrides?: NotifierOverrides): Promise<void> {
+  const pass = passChain.then(() => runPassNow(commsStore, sessionLostInputs, overrides));
   passChain = pass.then(
     () => {
       lastPassEndedAt = Date.now();
@@ -293,6 +408,32 @@ export async function runPassIfStale(commsStore: AgentCommsStore): Promise<void>
   if (Date.now() - lastPassEndedAt > staleGapMilliseconds) {
     await runPass(commsStore);
   }
+}
+
+export function setPushChannel(hooks: PushChannelHooks | undefined): void {
+  pushChannel = hooks;
+  lastLoggedChannel = undefined;
+  heldLoggedKeys.clear();
+}
+
+export function startPushTimer(commsStore: AgentCommsStore, intervalMilliseconds: number = pushTimerMilliseconds): NodeJS.Timeout {
+  diagnostics.log('notify_timer_started', { intervalMilliseconds, meaning: 'while the phone listener runs, a pass is started on this timer whenever the channel is push, so a push leaves even with no desk tab or phone stream open' });
+  return setInterval(() => {
+    const hooks = pushChannel;
+    if (hooks === undefined) {
+      return;
+    }
+
+    const reading = hooks.readChannel();
+    logChannelIfChanged(reading);
+    if (reading.channel !== 'push') {
+      return;
+    }
+
+    runPassIfStale(commsStore).catch(error => {
+      diagnostics.warn('notify_timer_pass_failed', { reason: String(error), action: 'the next tick tries again' });
+    });
+  }, intervalMilliseconds).unref();
 }
 
 export function listOpenEventsNow(): OpenEvent[] {

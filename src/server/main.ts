@@ -22,7 +22,7 @@ import type { AgentRecord, AgentStatus } from './agents.ts';
 import { calendarAdapter } from './calendarAdapter.ts';
 import * as config from './config.ts';
 import { connectorMaximumAttempts, connectorRun, connectorTimeoutMilliseconds, sweepStaleConnectorFolders } from './connectorRun.ts';
-import { readClientLastSeenAt, registerEventRoutes, startLiveEvents } from './events.ts';
+import { isClientPresent, readClientLastSeenAt, registerEventRoutes, startLiveEvents } from './events.ts';
 import { createGmailAdapter } from './gmailAdapter.ts';
 import { createHubRefresh, defaultManualFloorMinutes } from './hubRefresh.ts';
 import { meetingHistoryAdapter } from './meetingHistoryAdapter.ts';
@@ -37,6 +37,7 @@ import { registerLedgerRoutes } from './ledgerRoutes.ts';
 import { createNeedsStore } from './needsStore.ts';
 import { buildNeedsResponse, registerNeedsRoutes } from './needsRoutes.ts';
 import { createRequestAnswerHandler } from './requestAnswer.ts';
+import { createSearchHandler } from './searchRoutes.ts';
 import { calendarSource, openHubStore } from './hubStore.ts';
 import type { HubStore } from './hubStore.ts';
 import * as hostedChats from './hostedChats.ts';
@@ -52,12 +53,21 @@ import { registerSpendRoutes } from './spendRoutes.ts';
 import { readAgentCost, readStoryCost } from './storyCost.ts';
 import { buildTodaySummary } from './todaySummary.ts';
 import type { TodaySummaryDeps } from './todaySummary.ts';
+import { createDeviceStore } from './deviceStore.ts';
+import { createPairing } from './pairing.ts';
+import { planPush, readChannel } from './pushQueue.ts';
+import { announcePushSenderMode, readEndpointHost, sendPush } from './pushSender.ts';
+import { createPushStore } from './pushStore.ts';
+import { startRemoteListener } from './remoteApp.ts';
+import { registerRemoteDeskRoutes } from './remoteDeskRoutes.ts';
+import type { RemoteListenerState } from './remoteDeskRoutes.ts';
 import { readWebMode, registerWebClient } from './webClient.ts';
 import type { TokenTotals } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
 import { findDeskRefusal } from './deskGate.ts';
 import * as mcp from './mcp.ts';
 import * as notifier from './notifier.ts';
+import type { PushDelivery } from './notifier.ts';
 import { logRunEvent, readRunEvents } from './runLog.ts';
 import * as stories from './stories.ts';
 import { maxNameQueryLength, resolveSessions } from './sessionResolve.ts';
@@ -513,7 +523,7 @@ if (hubStoreHolder.store !== undefined) {
   });
 }
 
-registerHubRoutes(app, {
+const hubRoutesOptions = {
   storeHolder: hubStoreHolder,
   hubRefresh,
   readSettings: readHubSettingsNow,
@@ -521,12 +531,13 @@ registerHubRoutes(app, {
     await notifier.runPassIfStale(mcp.agentCommsStore);
     return notifier.listOpenEventsNow();
   },
-});
+};
+registerHubRoutes(app, hubRoutesOptions);
 const hubChatsFolder = join(repoFolder, 'data', 'hub-chats');
 const hubLaunchers = createHubLaunchers({ fakeLaunchPath: process.env.AIHUB_HUB_FAKE_LAUNCH });
 registerHubActionRoutes(app, { storeHolder: hubStoreHolder, chatsFolder: hubChatsFolder, launchers: hubLaunchers, readStoryRoot: async () => (await config.readConfig()).config.storyRoots[0], readSettings: readHubSettingsNow });
 registerLedgerRoutes(app, { readConfig: async () => (await config.readConfig()).config });
-registerNeedsRoutes(app, {
+const needsHandlers = registerNeedsRoutes(app, {
   listStories: () => stories.listStories(),
   listRequests: storyRef => mcp.agentCommsStore.listRequests(storyRef),
   listAgents: story => mcp.agentCommsStore.listAgents(story),
@@ -863,14 +874,15 @@ app.get('/api/stories/:story/messages', async (request, response) => {
   response.json({ items: await mcp.agentCommsStore.readItems(storyRef), requests: await mcp.agentCommsStore.listRequests(storyRef), progressByAgentId });
 });
 
-app.post('/api/stories/:story/requests/:id/answer', createRequestAnswerHandler({
+const answerHandler = createRequestAnswerHandler({
   listStories: () => stories.listStories(),
   store: mcp.agentCommsStore,
   rules: mcp.storyRuleStore,
   logRunEvent: async (storyRef, kind, fields) => {
     await logRunEvent(storyRef.folder, storyRef.story, 'aihub', kind, fields);
   },
-}));
+});
+app.post('/api/stories/:story/requests/:id/answer', answerHandler);
 
 app.get('/api/stories/:story/runs', async (request, response) => {
   if (!stories.isStoryId(request.params.story)) {
@@ -1300,6 +1312,45 @@ startLiveEvents({
 });
 registerEventRoutes(app);
 
+const remoteStartConfig = (await config.readConfig()).config;
+const remoteSettings = config.readRemoteSettings(remoteStartConfig, port);
+const remoteDeviceStore = createDeviceStore(join(repoFolder, 'data', `remote-devices-${port}.json`), { removePush: (deviceId, reason) => remotePush?.remove(deviceId, reason) ?? Promise.resolve(false) });
+const remotePairing = createPairing({ deviceStore: remoteDeviceStore });
+const remotePush = remoteSettings === undefined ? undefined : createPushStore({ keysPath: join(repoFolder, 'data', `push-keys-${port}.json`), subscriptionsPath: join(repoFolder, 'data', `push-subscriptions-${port}.json`), host: remoteSettings.host });
+const remoteListenerState: RemoteListenerState = { isListening: false, reason: remoteSettings === undefined ? 'no_config' : webMode === 'dist' ? 'starting' : 'web_mode_dev' };
+if (remotePush !== undefined) {
+  announcePushSenderMode();
+  notifier.setPushChannel({
+    readChannel: () => {
+      const reading = readChannel({ remote: remoteSettings, subscriptionCount: remotePush.list().length });
+      if (reading.channel === 'push' && !remoteListenerState.isListening) {
+        return { channel: 'slack', subscriptions: reading.subscriptions, reason: 'remote_listener_not_listening' };
+      }
+
+      return reading;
+    },
+    planPush,
+    sendPush: async payload => {
+      let needsCount = payload.count;
+      try {
+        needsCount = (await buildNeedsResponse()).needs.length;
+      } catch (error) {
+        console.warn(`AiHub push: the Needs count could not be read (${String(error)}), so the push carries the open event count ${payload.count}`);
+      }
+
+      const deliveries: PushDelivery[] = [];
+      for (const subscription of remotePush.list()) {
+        deliveries.push({ deviceId: subscription.deviceId, endpointHost: readEndpointHost(subscription.endpoint), outcome: await sendPush(remotePush, subscription, { ...payload, count: needsCount }) });
+      }
+
+      return deliveries;
+    },
+    readPresence: () => ({ isDeskPresent: isClientPresent(60000), anyClientLastSeenAt: readClientLastSeenAt()?.toISOString() }),
+  });
+}
+
+registerRemoteDeskRoutes(app, { settings: remoteSettings, readListenerState: () => remoteListenerState, deviceStore: remoteDeviceStore, pairing: remotePairing, push: remotePush, readChannel: () => readChannel({ remote: remoteSettings, subscriptionCount: remotePush?.list().length ?? 0 }) });
+
 app.post('/api/hosted-chats/:sessionId/resume', async (request, response) => {
   const sessionId = request.params.sessionId;
   if (!sessionIdPattern.test(sessionId)) {
@@ -1528,6 +1579,28 @@ httpServer.listen(port, '127.0.0.1', () => {
       diagnostics.warn('hosted_chat_readopt_failed', { reason: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'the remembered chats keep their states; no further chats are re-adopted this boot' });
     })
     .finally(() => hostedChats.startBinding());
+});
+
+const remoteListener = startRemoteListener({ config: remoteStartConfig, webMode, distFolder: join(repoFolder, 'dist', 'web'), deskPort: port, deviceStore: remoteDeviceStore, pairing: remotePairing, push: remotePush, data: {
+  buildNeedsResponse,
+  answerHandler,
+  needsHandlers,
+  listStories: () => stories.listStories(),
+  listChats: () => hostedChats.listChats(),
+  searchHandler: createSearchHandler(hubRoutesOptions),
+  registerEventRoutes,
+}, pty: { attach: terminals.attach, isClaudeChat: terminals.isClaudeChat } });
+if (remoteListener === undefined && remoteSettings !== undefined && webMode === 'dist') {
+  remoteListenerState.reason = 'not_started';
+}
+
+if (remoteListener !== undefined) {
+  notifier.startPushTimer(mcp.agentCommsStore);
+}
+
+void remoteListener?.ready.then(isListening => {
+  remoteListenerState.isListening = isListening;
+  remoteListenerState.reason = isListening ? undefined : 'listen_failed';
 });
 
 const webClient = await webClientReady;

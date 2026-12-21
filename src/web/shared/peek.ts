@@ -64,6 +64,8 @@ function answerPeekRequest(subject: PeekSubject, decision: 'approve' | 'refuse',
   const scope = readScope(subject);
   if (scope === 'story') {
     extras.scope = scope;
+  } else if (decision === 'approve') {
+    extras.scope = 'once';
   }
 
   if (option !== undefined && getCapabilities().answerOption) {

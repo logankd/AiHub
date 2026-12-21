@@ -67,11 +67,19 @@ export interface HubInboxSettings {
   people: string[];
 }
 
+export interface RemoteSettings {
+  host: string;
+  login: string;
+  port: number;
+  push?: { isEnabled: boolean };
+}
+
 export interface AiHubConfig {
   storyRoots: string[];
   prices: Record<string, ModelPrice>;
   slack?: SlackSettings;
   hub?: HubSettings;
+  remote?: RemoteSettings;
 }
 
 export interface ConfigReadResult {
@@ -342,6 +350,10 @@ export function isConfig(value: unknown): value is AiHubConfig {
     return false;
   }
 
+  if (value.remote !== undefined && !isRecord(value.remote)) {
+    return false;
+  }
+
   return Object.values(value.prices).every(
     price => isRecord(price) && priceFields.every(field => typeof price[field] === 'number' && Number.isFinite(price[field]) && price[field] >= 0),
   );
@@ -356,9 +368,44 @@ export function readHubSettings(config: AiHubConfig): HubSettings {
   return { ...hub, brief: config.hub?.brief ?? defaultHubBrief, slack: readHubSlackSettings(hub) };
 }
 
+const remoteHostPattern = /^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$/;
+const remoteLoginPattern = /^\S+$/;
+let lastRemoteProblem: string | undefined;
+
+export function readRemoteSettings(config: AiHubConfig, deskPort: number): RemoteSettings | undefined {
+  const remote: unknown = config.remote;
+  if (remote === undefined) {
+    return undefined;
+  }
+
+  const fields = isRecord(remote) ? remote : {};
+  let failingField: string | undefined;
+  if (typeof fields.host !== 'string' || !remoteHostPattern.test(fields.host)) {
+    failingField = 'host';
+  } else if (typeof fields.login !== 'string' || !remoteLoginPattern.test(fields.login)) {
+    failingField = 'login';
+  } else if (typeof fields.port !== 'number' || !Number.isInteger(fields.port) || fields.port < 1024 || fields.port > 65535 || fields.port === deskPort) {
+    failingField = 'port';
+  } else if (fields.push !== undefined && !(isRecord(fields.push) && typeof fields.push.isEnabled === 'boolean')) {
+    failingField = 'push';
+  }
+
+  if (failingField !== undefined) {
+    if (lastRemoteProblem !== failingField) {
+      lastRemoteProblem = failingField;
+      diagnostics.warn('remote_config_invalid', { field: failingField, action: 'the remote block is treated as unset, so no phone listener starts; the rest of the config loads as written' });
+    }
+
+    return undefined;
+  }
+
+  lastRemoteProblem = undefined;
+  return remote as RemoteSettings;
+}
+
 export function mergeConfigForSave(body: AiHubConfig, diskConfig: AiHubConfig): AiHubConfig {
   const hub = body.hub === undefined ? diskConfig.hub : { ...body.hub, brief: body.hub.brief ?? diskConfig.hub?.brief, slack: body.hub.slack ?? diskConfig.hub?.slack, ledgerFolder: body.hub.ledgerFolder ?? diskConfig.hub?.ledgerFolder, links: body.hub.links ?? diskConfig.hub?.links, connectorCuts: body.hub.connectorCuts ?? diskConfig.hub?.connectorCuts };
-  return { ...body, slack: body.slack ?? diskConfig.slack, hub };
+  return { ...body, slack: body.slack ?? diskConfig.slack, hub, remote: diskConfig.remote };
 }
 
 let lastInvalidConnectorCuts: string | undefined;
@@ -483,7 +530,7 @@ export async function writeConfig(config: AiHubConfig): Promise<void> {
               : { accountAlias: hub.inbox.accountAlias, addressCount: hub.inbox.addresses?.length, trackerSenderCount: hub.inbox.trackerSenders?.length, peopleCount: hub.inbox.people?.length },
           slack: hub.slack === undefined ? undefined : { workspaceAlias: hub.slack.workspaceAlias, channelCount: hub.slack.channels?.length },
         };
-  await writeFile(temporaryPath, JSON.stringify({ storyRoots: config.storyRoots, prices: config.prices, slack, hub }, null, 2));
+  await writeFile(temporaryPath, JSON.stringify({ storyRoots: config.storyRoots, prices: config.prices, slack, hub, remote: config.remote }, null, 2));
   await rename(temporaryPath, configPath);
   cachedConfigRead = undefined;
   clearSharedStories();

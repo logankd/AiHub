@@ -47,6 +47,11 @@ const skeletonClock = createSkeletonClock('settings');
 let removeSkeleton: (() => void) | undefined;
 let saveButtonElement: HTMLButtonElement;
 let statusElement: HTMLElement;
+let devicesStatusElement: HTMLElement;
+let pairButtonElement: HTMLButtonElement;
+let pairPanelElement: HTMLElement;
+let devicesListElement: HTMLElement;
+let pairCountdownTimer: number | undefined;
 
 function createLabeledInput(labelText: string, type: string, attributes: Record<string, string> = {}): { labelElement: HTMLElement; inputElement: HTMLInputElement } {
   const labelElement = createElement('label', 'settings-field');
@@ -261,6 +266,142 @@ async function submitSettings(): Promise<void> {
   }
 }
 
+interface RemoteStatusView {
+  isConfigured: boolean;
+  isListening: boolean;
+  reason?: string;
+  host?: string;
+  notifyChannel?: string;
+  pushSubscriptions?: number;
+}
+
+interface RemoteDeviceView {
+  id: string;
+  label: string;
+  expiresAt: string;
+  lastSeenAt: string;
+}
+
+interface PairStartView {
+  code: string;
+  url: string;
+  qrDataUrl?: string;
+  expiresAt: string;
+}
+
+function clearPairPanel(): void {
+  if (pairCountdownTimer !== undefined) {
+    window.clearInterval(pairCountdownTimer);
+    pairCountdownTimer = undefined;
+  }
+
+  pairPanelElement.replaceChildren();
+  pairPanelElement.hidden = true;
+}
+
+function showPairPanel(pairing: PairStartView): void {
+  clearPairPanel();
+  const countdownElement = createElement('div', 'settings-note');
+  const expiresAt = Date.parse(pairing.expiresAt);
+  const updateCountdown = (): void => {
+    const secondsLeft = Math.ceil((expiresAt - Date.now()) / 1000);
+    if (secondsLeft <= 0) {
+      clearPairPanel();
+      return;
+    }
+
+    countdownElement.textContent = `Valid for ${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, '0')}`;
+  };
+  if (pairing.qrDataUrl !== undefined) {
+    const qrElement = document.createElement('img');
+    qrElement.src = pairing.qrDataUrl;
+    qrElement.alt = 'QR code that pairs a phone';
+    qrElement.className = 'devices-qr';
+    pairPanelElement.append(qrElement);
+  }
+
+  pairPanelElement.append(createElement('div', 'devices-code', pairing.code), createElement('div', 'settings-note', 'Scan the QR code with the phone, or paste this code into the pair page. It works once.'), countdownElement);
+  pairPanelElement.hidden = false;
+  updateCountdown();
+  pairCountdownTimer = window.setInterval(updateCountdown, 1000);
+}
+
+function renderDevices(devices: RemoteDeviceView[]): void {
+  devicesListElement.replaceChildren();
+  if (devices.length === 0) {
+    devicesListElement.append(createElement('div', 'settings-note', 'No phone is paired yet.'));
+    return;
+  }
+
+  for (const device of devices) {
+    const rowElement = createElement('div', 'devices-row');
+    rowElement.append(createElement('span', 'devices-label', device.label), createElement('span', 'settings-note', `last seen ${new Date(device.lastSeenAt).toLocaleString()}, expires ${new Date(device.expiresAt).toLocaleDateString()}`));
+    const revokeButtonElement = createElement('button', '', 'Revoke') as HTMLButtonElement;
+    revokeButtonElement.type = 'button';
+    revokeButtonElement.addEventListener('click', () => {
+      revokeButtonElement.disabled = true;
+      fetch(`/api/remote/devices/${encodeURIComponent(device.id)}`, { method: 'DELETE' }).then(() => refreshDevices()).catch(error => {
+        devicesStatusElement.textContent = `The device could not be revoked: ${String(error)}`;
+      });
+    });
+    rowElement.append(revokeButtonElement);
+    devicesListElement.append(rowElement);
+  }
+}
+
+async function refreshDevices(): Promise<void> {
+  try {
+    const statusResponse = await fetch('/api/remote/status');
+    const isJson = (statusResponse.headers.get('content-type') ?? '').includes('application/json');
+    if (statusResponse.status === 404 || !isJson) {
+      devicesStatusElement.textContent = 'Restart AiHub to use phone access.';
+      pairButtonElement.hidden = true;
+      devicesListElement.replaceChildren();
+      return;
+    }
+
+    const status = await statusResponse.json() as RemoteStatusView;
+    pairButtonElement.hidden = !status.isListening;
+    devicesStatusElement.textContent = status.isListening ? `Phone listener is on for ${status.host}.` : status.isConfigured ? `Phone listener is off (${status.reason ?? 'unknown'}). Set AIHUB_WEB=dist, build the web client and restart AiHub.` : 'Phone access is not set up: add a remote block (host, login, port) to aihub.config.json and restart AiHub.';
+    devicesStatusElement.append(createElement('div', 'devices-notify', status.notifyChannel === 'push' ? `Notifications: push to ${status.pushSubscriptions ?? 0} device(s)` : 'Notifications: Slack DM (no phone subscribed)'));
+    const devicesResponse = await fetch('/api/remote/devices');
+    renderDevices(devicesResponse.ok ? (await devicesResponse.json() as { devices: RemoteDeviceView[] }).devices : []);
+  } catch (error) {
+    devicesStatusElement.textContent = `The phone access status could not be read: ${String(error)}`;
+  }
+}
+
+function buildDevicesSection(): HTMLElement {
+  const devicesSection = createSection('Devices');
+  devicesStatusElement = createElement('div', 'settings-note');
+  pairButtonElement = createElement('button', '', 'Pair a phone') as HTMLButtonElement;
+  pairButtonElement.type = 'button';
+  pairButtonElement.hidden = true;
+  pairButtonElement.addEventListener('click', () => {
+    pairButtonElement.disabled = true;
+    fetch('/api/pair/start', { method: 'POST' })
+      .then(async response => {
+        if (!response.ok) {
+          devicesStatusElement.textContent = `Pairing could not start: ${await readErrorMessage(response)}`;
+          return;
+        }
+
+        showPairPanel(await response.json() as PairStartView);
+      })
+      .catch(error => {
+        devicesStatusElement.textContent = `Pairing could not start: ${String(error)}`;
+      })
+      .finally(() => {
+        pairButtonElement.disabled = false;
+      });
+  });
+  pairPanelElement = createElement('div', 'devices-pair');
+  pairPanelElement.hidden = true;
+  devicesListElement = createElement('div', 'devices-list');
+  devicesSection.append(devicesStatusElement, pairButtonElement, pairPanelElement, devicesListElement);
+  return devicesSection;
+}
+
 function buildForm(): HTMLFormElement {
   const formElement = document.createElement('form');
   formElement.id = 'settings-form';
@@ -351,7 +492,7 @@ function buildForm(): HTMLFormElement {
   const saveRowElement = createElement('div', 'settings-save');
   saveRowElement.append(saveButtonElement, statusElement);
 
-  formElement.append(rootsSection, pricesSection, hubSection, slackSection, briefSection, notificationsSection, profilesSection, saveRowElement);
+  formElement.append(rootsSection, pricesSection, hubSection, slackSection, briefSection, notificationsSection, buildDevicesSection(), profilesSection, saveRowElement);
   formElement.addEventListener('input', () => {
     isFormDirty = true;
   });
@@ -379,6 +520,7 @@ export const settingsView: View = {
   show() {
     skeletonClock.start();
     enableNotificationsButtonElement.hidden = readNotificationPermission() !== 'default';
+    void refreshDevices();
     if (isFormDirty) {
       return;
     }
@@ -389,5 +531,7 @@ export const settingsView: View = {
       removeSkeleton?.();
     });
   },
-  hide() {},
+  hide() {
+    clearPairPanel();
+  },
 };

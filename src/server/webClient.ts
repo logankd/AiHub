@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import type { Server } from 'node:http';
 import { extname, join, relative, sep } from 'node:path';
-import type { Express } from 'express';
+import type { Express, RequestHandler } from 'express';
 import * as diagnostics from './diagnostics.ts';
 
 export type WebMode = 'dev' | 'dist';
@@ -104,6 +104,35 @@ export function loadBuiltFiles(distFolder: string): Map<string, BuiltFile> | und
   return files;
 }
 
+export function createBuiltFilesHandler(files: Map<string, BuiltFile>, options: { transformIndex?: (html: string) => string }): RequestHandler {
+  const indexFile = files.get('/index.html') as BuiltFile;
+  const servedIndexFile: BuiltFile =
+    options.transformIndex === undefined
+      ? indexFile
+      : (() => {
+          const body = Buffer.from(options.transformIndex(indexFile.body.toString('utf8')), 'utf8');
+          return { body, contentType: indexFile.contentType, etag: `"${createHash('sha1').update(body).digest('hex')}"` };
+        })();
+  return (request, response, next) => {
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      next();
+      return;
+    }
+
+    const isAsset = request.path.startsWith('/assets/');
+    const file = request.path === '/index.html' ? servedIndexFile : (files.get(request.path) ?? servedIndexFile);
+    response.set('Content-Type', file.contentType);
+    response.set('ETag', file.etag);
+    response.set('Cache-Control', isAsset && file !== servedIndexFile ? 'public, max-age=31536000, immutable' : 'no-cache');
+    if (request.headers['if-none-match'] === file.etag) {
+      response.status(304).end();
+      return;
+    }
+
+    response.send(file.body);
+  };
+}
+
 export async function registerWebClient(app: Express, options: WebClientOptions): Promise<WebClient> {
   app.use((request, response, next) => {
     if (/^\/(api\/|mcp)/.test(request.path)) {
@@ -130,24 +159,7 @@ export async function registerWebClient(app: Express, options: WebClientOptions)
     }
 
     const indexFile = files.get('/index.html') as BuiltFile;
-    app.use((request, response, next) => {
-      if (request.method !== 'GET' && request.method !== 'HEAD') {
-        next();
-        return;
-      }
-
-      const isAsset = request.path.startsWith('/assets/');
-      const file = files.get(request.path) ?? indexFile;
-      response.set('Content-Type', file.contentType);
-      response.set('ETag', file.etag);
-      response.set('Cache-Control', isAsset && file !== indexFile ? 'public, max-age=31536000, immutable' : 'no-cache');
-      if (request.headers['if-none-match'] === file.etag) {
-        response.status(304).end();
-        return;
-      }
-
-      response.send(file.body);
-    });
+    app.use(createBuiltFilesHandler(files, {}));
     diagnostics.log('web_ready', { mode: 'dist', distFolder: options.distFolder, fileCount: files.size, indexBytes: indexFile.body.length, millisecondsSinceProcessStart: Math.round(performance.now()) });
     return { close: async () => {}, indexEtag: indexFile.etag };
   }

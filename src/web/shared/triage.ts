@@ -95,7 +95,7 @@ export async function answerNeedRequest(need: Need, decision: 'approve' | 'refus
   }
 
   try {
-    const isAnswered = await answerRequest(need.storyId, need.requestId, decision, '');
+    const isAnswered = await answerRequest(need.storyId, need.requestId, decision, '', decision === 'approve' ? { scope: 'once' } : {});
     if (isAnswered) {
       await refreshNeeds();
     }

@@ -8,7 +8,7 @@ import express from 'express';
 import { defaultHubSettings } from '../src/server/config.ts';
 import { openHubStore } from '../src/server/hubStore.ts';
 import type { HubItemInput, HubStore } from '../src/server/hubStore.ts';
-import { groupHits, registerSearchRoutes } from '../src/server/searchRoutes.ts';
+import { createSearchHandler, groupHits, registerSearchRoutes } from '../src/server/searchRoutes.ts';
 import { useTempLogFolder } from './helpers/tempLogFolder.ts';
 import type { TempLogFolder } from './helpers/tempLogFolder.ts';
 
@@ -169,4 +169,24 @@ test('getSearch_TwentyThousandItems_AnswersUnder100Ms', async () => {
 
   assert.equal(secondResponse.body.groups[0].results.length, 30);
   assert.ok(elapsedMilliseconds < maximumMillisecondsForBigIndex, `search took ${elapsedMilliseconds} ms`);
+});
+
+test('createSearchHandler_Query_ReturnsSameBodyAsDeskRoute', async () => {
+  store.upsertItems([buildItem({ externalId: 'handler-item-1', title: 'Pangolin item', text: 'pangolin in a message' })]);
+  const handlerApp = express();
+  handlerApp.get('/api/hub/search', createSearchHandler(
+    { now: () => new Date('2026-12-14T09:00:00.000Z'), storeHolder: { store }, hubRefresh: undefined, readSettings: async () => defaultHubSettings },
+    async () => [storyRoot],
+  ));
+  const handlerServer = handlerApp.listen(0, '127.0.0.1');
+  await new Promise(resolve => handlerServer.once('listening', resolve));
+  const handlerBaseUrl = `http://127.0.0.1:${(handlerServer.address() as AddressInfo).port}`;
+
+  const fromHandler = await getSearch(handlerBaseUrl, 'pangolin');
+  const fromDesk = await getSearch(baseUrl, 'pangolin');
+  handlerServer.close();
+
+  assert.equal(fromHandler.status, 200);
+  assert.ok(fromHandler.body.groups.length > 0);
+  assert.deepEqual(fromHandler.body, fromDesk.body);
 });

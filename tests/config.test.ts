@@ -74,3 +74,31 @@ test('readHubConnectorCuts_NonBooleanValueTwice_FallsBackToDefaultAndWarnsOnce',
   const lines = (await readFile(join(tempFolder, logName), 'utf8')).trim().split('\n').map(line => JSON.parse(line) as Record<string, unknown>);
   assert.equal(lines.filter(line => line.event === 'hub_connector_cuts_invalid').length, 1);
 });
+
+test('mergeConfigForSave_BodyWithRemote_KeepsDiskRemote', async () => {
+  const { mergeConfigForSave } = await import('../src/server/config.ts');
+  const diskRemote = { host: 'aihub-test.example.ts.net', login: 'phone-user@example.com', port: 4436 };
+  const diskConfig = { storyRoots: ['C:\\Sample\\roots\\first'], prices: {}, remote: diskRemote };
+  const body = { storyRoots: ['C:\\Sample\\roots\\first'], prices: {}, remote: { host: 'evil.example.ts.net', login: 'other-user@example.com', port: 4437 } };
+
+  assert.deepEqual(mergeConfigForSave(body, diskConfig).remote, diskRemote);
+});
+
+test('readConfig_BadRemoteBlock_RestOfConfigLoads', async () => {
+  const { readRemoteSettings } = await import('../src/server/config.ts');
+  const slack = { isEnabled: true, target: 'U0AAAAAAAA', delaySeconds: 30 };
+  const badBlocks = [
+    { host: 'aihub-test.example.ts.net', login: 'phone-user@example.com', port: 80 },
+    { host: 'Not A Host', login: 'phone-user@example.com', port: 4436 },
+  ];
+  for (const remote of badBlocks) {
+    await writeFile(configFilePath, JSON.stringify({ storyRoots: ['C:\\Sample\\roots\\third'], prices: {}, slack, remote }));
+
+    const { config, isInvalid } = await readConfig() as { config: { storyRoots: string[]; slack: unknown; remote: Parameters<typeof readRemoteSettings>[0]['remote'] }; isInvalid: boolean };
+
+    assert.equal(isInvalid, false);
+    assert.deepEqual(config.storyRoots, ['C:\\Sample\\roots\\third']);
+    assert.deepEqual(config.slack, slack);
+    assert.equal(readRemoteSettings(config as Parameters<typeof readRemoteSettings>[0], 4317), undefined);
+  }
+});

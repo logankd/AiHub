@@ -1,4 +1,4 @@
-import type { Express } from 'express';
+import type { Express, Request, Response } from 'express';
 import * as config from './config.ts';
 import * as diagnostics from './diagnostics.ts';
 import type { HubRoutesOptions } from './hubRoutes.ts';
@@ -106,19 +106,12 @@ function parseLimit(value: unknown): number | undefined {
   return Math.min(limit, maximumLimit);
 }
 
-export function registerSearchRoutes(
-  app: Express,
-  options: HubRoutesOptions,
-  readStoryRoots: () => Promise<string[]> = async () => (await config.readConfig()).config.storyRoots,
-): void {
-  const startupStore = options.storeHolder.store;
-  if (startupStore !== undefined) {
-    readStoryRoots()
-      .then(storyRoots => startupStore.search.syncStoryFiles(storyRoots))
-      .catch(error => diagnostics.log('search_startup_sync_failed', { error: String(error), meaning: 'the story files are indexed by the first search instead' }));
-  }
+async function readConfiguredStoryRoots(): Promise<string[]> {
+  return (await config.readConfig()).config.storyRoots;
+}
 
-  app.get('/api/hub/search', async (request, response) => {
+export function createSearchHandler(options: HubRoutesOptions, readStoryRoots: () => Promise<string[]> = readConfiguredStoryRoots) {
+  return async function handleSearch(request: Request, response: Response): Promise<void> {
     const store = options.storeHolder.store;
     if (store === undefined) {
       response.status(503).json({ error: unavailableError });
@@ -174,5 +167,20 @@ export function registerSearchRoutes(
         response.status(503).json({ error: 'The search index is unavailable; see search_query_failed in the AiHub log' });
       }
     }
-  });
+  };
+}
+
+export function registerSearchRoutes(
+  app: Express,
+  options: HubRoutesOptions,
+  readStoryRoots: () => Promise<string[]> = readConfiguredStoryRoots,
+): void {
+  const startupStore = options.storeHolder.store;
+  if (startupStore !== undefined) {
+    readStoryRoots()
+      .then(storyRoots => startupStore.search.syncStoryFiles(storyRoots))
+      .catch(error => diagnostics.log('search_startup_sync_failed', { error: String(error), meaning: 'the story files are indexed by the first search instead' }));
+  }
+
+  app.get('/api/hub/search', createSearchHandler(options, readStoryRoots));
 }

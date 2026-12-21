@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { findNewEvents, listOpenEvents } from '../src/server/notifier.ts';
-import type { OpenSnapshot, RequestInput } from '../src/server/notifier.ts';
-import type { RequestKind, RequestStatus } from '../src/server/agentComms.ts';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { findNewEvents, listOpenEvents, runPass, setPushChannel } from '../src/server/notifier.ts';
+import type { OpenEvent, OpenSnapshot, PushChannelHooks, RequestInput } from '../src/server/notifier.ts';
+import type { AgentCommsStore, RequestKind, RequestStatus } from '../src/server/agentComms.ts';
+import { createNotificationStore } from '../src/server/notificationStore.ts';
+import { planPush } from '../src/server/pushQueue.ts';
+import { useTempLogFolder } from './helpers/tempLogFolder.ts';
 
 function snapshotWithGate(gate: string): OpenSnapshot {
   return { gates: [{ story: 'sample-story', runId: 'sample-run', gate, sessionId: 'sample-session' }], chatRows: [], requests: [] };
@@ -82,4 +88,93 @@ test('findNewEvents_SessionLost_ReturnsItOnce', () => {
   assert.equal(firstPass.length, 1);
   assert.equal(firstPass[0].kind, 'session_lost');
   assert.equal(secondPass.length, 0);
+});
+
+const sampleGate: OpenEvent = { key: 'gate:sample-story:run:abc', kind: 'gate', story: 'sample-story', sessionId: 'sample-session', text: 'plan approval' };
+
+async function flushSends(): Promise<void> {
+  for (let turn = 0; turn < 5; turn++) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+}
+
+async function buildPassFixture(options: { isFresh: boolean; outcome: 'sent' | 'failed' }) {
+  const dataFolder = mkdtempSync(join(tmpdir(), 'aihub-notifier-pass-'));
+  const store = createNotificationStore({ dataFolder, port: 2 });
+  if (!options.isFresh) {
+    await store.save();
+  }
+
+  const fixture = { dataFolder, store, pushes: [] as string[], slackCalls: 0, overrides: {} as NonNullable<Parameters<typeof runPass>[2]> };
+  const hooks: PushChannelHooks = {
+    readChannel: () => ({ channel: 'push', subscriptions: 1, reason: 'phone_subscribed' }),
+    planPush,
+    sendPush: async payload => {
+      fixture.pushes.push(payload.id);
+      return [{ deviceId: 'sample-device', endpointHost: 'fcm.googleapis.com', outcome: options.outcome }];
+    },
+    readPresence: () => ({ isDeskPresent: false, anyClientLastSeenAt: undefined }),
+  };
+  setPushChannel(hooks);
+  fixture.overrides = {
+    store,
+    collect: async () => ({ openEvents: [sampleGate], sessionLostEvents: [], storyById: new Map() }),
+    sendSlack: async () => {
+      fixture.slackCalls++;
+      return { isSuccess: true, reasons: [] };
+    },
+  };
+  return fixture;
+}
+
+function endPassFixture(fixture: { dataFolder: string }): void {
+  setPushChannel(undefined);
+  rmSync(fixture.dataFolder, { recursive: true, force: true });
+}
+
+test('runPass_PushChannel_SlackSenderNotCalled', async () => {
+  const fixture = await buildPassFixture({ isFresh: false, outcome: 'sent' });
+  const commsStore = {} as AgentCommsStore;
+  try {
+    await Promise.all([runPass(commsStore, [], fixture.overrides), runPass(commsStore, [], fixture.overrides)]);
+    await flushSends();
+
+    assert.deepEqual(fixture.pushes, [sampleGate.key]);
+    assert.equal(fixture.slackCalls, 0);
+  } finally {
+    endPassFixture(fixture);
+  }
+});
+
+test('runPass_FreshStore_BaselineNoPush', async () => {
+  const fixture = await buildPassFixture({ isFresh: true, outcome: 'sent' });
+  try {
+    await runPass({} as AgentCommsStore, [], fixture.overrides);
+    await flushSends();
+
+    assert.equal(fixture.pushes.length, 0);
+    assert.equal(fixture.slackCalls, 0);
+    assert.equal(fixture.store.get(sampleGate.key)?.isBaseline, true);
+  } finally {
+    endPassFixture(fixture);
+  }
+});
+
+test('runPass_PushFailureNon410_LogsPushFailedNotRetried', async () => {
+  const logFolder = await useTempLogFolder('aihub-notifier-log-');
+  const fixture = await buildPassFixture({ isFresh: false, outcome: 'failed' });
+  try {
+    await runPass({} as AgentCommsStore, [], fixture.overrides);
+    await flushSends();
+    await runPass({} as AgentCommsStore, [], fixture.overrides);
+    await flushSends();
+
+    assert.equal(fixture.pushes.length, 1);
+    const logText = readdirSync(logFolder.path).map(fileName => readFileSync(join(logFolder.path, fileName), 'utf8')).join('\n');
+    assert.match(logText, /push_failed/);
+    assert.match(logText, /not retried; the need stays on the Needs list/);
+  } finally {
+    endPassFixture(fixture);
+    await logFolder.restore();
+  }
 });

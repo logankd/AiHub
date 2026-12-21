@@ -174,14 +174,15 @@ export function createQuestionReplyHandler(deps: NeedsDeps & QuestionReplyDeps) 
   };
 }
 
-export function registerNeedsRoutes(app: Express, deps: NeedsDeps, replyDeps: QuestionReplyDeps): void {
-  registeredDeps = deps;
-  app.post('/api/stories/:story/messages/:id/reply', createQuestionReplyHandler({ ...deps, ...replyDeps }));
-  app.get('/api/needs', async (_request, response) => {
-    response.json(await buildNeedsResponse());
-  });
+export interface NeedsHandlers {
+  handleReply: (request: Request, response: Response) => Promise<void>;
+  handleSeen: (request: Request, response: Response) => Promise<void>;
+}
 
-  app.post('/api/needs/seen', async (request, response) => {
+export function registerNeedsRoutes(app: Express, deps: NeedsDeps, replyDeps: QuestionReplyDeps): NeedsHandlers {
+  registeredDeps = deps;
+  const handleReply = createQuestionReplyHandler({ ...deps, ...replyDeps });
+  async function handleSeen(request: Request, response: Response): Promise<void> {
     const body = request.body as { id?: unknown; inboxOpened?: unknown };
     if (body.inboxOpened === true) {
       const nowIso = new Date().toISOString();
@@ -207,5 +208,12 @@ export function registerNeedsRoutes(app: Express, deps: NeedsDeps, replyDeps: Qu
 
     diagnostics.log('needs_seen', { id: body.id, kind, isKnown, reason: isKnown ? 'the need is hidden until it stops being a candidate' : 'the id is not a current candidate, so nothing was stored' });
     response.json({ isKnown });
+  }
+
+  app.post('/api/stories/:story/messages/:id/reply', handleReply);
+  app.get('/api/needs', async (_request, response) => {
+    response.json(await buildNeedsResponse());
   });
+  app.post('/api/needs/seen', handleSeen);
+  return { handleReply, handleSeen };
 }

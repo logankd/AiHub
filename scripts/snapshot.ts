@@ -63,6 +63,7 @@ interface SnapshotRecord {
   isFakeAgentEnabled: boolean;
   fakeAgents: FakeAgentEntry[];
   serverEnv?: Record<string, string>;
+  isRealPush?: boolean;
   tsxCliPath?: string;
   restarts?: number;
 }
@@ -77,6 +78,7 @@ interface ServerSettings {
   summaryWindowText: string | undefined;
   fakeAgent: { isEnabled: boolean; mode: FakeAgentMode | null; seconds: number | undefined };
   homeFolder: string | null;
+  isRealPush: boolean;
 }
 
 interface SpawnedServer {
@@ -85,12 +87,14 @@ interface SpawnedServer {
   state: { hasExited: boolean; exitCode: number | null };
 }
 
-const serverEnvNames = ['AIHUB_PORT', 'AIHUB_CONFIG', 'AIHUB_WEB', 'AIHUB_DIAGNOSTICS', 'AIHUB_LOG_DIR', 'AIHUB_SUMMARY_WINDOW_MS', 'AIHUB_FAKE_AGENT', 'HOME', 'USERPROFILE'];
-const usage = 'Usage: node scripts/snapshot.ts start [--source <folder>] [--port <n>] [--story <id>] [--synthetic-home] [--no-diagnostics] [--summary-window-ms <n>] [--log-dir <path>] [--web dev|dist] [--no-import-check] [--fake-agent [sleep|throw|die] [--fake-agent-seconds <n>]] | agent <pid> [sleep|throw|die] [--seconds <n>] | restart <pid> [--forget-start-times] | stop <pid> [--remove]';
+const serverEnvNames = ['AIHUB_PORT', 'AIHUB_CONFIG', 'AIHUB_WEB', 'AIHUB_DIAGNOSTICS', 'AIHUB_LOG_DIR', 'AIHUB_SUMMARY_WINDOW_MS', 'AIHUB_FAKE_AGENT', 'AIHUB_PUSH_FAKE_SEND', 'HOME', 'USERPROFILE'];
+const usage = 'Usage: node scripts/snapshot.ts start [--source <folder>] [--port <n>] [--story <id>] [--synthetic-home] [--no-diagnostics] [--summary-window-ms <n>] [--log-dir <path>] [--web dev|dist] [--remote-port <n>] [--no-import-check] [--real-push] [--fake-agent [sleep|throw|die] [--fake-agent-seconds <n>]] | agent <pid> [sleep|throw|die] [--seconds <n>] | restart <pid> [--forget-start-times] | stop <pid> [--remove]';
 const livePort = 4317;
 const firstSnapshotPort = 4318;
 const lastSnapshotPort = 4399;
 const defaultStory = 'zz-snapshot-check';
+const remoteHost = 'aihub-test.example.ts.net';
+const remoteLogin = 'phone-user@example.com';
 const syntheticSessionId = '11111111-2222-4333-8444-555555555555';
 const syntheticSessionPid = 4;
 const storyIdPattern = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -454,6 +458,19 @@ function buildServerEnv(settings: ServerSettings): NodeJS.ProcessEnv {
     seconds: settings.fakeAgent.seconds ?? null,
     meaning: 'the snapshot server passes its environment to the runner, which then starts a node child instead of claude or agy; a pairing with --synthetic-home keeps the real ~/.claude out of the run',
   });
+  const inheritedPushFakeSend = childEnv.AIHUB_PUSH_FAKE_SEND;
+  if (settings.isRealPush) {
+    delete childEnv.AIHUB_PUSH_FAKE_SEND;
+  } else {
+    childEnv.AIHUB_PUSH_FAKE_SEND = join(settings.codeFolder, 'logs', 'push-fake.jsonl');
+  }
+
+  log('snapshot_push_mode_set', {
+    value: childEnv.AIHUB_PUSH_FAKE_SEND ?? null,
+    inheritedValue: inheritedPushFakeSend ?? null,
+    source: settings.isRealPush ? '--real-push, so the variable is removed and a push goes to the phone vendor service for real' : 'default, so every push is appended to this file and sent nowhere',
+    meaning: 'a snapshot never calls a real push service unless --real-push was given',
+  });
   if (settings.homeFolder !== null) {
     childEnv.HOME = settings.homeFolder;
     childEnv.USERPROFILE = settings.homeFolder;
@@ -603,6 +620,19 @@ async function start(): Promise<void> {
   }
 
   const port = await choosePort(readOption('--port'));
+  const remotePortText = readOption('--remote-port');
+  let remotePort: number | undefined;
+  if (remotePortText !== undefined) {
+    remotePort = Number(remotePortText);
+    if (!/^\d+$/.test(remotePortText) || remotePort < 1024 || remotePort > 65535 || remotePort === livePort || remotePort === port) {
+      fail(`--remote-port ${remotePortText} is not a port number from 1024 to 65535 that differs from ${livePort} and from the snapshot port ${port}.`);
+    }
+
+    if (!(await isPortFree(remotePort))) {
+      fail(`--remote-port ${remotePortText} is in use. Pick another port.`, { remotePort });
+    }
+  }
+
   const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..*$/, '').replace('T', '-');
   const folder = join(snapshotsFolder, `${port}-${stamp}`);
   const codeFolder = join(folder, 'code');
@@ -653,7 +683,12 @@ async function start(): Promise<void> {
   writeFileSync(join(storyFolder, 'runs', `${runId}.jsonl`), '');
   log('snapshot_story_written', { repoFolder, storyRoot, story, storyFolder, sessionId: syntheticSessionId, runId, files: ['state.md', `runs/${runId}.jsonl`], isGitRepo: existsSync(join(repoFolder, '.git')) });
 
-  writeFileSync(configPath, JSON.stringify({ storyRoots: [storyRoot], prices: {} }, null, 2));
+  const remoteConfig = remotePort === undefined ? undefined : { host: remoteHost, login: remoteLogin, port: remotePort };
+  writeFileSync(configPath, JSON.stringify({ storyRoots: [storyRoot], prices: {}, remote: remoteConfig }, null, 2));
+  if (remoteConfig !== undefined) {
+    log('snapshot_remote_configured', { remotePort: remoteConfig.port, host: remoteConfig.host, loginIsPlaceholder: true, simulatedServeHeaders: { Host: remoteConfig.host, 'Tailscale-User-Login': remoteConfig.login, 'Sec-Fetch-Site': 'same-origin', 'Origin (writes)': `https://${remoteConfig.host}`, 'X-AiHub (writes)': '1' }, meaning: 'the phone listener starts only with --web dist; send these headers with curl or node to 127.0.0.1:<remote port> to simulate tailscale serve' });
+  }
+
   const writtenConfig = JSON.parse(readFileSync(configPath, 'utf8')) as { storyRoots: string[] };
   log('snapshot_config_written', { configPath, storyRoots: writtenConfig.storyRoots, isRoundTripExact: writtenConfig.storyRoots[0] === storyRoot, how: 'JSON.stringify, so backslashes survive' });
 
@@ -680,7 +715,7 @@ async function start(): Promise<void> {
     log('snapshot_web_built', { codeFolder, distFolder: join(codeFolder, 'dist', 'web') });
   }
 
-  const settings: ServerSettings = { port, configPath, webMode, codeFolder, isDiagnosticsEnabled, logDirText, summaryWindowText, fakeAgent: { isEnabled: fakeAgent.isEnabled, mode: fakeAgent.mode, seconds: fakeAgent.seconds }, homeFolder };
+  const settings: ServerSettings = { port, configPath, webMode, codeFolder, isDiagnosticsEnabled, logDirText, summaryWindowText, fakeAgent: { isEnabled: fakeAgent.isEnabled, mode: fakeAgent.mode, seconds: fakeAgent.seconds }, homeFolder, isRealPush: process.argv.includes('--real-push') };
   const childEnv = buildServerEnv(settings);
   const server = await spawnServer(childEnv, settings, tsxCliPath, serverOutputPath);
   const pid = server.pid;
@@ -705,6 +740,7 @@ async function start(): Promise<void> {
     isFakeAgentEnabled: fakeAgent.isEnabled,
     fakeAgents: [],
     serverEnv: pickServerEnv(childEnv),
+    isRealPush: settings.isRealPush,
     tsxCliPath,
     restarts: 0,
   };
@@ -820,6 +856,7 @@ async function restart(): Promise<void> {
     summaryWindowText: serverEnv.AIHUB_SUMMARY_WINDOW_MS,
     fakeAgent: { isEnabled: record.isFakeAgentEnabled, mode: null, seconds: undefined },
     homeFolder: record.homeFolder,
+    isRealPush: record.isRealPush === true,
   };
   const childEnv = buildServerEnv(settings);
   const server = await spawnServer(childEnv, settings, record.tsxCliPath, record.serverOutputPath);

@@ -1,0 +1,251 @@
+.phone-root {
+  padding: env(safe-area-inset-top, 0) env(safe-area-inset-right, 0) env(safe-area-inset-bottom, 0) env(safe-area-inset-left, 0);
+}
+
+.phone-pair,
+.phone-paired {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-width: 480px;
+  margin: 0 auto;
+  padding: 24px 16px;
+}
+
+.phone-pair input {
+  min-height: 44px;
+  font-size: 16px;
+}
+
+.phone-pair-button {
+  min-height: 44px;
+  font-size: 16px;
+}
+
+.phone-pair-status {
+  color: var(--fg-muted);
+}
+
+.devices-pair {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.devices-qr {
+  width: 200px;
+  height: 200px;
+  background: #fff;
+}
+
+.devices-code {
+  font-family: monospace;
+  font-size: 16px;
+  user-select: all;
+}
+
+.devices-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.devices-label {
+  font-weight: 600;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) [hidden] {
+  display: none !important;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) #rail,
+:is(:root[data-remote], :root[data-phone-preview]) #views {
+  display: none;
+}
+
+:root[data-remote],
+:root[data-phone-preview],
+:is(:root[data-remote], :root[data-phone-preview]) body {
+  overscroll-behavior: contain;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) body {
+  display: block;
+  overflow: hidden;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-root {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  padding-bottom: 0;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) :is(button, a, summary, select, textarea, input:not([type="hidden"])) {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) :is(input, textarea, select) {
+  font-size: 16px;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-shell {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px 16px;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-content > section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 100%;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-heading {
+  margin: 0;
+  font-size: 20px;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-subheading {
+  margin: 0 0 4px;
+  font-size: 16px;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-bar {
+  display: flex;
+  flex: none;
+  padding: 0 env(safe-area-inset-right, 0) env(safe-area-inset-bottom, 0) env(safe-area-inset-left, 0);
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-tab {
+  position: relative;
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  color: var(--fg-muted);
+  text-decoration: none;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-tab[aria-current="page"] {
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-tab-count {
+  padding: 0 6px;
+  border-radius: 10px;
+  background: var(--accent);
+  color: var(--bg);
+  font-size: 12px;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-chat-row,
+:is(:root[data-remote], :root[data-phone-preview]) .phone-back {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  color: var(--fg);
+  text-decoration: none;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-chat-row {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-chat-line,
+:is(:root[data-remote], :root[data-phone-preview]) .phone-story-phase,
+:is(:root[data-remote], :root[data-phone-preview]) .phone-search-detail,
+:is(:root[data-remote], :root[data-phone-preview]) .phone-more-note,
+:is(:root[data-remote], :root[data-phone-preview]) .phone-terminal-title {
+  color: var(--fg-muted);
+  overflow-wrap: anywhere;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-story-row,
+:is(:root[data-remote], :root[data-phone-preview]) .phone-search-row,
+:is(:root[data-remote], :root[data-phone-preview]) .phone-more-block {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-story-gate {
+  color: var(--accent);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-search-heading {
+  color: var(--fg-muted);
+  font-size: 13px;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-terminal {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-terminal-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--surface-muted);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-terminal-scroll {
+  flex: 1;
+  min-height: 240px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--terminal-bg, #161a22);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-keyrow {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-key {
+  flex: 1;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-key[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--bg);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) dialog.peek {
+  inset: auto 0 0 0;
+  width: 100vw;
+  height: auto;
+  max-height: 85dvh;
+  padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  border-radius: 12px 12px 0 0;
+  overscroll-behavior: contain;
+}

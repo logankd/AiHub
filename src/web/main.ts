@@ -6,6 +6,7 @@ import { startAppBar } from './shell/appBar.ts';
 import { startNeedsPoll } from './shell/needsBadge.ts';
 import { renderRail } from './shell/rail.ts';
 import { startRouter } from './shell/router.ts';
+import { isPhoneShell } from './phone/remoteMode.ts';
 import { openPeek } from './shared/peek.ts';
 import { registerPeek } from './shared/triage.ts';
 import { agentsView } from './views/agents.ts';
@@ -22,24 +23,32 @@ import { todayView } from './views/today.ts';
 
 const views = [needsView, todayView, meetingsView, agentsView, storiesView, inboxView, slackView, tasksView, spendView, settingsView, ledgerView];
 
-renderRail();
-if (document.querySelector('#needs-view') === null) {
-  const needsSection = document.createElement('section');
-  needsSection.id = 'needs-view';
-  needsSection.dataset.view = 'needs';
-  needsSection.hidden = true;
-  document.querySelector('#views')?.prepend(needsSection);
+function startDesk(): void {
+  renderRail();
+  if (document.querySelector('#needs-view') === null) {
+    const needsSection = document.createElement('section');
+    needsSection.id = 'needs-view';
+    needsSection.dataset.view = 'needs';
+    needsSection.hidden = true;
+    document.querySelector('#views')?.prepend(needsSection);
+  }
+
+  for (const view of views) {
+    view.mount(document.querySelector<HTMLElement>(`#${view.route}-view`)!);
+  }
+
+  startRouter(views);
+  startBadgePoll();
+  startNeedsPoll();
+  registerPeek(openPeek);
+  installKeys();
+  startAppBar();
+  setUpInstallButton();
+  setUpEnableButton();
 }
 
-for (const view of views) {
-  view.mount(document.querySelector<HTMLElement>(`#${view.route}-view`)!);
+if (isPhoneShell()) {
+  void import('./phone/start.ts').then(module => module.startPhone());
+} else {
+  startDesk();
 }
-
-startRouter(views);
-startBadgePoll();
-startNeedsPoll();
-registerPeek(openPeek);
-installKeys();
-startAppBar();
-setUpInstallButton();
-setUpEnableButton();
