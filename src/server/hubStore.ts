@@ -260,6 +260,9 @@ export interface HubStore {
   patchItem(source: string, externalId: string, patch: PatchItemInput): HubItemRow | undefined;
   patchThread(source: string, threadId: string, patch: { state: string; snoozeUntil: string | null }, untilTime: string): number;
   countNewAsks(): { source: string; count: number }[];
+  countNewItems(source: string, excludedKind?: string): number;
+  countItemsSince(source: string, sinceIso: string): number;
+  countTasksSince(sinceIso: string): number;
   readChangeStamp(): number;
   wakeSnoozedItems(now: Date): number;
   readLastFetchedAt(source: string): Date | undefined;
@@ -352,6 +355,9 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
   const patchItemStatement = database.prepare('UPDATE items SET state = ?, snooze_until = ?, kind_override = ? WHERE source = ? AND external_id = ?');
   const patchThreadStatement = database.prepare("UPDATE items SET state = ?, snooze_until = ? WHERE source = ? AND thread_id = ? AND time <= ? AND (? = 0 OR state <> 'done')");
   const countNewAsksStatement = database.prepare("SELECT source, COUNT(*) AS ask_count FROM items WHERE state = 'new' AND COALESCE(kind_override, kind) = 'ask' GROUP BY source ORDER BY source");
+  const countNewItemsStatement = database.prepare("SELECT COUNT(*) AS item_count FROM items WHERE source = ?1 AND state = 'new' AND (?2 IS NULL OR COALESCE(kind_override, kind) <> ?2)");
+  const countItemsSinceStatement = database.prepare('SELECT COUNT(*) AS item_count FROM items WHERE source = ? AND first_seen_at > ?');
+  const countTasksSinceStatement = database.prepare('SELECT COUNT(*) AS task_count FROM tasks WHERE created_at > ?');
   const readChangeStampStatement = database.prepare('SELECT total_changes() AS changes');
   const wakeSnoozedStatement = database.prepare("UPDATE items SET state = 'new', snooze_until = NULL WHERE state = 'snoozed' AND snooze_until IS NOT NULL AND snooze_until <= ?");
   const readLastFetchedAtStatement = database.prepare('SELECT MAX(fetched_at) AS last_fetched_at FROM items WHERE source = ?');
@@ -636,6 +642,21 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
     countNewAsks() {
       const rows = countNewAsksStatement.all() as { source: string; ask_count: number }[];
       return rows.map(row => ({ source: row.source, count: row.ask_count }));
+    },
+
+    countNewItems(source, excludedKind) {
+      const row = countNewItemsStatement.get(source, excludedKind ?? null) as { item_count: number | bigint };
+      return Number(row.item_count);
+    },
+
+    countItemsSince(source, sinceIso) {
+      const row = countItemsSinceStatement.get(source, sinceIso) as { item_count: number | bigint };
+      return Number(row.item_count);
+    },
+
+    countTasksSince(sinceIso) {
+      const row = countTasksSinceStatement.get(sinceIso) as { task_count: number | bigint };
+      return Number(row.task_count);
     },
 
     readChangeStamp() {

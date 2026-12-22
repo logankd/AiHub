@@ -1,5 +1,6 @@
 import type { View } from '../shared/types.ts';
 import { markCurrentRoute } from './rail.ts';
+import { markSectionOpened } from './unread.ts';
 
 export const routes = ['needs', 'today', 'meetings', 'agents', 'stories', 'inbox', 'slack', 'tasks', 'spend', 'settings', 'ledger'] as const;
 
@@ -46,6 +47,7 @@ function applyRoute(): void {
   activeView = registeredViews.find(view => view.route === route);
   markCurrentRoute(route);
   activeView?.show(params);
+  void markSectionOpened(route);
   window.dispatchEvent(new Event('resize'));
 }
 

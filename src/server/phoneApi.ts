@@ -22,6 +22,7 @@ export interface PhoneDataDeps {
   searchHandler: AsyncHandler;
   registerEventRoutes: (mount: Router) => void;
   isUnlocked: (deviceId: string) => boolean;
+  readTheme?: () => string;
 }
 
 interface PhoneApiDeps {
@@ -326,6 +327,10 @@ function mountDataRoutes(router: Router, deps: PhoneApiDeps, data: PhoneDataDeps
   router.get('/api/needs', async (_request, response) => {
     const body = await data.buildNeedsResponse();
     response.json({ ...body, capabilities: { ...body.capabilities, answerScope: false } });
+  });
+
+  router.get('/api/ui/theme', (_request, response) => {
+    response.json({ theme: data.readTheme?.() ?? 'system' });
   });
 
   router.post('/api/needs/seen', async (request, response) => {

@@ -40,7 +40,7 @@ export function createHubLaunchers(options: { fakeLaunchPath: string | undefined
 
       const executablePath = claudeExecutablePath();
       if (!executablePath.toLowerCase().endsWith('.exe')) {
-        throw new Error(`The claude executable is ${executablePath}, not an .exe; free text in the seed is only safe through node-pty to an .exe, so no Draft reply or Prep chat can open. Install the native claude.exe.`);
+        throw new Error(`The claude executable is ${executablePath}, not an .exe; free text in the seed is only safe through node-pty to an .exe, so no Draft reply chat can open. Install the native claude.exe.`);
       }
 
       const terminal = await terminals.launch(claudeSource.newChatCommand(request.args), request.cwd, 'claude', { loggedArgs: request.loggedArgs });

@@ -45,6 +45,17 @@ export interface SessionsResponse {
   headless: SessionSummary[];
 }
 
+export interface UnreadCounts {
+  today: number;
+  meetings: number;
+  agents: number;
+  stories: number;
+  inbox: number;
+  slack: number;
+  tasks: number;
+  ledger: number;
+}
+
 export interface RunDetail {
   transcript: TranscriptView;
   tokens?: TokenTotals;

@@ -1,4 +1,5 @@
 import { createElement } from '../shared/dom.ts';
+import { applyTheme, loadTheme, readCachedTheme } from '../shared/theme.ts';
 import { startNeedsPoll } from '../shell/needsBadge.ts';
 import { installRemoteFetch } from './api.ts';
 import { startPhoneLive } from './live.ts';
@@ -70,7 +71,13 @@ async function showCurrentPage(rootElement: HTMLElement): Promise<void> {
 }
 
 export function startPhone(): void {
-  document.documentElement.dataset.theme = 'dark';
+  applyTheme(readCachedTheme());
+  void loadTheme();
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      void loadTheme();
+    }
+  });
   if (isPhonePreview()) {
     document.documentElement.dataset.phonePreview = '1';
   }

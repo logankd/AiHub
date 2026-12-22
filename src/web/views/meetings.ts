@@ -7,7 +7,7 @@ import { createSkeleton, createSkeletonClock } from '../shared/skeleton.ts';
 import { findLastRefreshedAt, formatRefreshedAgo, readFlooredText, startAgoText } from '../shared/refreshedAgo.ts';
 import type { View } from '../shared/types.ts';
 import { createPollLoop } from '../shell/poller.ts';
-import { prepMeeting } from './hubActions.ts';
+import { parseOpenNotes, serialiseOpenNotes, withNoteOpen } from './meetingNotesState.ts';
 
 type Agenda = ReturnType<typeof buildAgenda>;
 type AgendaDay = Agenda['days'][number];
@@ -20,6 +20,7 @@ const refetchIntervalMilliseconds = 60000;
 const runPollIntervalMilliseconds = 2000;
 const millisecondsPerDay = 86400000;
 const meetingRunSources = ['calendar', 'notes'];
+const openNotesStorageKey = 'aihub.openMeetingNotes';
 let contentElement: HTMLElement | undefined;
 let refreshButton: HTMLButtonElement | undefined;
 let refreshStatusElement: HTMLElement | undefined;
@@ -133,8 +134,28 @@ function cleanSummary(summary: string): string {
   return summary.replaceAll('**', '').replace(/ +$/gm, '');
 }
 
-function createNotes(notes: AgendaNotes): HTMLElement {
-  const notesElement = createElement('div', 'meetings-notes');
+function readStoredOpenNotes(): Set<string> {
+  try {
+    return parseOpenNotes(localStorage.getItem(openNotesStorageKey));
+  } catch (error) {
+    console.debug(`AiHub meetings: could not read ${openNotesStorageKey} (${(error as Error).message}); every notes block starts closed`);
+    return new Set();
+  }
+}
+
+function storeOpenNote(eventId: string, isOpen: boolean): void {
+  try {
+    localStorage.setItem(openNotesStorageKey, serialiseOpenNotes(withNoteOpen(readStoredOpenNotes(), eventId, isOpen)));
+  } catch (error) {
+    console.debug(`AiHub meetings: could not save ${openNotesStorageKey} (${(error as Error).message}); the open state of event ${eventId} is not remembered`);
+  }
+}
+
+function createNotes(eventId: string, notes: AgendaNotes): HTMLElement {
+  const notesElement = createElement('details', 'meetings-notes') as HTMLDetailsElement;
+  notesElement.open = readStoredOpenNotes().has(eventId);
+  notesElement.addEventListener('toggle', () => storeOpenNote(eventId, notesElement.open));
+  notesElement.append(createElement('summary', 'meetings-attendees-summary', 'Notes'));
   if (typeof notes.summary === 'string') {
     notesElement.append(createElement('div', 'meetings-notes-label', 'Summary'), createElement('div', 'meetings-notes-summary', cleanSummary(notes.summary)));
   }
@@ -188,13 +209,6 @@ function createEventCard(event: AgendaEvent, timeZone: string): HTMLElement {
     detailElement.append(calendarLink);
   }
 
-  if (!event.isPast) {
-    const prepButton = createElement('button', 'meetings-prep', 'Prep') as HTMLButtonElement;
-    prepButton.type = 'button';
-    prepButton.addEventListener('click', () => void prepMeeting(event.id, prepButton, refreshStatusElement));
-    detailElement.append(prepButton);
-  }
-
   cardElement.append(detailElement);
   const attendees = readAttendees(event);
   if (event.attendeeCount > 0) {
@@ -203,7 +217,7 @@ function createEventCard(event: AgendaEvent, timeZone: string): HTMLElement {
 
   // != null: an older or hand-written row can carry notes: null, which createNotes cannot read.
   if (event.notes != null) {
-    cardElement.append(createNotes(event.notes));
+    cardElement.append(createNotes(event.id, event.notes));
   }
 
   return cardElement;

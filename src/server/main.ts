@@ -34,6 +34,9 @@ import { createHubLaunchers } from './hubLaunch.ts';
 import { registerHubRoutes } from './hubRoutes.ts';
 import { startHubScheduler } from './hubScheduler.ts';
 import { registerLedgerRoutes } from './ledgerRoutes.ts';
+import { createLedgerReader, resolveLedgerFolder } from './ledger.ts';
+import { createSharedMemo } from './sharedMemo.ts';
+import { registerUiRoutes } from './uiRoutes.ts';
 import { createNeedsStore } from './needsStore.ts';
 import { buildNeedsResponse, registerNeedsRoutes } from './needsRoutes.ts';
 import { createRequestAnswerHandler } from './requestAnswer.ts';
@@ -424,6 +427,9 @@ async function readHubSettingsNow() {
   return config.readHubSettings((await config.readConfig()).config);
 }
 
+const sharedReadMilliseconds = 1000;
+const listStoriesShared = createSharedMemo('stories', () => stories.listStories(), sharedReadMilliseconds);
+
 const hubLeaseMarginMilliseconds = 30000;
 const hubSummaryLeaseMilliseconds = 75000;
 const millisecondsPerMinute = 60 * 1000;
@@ -535,8 +541,9 @@ const hubRoutesOptions = {
 registerHubRoutes(app, hubRoutesOptions);
 const hubChatsFolder = join(repoFolder, 'data', 'hub-chats');
 const hubLaunchers = createHubLaunchers({ fakeLaunchPath: process.env.AIHUB_HUB_FAKE_LAUNCH });
-registerHubActionRoutes(app, { storeHolder: hubStoreHolder, chatsFolder: hubChatsFolder, launchers: hubLaunchers, readStoryRoot: async () => (await config.readConfig()).config.storyRoots[0], readSettings: readHubSettingsNow });
+registerHubActionRoutes(app, { storeHolder: hubStoreHolder, chatsFolder: hubChatsFolder, launchers: hubLaunchers, readStoryRoot: async () => (await config.readConfig()).config.storyRoots[0] });
 registerLedgerRoutes(app, { readConfig: async () => (await config.readConfig()).config });
+const needsStore = createNeedsStore({ dataFolder: join(repoFolder, 'data'), port });
 const needsHandlers = registerNeedsRoutes(app, {
   listStories: () => stories.listStories(),
   listRequests: storyRef => mcp.agentCommsStore.listRequests(storyRef),
@@ -552,7 +559,7 @@ const needsHandlers = registerNeedsRoutes(app, {
   listLiveSessionIds: async () => new Set((await listSessionsShared()).map(session => session.sessionId)),
   readSettings: readHubSettingsNow,
   hubStore: () => hubStoreHolder.store,
-  needsStore: createNeedsStore({ dataFolder: join(repoFolder, 'data'), port }),
+  needsStore,
 }, {
   readItems: storyRef => mcp.agentCommsStore.readItems(storyRef),
   appendMessage: (storyRef, newItem) => mcp.agentCommsStore.appendItem(storyRef, newItem),
@@ -560,6 +567,33 @@ const needsHandlers = registerNeedsRoutes(app, {
   logRunEvent: async (storyRef, kind, fields) => {
     await logRunEvent(storyRef.folder, storyRef.story, 'aihub', kind, fields);
   },
+});
+
+const ledgerCountReader = createLedgerReader();
+const uiHandlers = registerUiRoutes(app, {
+  needsStore,
+  readOpenGateCount: async () => {
+    await notifier.runPassIfStale(mcp.agentCommsStore);
+    return notifier.listOpenEventsNow().filter(event => event.kind === 'gate' || event.kind === 'request').length;
+  },
+  listStories: () => listStoriesShared(),
+  readSessions: () => buildSessionsResponse(),
+  readLedger: async () => ledgerCountReader.read(resolveLedgerFolder((await config.readConfig()).config)),
+  readHubSources: async () => {
+    const rawConfig = (await config.readConfig()).config;
+    const hubSettings = config.readHubSettings(rawConfig);
+    const store = hubStoreHolder.store;
+    if (store === undefined || !hubSettings.isEnabled) {
+      return { hub: undefined, inboxSource: undefined, slackSource: undefined };
+    }
+
+    return {
+      hub: store,
+      inboxSource: `gmail:${config.readHubInboxSettings(hubSettings).accountAlias}`,
+      slackSource: rawConfig.hub?.slack === undefined ? undefined : `slack:${config.readHubSlackSettings(hubSettings).workspaceAlias}`,
+    };
+  },
+  now: () => new Date(),
 });
 
 app.get('/api/agents', async (request, response) => {
@@ -615,7 +649,7 @@ app.put('/api/config', async (request, response) => {
 });
 
 app.get('/api/stories', async (_request, response) => {
-  response.json(await stories.listStories());
+  response.json(await listStoriesShared());
 });
 
 app.get('/api/stories/:story/findings', async (request, response) => {
@@ -915,14 +949,16 @@ registerSpendRoutes(app, {
   now: () => new Date(),
 });
 
+const buildSessionsResponse = createSharedMemo('sessions', () => buildSessionsResponseFresh(), sharedReadMilliseconds);
+
 app.get('/api/sessions', async (_request, response) => {
   response.json(await buildSessionsResponse());
 });
 
-async function buildSessionsResponse() {
+async function buildSessionsResponseFresh() {
   const sessionLists = await Promise.all(sources.map(source => (source === claudeSource ? listSessionsShared() : source.listSessions())));
   const allSessions = sessionLists.flat();
-  const storyList = await stories.listStories();
+  const storyList = await listStoriesShared();
   const registryRecords = listRecords();
 
   const runnerChildPids = new Map<number, string>();
@@ -1227,7 +1263,7 @@ app.post('/api/terminals/resume', async (request, response) => {
   }
 
   if (isInsideChatsFolder(hubChatsFolder, request.body.cwd)) {
-    response.status(409).json({ error: 'A Draft reply or Prep chat cannot be resumed without its hook; open a new one from the item.' });
+    response.status(409).json({ error: 'A Draft reply chat cannot be resumed without its hook; open a new one from the item.' });
     return;
   }
 
@@ -1285,10 +1321,11 @@ app.get('/api/hosted-chats', async (_request, response) => {
   response.json({ chats: await hostedChats.listChats() });
 });
 
+let lastUnreadFailure: string | undefined;
 startLiveEvents({
   startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(),
   readTopics: {
-    stories: () => stories.listStories(),
+    stories: () => listStoriesShared(),
     notifications: async () => {
       await notifier.runPassIfStale(mcp.agentCommsStore);
       return { notifications: notifier.listNotifications() };
@@ -1301,7 +1338,18 @@ startLiveEvents({
       const openGates = notifier.listOpenEventsNow().filter(event => event.kind === 'gate' || event.kind === 'request').length;
       const store = hubStoreHolder.store;
       const newAsks = store === undefined || !(await readHubSettingsNow()).isEnabled ? [] : store.countNewAsks();
-      return { openGates, newAsks };
+      try {
+        const unread = await uiHandlers.readUnreadCounts();
+        lastUnreadFailure = undefined;
+        return { openGates, newAsks, unread };
+      } catch (error) {
+        if (lastUnreadFailure !== String(error)) {
+          lastUnreadFailure = String(error);
+          diagnostics.warn('unread_counts_failed', { failure: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'the counts topic goes out without unread, so the rail keeps its last unread counts until a read succeeds' });
+        }
+
+        return { openGates, newAsks };
+      }
     },
     hub: async () => hubStoreHolder.store?.readChangeStamp() ?? null,
     needs: async () => {
@@ -1589,6 +1637,7 @@ const remoteListener = startRemoteListener({ config: remoteStartConfig, webMode,
   listChats: () => hostedChats.listChats(),
   searchHandler: createSearchHandler(hubRoutesOptions),
   registerEventRoutes,
+  readTheme: () => needsStore.readTheme(),
 }, pty: { attach: terminals.attach, isClaudeChat: terminals.isClaudeChat } });
 if (remoteListener === undefined && remoteSettings !== undefined && webMode === 'dist') {
   remoteListenerState.reason = 'not_started';

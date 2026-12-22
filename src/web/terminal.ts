@@ -2,13 +2,15 @@ import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 // xterm's own CSS is imported by styles.css into the "vendor" cascade layer, so it sits under the app's components and views.
 
-const fallbackTheme = {
-  background: '#161a22',
-  foreground: '#e4e7ee',
-  cursor: '#7d9bff',
-  selectionBackground: '#2e3a5f',
-};
+interface TerminalColours {
+  background: string;
+  foreground: string;
+  cursor: string;
+  selectionBackground: string;
+}
+
 const openTerminals = new Set<Terminal>();
+let isWatchingTheme = false;
 const terminalFontFamily = "'JetBrains Mono', Consolas, monospace";
 const terminalFontSize = 13;
 // xterm measures the cell width once, from the font that is loaded at that moment. If the web font arrives
@@ -35,14 +37,21 @@ const fontReady: Promise<string> = Promise.race([
   new Promise<string>(resolve => setTimeout(() => resolve('timed out'), fontWaitMilliseconds)),
 ]).catch(error => `failed: ${error}`);
 
-function readTerminalTheme(): typeof fallbackTheme {
+function readTerminalTheme(): TerminalColours {
   const styles = getComputedStyle(document.documentElement);
-  const readToken = (name: string, fallback: string) => styles.getPropertyValue(name).trim() || fallback;
+  const readToken = (name: string) => {
+    const value = styles.getPropertyValue(name).trim();
+    if (value === '') {
+      console.warn(`AiHub terminal: the token ${name} has no value, so xterm uses its own default for it`);
+    }
+
+    return value;
+  };
   return {
-    background: readToken('--terminal-bg', fallbackTheme.background),
-    foreground: readToken('--terminal-fg', fallbackTheme.foreground),
-    cursor: readToken('--terminal-cursor', fallbackTheme.cursor),
-    selectionBackground: readToken('--terminal-selection', fallbackTheme.selectionBackground),
+    background: readToken('--terminal-bg'),
+    foreground: readToken('--terminal-fg'),
+    cursor: readToken('--terminal-cursor'),
+    selectionBackground: readToken('--terminal-selection'),
   };
 }
 
@@ -55,8 +64,15 @@ function applyThemeToOpenTerminals(reason: string): void {
   console.debug('AiHub terminal: theme applied', { reason, background: theme.background, foreground: theme.foreground, terminalCount: openTerminals.size });
 }
 
-window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => applyThemeToOpenTerminals('os color scheme changed'));
-new MutationObserver(() => applyThemeToOpenTerminals('data-theme changed')).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+function watchThemeChanges(): void {
+  if (isWatchingTheme) {
+    return;
+  }
+
+  isWatchingTheme = true;
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => applyThemeToOpenTerminals('os color scheme changed'));
+  new MutationObserver(() => applyThemeToOpenTerminals('data-theme changed')).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+}
 
 function copySelection(terminal: Terminal): void {
   const selectedText = terminal.getSelection();
@@ -66,6 +82,7 @@ function copySelection(terminal: Terminal): void {
 }
 
 export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: boolean): () => void {
+  watchThemeChanges();
   const terminal = new Terminal({
     fontFamily: terminalFontFamily,
     fontSize: terminalFontSize,
@@ -74,6 +91,9 @@ export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: 
     theme: readTerminalTheme(),
   });
   openTerminals.add(terminal);
+  const fitElement = document.createElement('div');
+  fitElement.className = 'terminal-fit';
+  container.append(fitElement);
   const fitAddon = new FitAddon();
   terminal.loadAddon(fitAddon);
 
@@ -98,7 +118,7 @@ export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: 
 
   function sendSize(reason: string): void {
     // A hidden container (another view is open) has no size; fitting it would shrink the pty to the minimum.
-    if (!isOpened || isDisposed || container.offsetWidth === 0 || container.offsetHeight === 0) {
+    if (!isOpened || isDisposed || fitElement.offsetWidth === 0 || fitElement.offsetHeight === 0) {
       return;
     }
 
@@ -215,9 +235,9 @@ export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: 
     }
 
     console.debug('AiHub terminal: opening', { pid, fontState, fontFamily: terminalFontFamily });
-    terminal.open(container);
+    terminal.open(fitElement);
     isOpened = true;
-    resizeObserver.observe(container);
+    resizeObserver.observe(fitElement);
     window.addEventListener('focus', onFocus);
     sendSize('opened');
     terminal.focus();

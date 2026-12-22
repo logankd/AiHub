@@ -10,10 +10,10 @@ import { slackSourcePrefix } from '../shared/slackSource.ts';
 import { peekSubject } from '../shared/triage.ts';
 import type { View } from '../shared/types.ts';
 import { createPollLoop } from '../shell/poller.ts';
-import { createLinkChips, rememberLinkTitles } from './inbox/render.ts';
+import { createLinkChips, rememberLinkTitles, toSafeUrl } from './inbox/render.ts';
 import { draftReply, makeStory } from './hubActions.ts';
 import { moveCursor } from './inbox/rows.ts';
-import { filterThreads, formatSlackText, groupThreads } from './slack/threads.ts';
+import { filterThreads, groupThreads, splitSlackText } from './slack/threads.ts';
 import type { SlackChip, SlackThread } from './slack/threads.ts';
 
 interface SlackConfig {
@@ -40,6 +40,7 @@ interface SnoozeChoice {
 const restartText = 'Slack needs the restarted AiHub';
 const unavailableText = 'Slack data is not available';
 const patchRestartText = 'Done and Snooze need the restarted AiHub';
+const clearedTextNote = 'Text cleared';
 const noTextNote = 'No text from Slack (attachment, file or bot card). Open in Slack to see it.';
 const pollIntervalMilliseconds = 15000;
 const runPollIntervalMilliseconds = 2000;
@@ -145,10 +146,38 @@ function readSenderText(message: HubItemRow): string {
 
 function readMessageText(message: HubItemRow): string {
   if (message.text === null) {
-    return 'Text cleared';
+    return clearedTextNote;
   }
 
-  return message.text === '' ? noTextNote : formatSlackText(message.text);
+  if (message.text === '') {
+    return noTextNote;
+  }
+
+  return splitSlackText(message.text).map(part => (part.kind === 'text' ? part.text : part.label)).join('');
+}
+
+function createTextNodes(message: HubItemRow): Array<Node | string> {
+  if (message.text === null || message.text === '') {
+    return [readMessageText(message)];
+  }
+
+  return splitSlackText(message.text).map(part => {
+    if (part.kind === 'text') {
+      return part.text;
+    }
+
+    const safeUrl = toSafeUrl(part.url);
+    if (safeUrl === undefined) {
+      return part.label;
+    }
+
+    const linkElement = createElement('a', 'slack-link', part.label) as HTMLAnchorElement;
+    linkElement.href = safeUrl;
+    linkElement.target = '_blank';
+    linkElement.rel = 'noopener noreferrer';
+    linkElement.title = part.url;
+    return linkElement;
+  });
 }
 
 function createMessage(message: HubItemRow): HTMLElement {
@@ -158,7 +187,9 @@ function createMessage(message: HubItemRow): HTMLElement {
     createElement('span', 'slack-sender', readSenderText(message)),
     createElement('span', 'slack-time', formatTime(message.time)),
   );
-  messageElement.append(headerElement, createElement('div', message.text === '' ? 'slack-text slack-text-empty' : 'slack-text', readMessageText(message)));
+  const textElement = createElement('div', message.text === '' ? 'slack-text slack-text-empty' : 'slack-text');
+  textElement.append(...createTextNodes(message));
+  messageElement.append(headerElement, textElement);
   return messageElement;
 }
 
@@ -226,13 +257,13 @@ function createThreadLinks(thread: SlackThread): HTMLElement {
   const linksElement = createElement('div', 'link-chips');
   const messageIds = new Set(thread.messages.map(message => message.externalId));
   const threadLinks = (snapshot?.links ?? []).filter(link => link.source === thread.source && messageIds.has(link.externalId));
-  linksElement.append(...createLinkChips(threadLinks, (link, status) => void decideLink(link, status)));
+  linksElement.append(...createLinkChips(threadLinks, (group, status) => void decideLink(group, status)));
   return linksElement;
 }
 
-async function decideLink(link: HubLinkRow, status: 'confirmed' | 'rejected'): Promise<void> {
-  const response = await patchHubLink(link, status);
-  if (!response.ok) {
+async function decideLink(group: HubLinkRow[], status: 'confirmed' | 'rejected'): Promise<void> {
+  const responses = await Promise.all(group.map(link => patchHubLink(link, status)));
+  if (responses.some(response => !response.ok)) {
     return;
   }
 

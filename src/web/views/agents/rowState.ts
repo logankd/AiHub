@@ -4,11 +4,9 @@ import type { CommsData } from '../../comms.ts';
 import type { AgentSummary, HostedChatRow, RunCard, SessionSummary, StoryState } from '../../shared/types.ts';
 
 export type RowGroup = 'input' | 'review' | 'working' | 'done';
-export type RowMark = 'wait' | 'run' | 'done' | 'fail';
 
 export interface RowDescription {
   group: RowGroup;
-  mark: RowMark;
   text: string;
   sinceMilliseconds: number | null;
 }
@@ -66,52 +64,52 @@ export function describeSessionRow(session: SessionSummary, story: StoryState | 
   const gateText = hasGate ? story.gate : story?.phase ?? 'waiting for you';
   if (waitingRequests.length > 0) {
     const oldestRequestedAt = Math.min(...waitingRequests.map(request => Date.parse(request.requestedAt)));
-    return { group: 'input', mark: 'wait', text: `${waitingRequests.length} access ${waitingRequests.length === 1 ? 'request' : 'requests'}`, sinceMilliseconds: Number.isNaN(oldestRequestedAt) ? null : oldestRequestedAt };
+    return { group: 'input', text: `${waitingRequests.length} access ${waitingRequests.length === 1 ? 'request' : 'requests'}`, sinceMilliseconds: Number.isNaN(oldestRequestedAt) ? null : oldestRequestedAt };
   }
 
   if (gateNeed !== undefined) {
-    return { group: 'input', mark: 'wait', text: gateText, sinceMilliseconds: gateNeed.since };
+    return { group: 'input', text: gateText, sinceMilliseconds: gateNeed.since };
   }
 
   if (chat?.lastLine === 'waiting') {
     const chatGateNeed = needs.find(need => need.kind === 'gate' && need.id.startsWith(`gate:chat:${session.sessionId}:`));
-    return { group: 'input', mark: 'wait', text: 'waiting for you', sinceMilliseconds: chatGateNeed?.since ?? null };
+    return { group: 'input', text: 'waiting for you', sinceMilliseconds: chatGateNeed?.since ?? null };
   }
 
   if (isLost) {
-    return { group: 'input', mark: 'wait', text: 'chat lost', sinceMilliseconds: null };
+    return { group: 'input', text: 'chat lost', sinceMilliseconds: null };
   }
 
   const hasRunningChild = session.agents.some(agent => !agent.isFinished)
     || runs.some(run => run.state === 'running' && (run.sessionId === session.sessionId || (story !== undefined && run.story === story.id)));
   if (session.status === 'busy' || hasRunningChild) {
-    return { group: 'working', mark: 'run', text: story?.phase ?? 'working', sinceMilliseconds: null };
+    return { group: 'working', text: story?.phase ?? 'working', sinceMilliseconds: null };
   }
 
   if (findChatReviewNeedId(needs, session.sessionId) !== undefined) {
-    return { group: 'review', mark: 'done', text: 'ready for review', sinceMilliseconds: null };
+    return { group: 'review', text: 'ready for review', sinceMilliseconds: null };
   }
 
-  return { group: 'done', mark: 'done', text: story?.phase ?? 'done', sinceMilliseconds: null };
+  return { group: 'done', text: story?.phase ?? 'done', sinceMilliseconds: null };
 }
 
 export function describeRunRow(run: RunCard, needs: Need[]): RowDescription {
   if (run.state === 'running') {
-    return { group: 'working', mark: 'run', text: run.state, sinceMilliseconds: null };
+    return { group: 'working', text: run.state, sinceMilliseconds: null };
   }
 
   if (run.state === 'finished') {
     const group = findRunReviewNeedId(needs, run.agentId) === undefined ? 'done' : 'review';
-    return { group, mark: 'done', text: run.state, sinceMilliseconds: null };
+    return { group, text: run.state, sinceMilliseconds: null };
   }
 
-  return { group: 'review', mark: 'fail', text: run.state, sinceMilliseconds: null };
+  return { group: 'review', text: run.state, sinceMilliseconds: null };
 }
 
 export function describeSubagentRow(agent: AgentSummary): RowDescription {
   if (agent.isFinished) {
-    return { group: 'done', mark: 'done', text: 'finished', sinceMilliseconds: null };
+    return { group: 'done', text: 'finished', sinceMilliseconds: null };
   }
 
-  return { group: 'working', mark: 'run', text: 'running', sinceMilliseconds: null };
+  return { group: 'working', text: 'running', sinceMilliseconds: null };
 }

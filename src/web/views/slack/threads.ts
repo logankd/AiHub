@@ -24,6 +24,9 @@ interface GroupOptions {
 
 const millisecondsPerDay = 86400000;
 const mentionPattern = /<@[UW][A-Z0-9]+\|([^>]+)>/g;
+const linkPattern = /<(https?:\/\/[^|>\s]+)(?:\|([^>]*))?>/g;
+
+type SlackTextPart = { kind: 'text'; text: string } | { kind: 'link'; url: string; label: string };
 
 function readDetailText(row: HubItemRow, key: string): string | undefined {
   const value = row.details?.[key];
@@ -109,4 +112,29 @@ export function filterThreads(threads: SlackThread[], chip: SlackChip): SlackThr
 
 export function formatSlackText(text: string): string {
   return text.replace(mentionPattern, (_match, displayName: string) => `@${displayName}`);
+}
+
+function decodeSlackEntities(value: string): string {
+  return value.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+}
+
+export function splitSlackText(text: string): SlackTextPart[] {
+  const parts: SlackTextPart[] = [];
+  let textStart = 0;
+  for (const match of text.matchAll(linkPattern)) {
+    if (match.index > textStart) {
+      parts.push({ kind: 'text', text: formatSlackText(text.slice(textStart, match.index)) });
+    }
+
+    const url = decodeSlackEntities(match[1]);
+    const label = match[2] === undefined || match[2] === '' ? url : decodeSlackEntities(match[2]);
+    parts.push({ kind: 'link', url, label });
+    textStart = match.index + match[0].length;
+  }
+
+  if (textStart < text.length) {
+    parts.push({ kind: 'text', text: formatSlackText(text.slice(textStart)) });
+  }
+
+  return parts;
 }

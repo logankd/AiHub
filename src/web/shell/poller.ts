@@ -3,15 +3,18 @@ import type { NotificationItem } from '../notifications.ts';
 import { fetchJsonIfAvailable } from '../shared/api.ts';
 import { appState, updateAppState } from '../shared/appState.ts';
 import { slackSourcePrefix } from '../shared/slackSource.ts';
-import type { FocusRequest, HostedChatRow, SessionsResponse, StoryState } from '../shared/types.ts';
+import type { FocusRequest, HostedChatRow, SessionsResponse, StoryState, UnreadCounts } from '../shared/types.ts';
 import { processPendingResumes } from '../views/agents/actions.ts';
 import { processFocusRequest } from '../views/agents/focus.ts';
 import { agentsState } from '../views/agents/state.ts';
 import { startLiveStream } from './events.ts';
 import { setBadge } from './rail.ts';
-import { resumeActiveView, suspendActiveView } from './router.ts';
+import { getActiveView, resumeActiveView, suspendActiveView } from './router.ts';
+import type { Route } from './router.ts';
+import { clearingSections, listenForUnreadCounts, markSectionOpened } from './unread.ts';
 
 const badgeIntervalMilliseconds = 3000;
+const reMarkIntervalMilliseconds = 3000;
 const hiddenIntervalMilliseconds = 15000;
 
 interface PollLoop {
@@ -23,6 +26,8 @@ interface PollLoop {
 let firstStartedAt: string | undefined;
 let latestTodayCounts: { openGates: number } | undefined;
 let latestSlackAskCount = 0;
+let latestUnread: UnreadCounts | undefined;
+let lastReMarkAt = 0;
 
 interface HubCounts {
   newAsks: { source: string; count: number }[];
@@ -42,7 +47,7 @@ export interface LiveData {
   sessions?: SessionsResponse;
   chats?: { chats: HostedChatRow[] };
   focus?: FocusRequest | null;
-  counts?: { openGates: number; newAsks?: HubCounts['newAsks'] };
+  counts?: { openGates: number; newAsks?: HubCounts['newAsks']; unread?: UnreadCounts };
   hub?: number | null;
 }
 
@@ -210,7 +215,28 @@ function hasOpenGate(story: StoryState): boolean {
   return !story.isDone && story.gate !== '' && story.gate !== '-';
 }
 
+function keepOpenSectionCleared(unread: UnreadCounts): void {
+  const route = getActiveView()?.route;
+  if (route === undefined || !clearingSections.includes(route)) {
+    return;
+  }
+
+  if (unread[route as keyof UnreadCounts] > 0 && Date.now() - lastReMarkAt >= reMarkIntervalMilliseconds) {
+    lastReMarkAt = Date.now();
+    void markSectionOpened(route as Route);
+  }
+}
+
 function updateBadges(): void {
+  if (latestUnread !== undefined) {
+    for (const route of Object.keys(latestUnread) as (keyof UnreadCounts)[]) {
+      setBadge(route, latestUnread[route]);
+    }
+
+    keepOpenSectionCleared(latestUnread);
+    return;
+  }
+
   const openGateCount = appState.stories.filter(hasOpenGate).length;
   const requestCount = appState.notifications.filter(notification => notification.kind === 'request').length;
   const summary = appState.sessionsSummary;
@@ -256,6 +282,9 @@ export function applyLiveData(data: LiveData, isWakeEnabled = true): void {
   if (data.counts !== undefined) {
     latestTodayCounts = { openGates: data.counts.openGates };
     rememberSlackAskCount(data.counts);
+    if (data.counts.unread !== undefined) {
+      latestUnread = data.counts.unread;
+    }
   }
 
   const patch: Parameters<typeof updateAppState>[0] = {};
@@ -298,7 +327,7 @@ export function applyLiveData(data: LiveData, isWakeEnabled = true): void {
 
 async function runBadgeTask(): Promise<void> {
   await reloadWhenServerRestarted();
-  const [stories, notifications, sessions, chats, focus, todayCounts, hubCounts] = await Promise.all([
+  const [stories, notifications, sessions, chats, focus, todayCounts, hubCounts, uiCounts] = await Promise.all([
     fetchJsonIfAvailable<StoryState[]>('/api/stories'),
     fetchNotificationsQuietly(),
     fetchJsonIfAvailable<SessionsResponse>('/api/sessions'),
@@ -306,8 +335,13 @@ async function runBadgeTask(): Promise<void> {
     fetchJsonIfAvailable<FocusRequest>('/api/focus'),
     fetchJsonIfAvailable<{ openGates: number }>('/api/today/counts'),
     fetchJsonIfAvailable<HubCounts>('/api/hub/counts'),
+    fetchJsonIfAvailable<{ unread?: UnreadCounts }>('/api/ui/counts'),
   ]);
   rememberSlackAskCount(hubCounts);
+  if (uiCounts?.unread !== undefined) {
+    latestUnread = uiCounts.unread;
+  }
+
   applyLiveData({
     stories,
     notifications: notifications === undefined ? undefined : { notifications },
@@ -332,6 +366,11 @@ async function runHiddenTask(): Promise<void> {
   }, false);
   await resumePendingChatsQuietly();
 }
+
+listenForUnreadCounts(unread => {
+  latestUnread = unread;
+  updateBadges();
+});
 
 const badgeLoop = createPollLoop(runBadgeTask, badgeIntervalMilliseconds, []);
 const hiddenLoop = createPollLoop(runHiddenTask, hiddenIntervalMilliseconds, []);

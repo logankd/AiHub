@@ -32,6 +32,7 @@ export interface LedgerFile {
   name: string;
   path: string;
   isPresent: boolean;
+  isReadFailed: boolean;
 }
 
 export interface LedgerDiagram {
@@ -310,6 +311,7 @@ interface FileStat {
   name: string;
   path: string;
   isPresent: boolean;
+  isReadFailed: boolean;
   mtimeMs: number;
   size: number;
   key: string;
@@ -317,7 +319,7 @@ interface FileStat {
 
 async function statLedgerFile(folder: string | undefined, name: string): Promise<FileStat> {
   if (folder === undefined) {
-    return { name, path: '', isPresent: false, mtimeMs: 0, size: 0, key: 'missing' };
+    return { name, path: '', isPresent: false, isReadFailed: false, mtimeMs: 0, size: 0, key: 'missing' };
   }
 
   const path = join(folder, name);
@@ -325,16 +327,17 @@ async function statLedgerFile(folder: string | undefined, name: string): Promise
   try {
     fileStat = await stat(path);
   } catch (error) {
-    diagnostics.warnRepeating(`ledger_file_skipped:${path}`, 'ledger_file_skipped', { path, reason: 'stat failed: the file is missing or unreadable', error: String(error) });
-    return { name, path, isPresent: false, mtimeMs: 0, size: 0, key: `${path}|missing` };
+    const isMissing = (error as NodeJS.ErrnoException).code === 'ENOENT';
+    diagnostics.warnRepeating(`ledger_file_skipped:${path}`, 'ledger_file_skipped', { path, reason: isMissing ? 'stat failed: the file does not exist, so it counts as an empty file' : 'stat failed: the file is unreadable, so the read counts as failed', isReadFailed: !isMissing, error: String(error) });
+    return { name, path, isPresent: false, isReadFailed: !isMissing, mtimeMs: 0, size: 0, key: `${path}|missing` };
   }
 
   if (fileStat.size > maximumFileBytes) {
-    diagnostics.warnRepeating(`ledger_file_skipped:${path}`, 'ledger_file_skipped', { path, reason: `file is larger than ${maximumFileBytes} bytes, so it is skipped`, size: fileStat.size });
-    return { name, path, isPresent: false, mtimeMs: fileStat.mtimeMs, size: fileStat.size, key: `${path}|missing` };
+    diagnostics.warnRepeating(`ledger_file_skipped:${path}`, 'ledger_file_skipped', { path, reason: `file is larger than ${maximumFileBytes} bytes, so it is skipped and the read counts as failed`, size: fileStat.size });
+    return { name, path, isPresent: false, isReadFailed: true, mtimeMs: fileStat.mtimeMs, size: fileStat.size, key: `${path}|missing` };
   }
 
-  return { name, path, isPresent: true, mtimeMs: fileStat.mtimeMs, size: fileStat.size, key: `${path}|${fileStat.mtimeMs}|${fileStat.size}` };
+  return { name, path, isPresent: true, isReadFailed: false, mtimeMs: fileStat.mtimeMs, size: fileStat.size, key: `${path}|${fileStat.mtimeMs}|${fileStat.size}` };
 }
 
 export function createLedgerReader(): { read(folder: string | undefined): Promise<LedgerData> } {
@@ -350,18 +353,20 @@ export function createLedgerReader(): { read(folder: string | undefined): Promis
     for (const fileStat of fileStats) {
       let text = '';
       let isPresent = fileStat.isPresent;
+      let isReadFailed = fileStat.isReadFailed;
       if (isPresent) {
         try {
           text = await readFile(fileStat.path, 'utf8');
         } catch (error) {
           isPresent = false;
+          isReadFailed = true;
           anyReadFailed = true;
           diagnostics.warnRepeating(`ledger_file_skipped:${fileStat.path}`, 'ledger_file_skipped', { path: fileStat.path, reason: 'readFile failed after a good stat', error: String(error) });
         }
       }
 
       texts.push(text);
-      files.push({ name: fileStat.name, path: fileStat.path, isPresent });
+      files.push({ name: fileStat.name, path: fileStat.path, isPresent, isReadFailed });
     }
 
     const reason = cacheEntry === undefined ? 'first read' : 'file changed';
@@ -369,7 +374,7 @@ export function createLedgerReader(): { read(folder: string | undefined): Promis
     const data: LedgerData = { parsedAt: new Date().toISOString(), folder: folder ?? '', files, ...built };
     diagnostics.log('ledger_parsed', {
       folder: data.folder,
-      files: fileStats.map(fileStat => ({ name: fileStat.name, path: fileStat.path, isPresent: files.find(file => file.name === fileStat.name)!.isPresent, mtimeMs: fileStat.mtimeMs, size: fileStat.size })),
+      files: fileStats.map(fileStat => ({ name: fileStat.name, path: fileStat.path, isPresent: files.find(file => file.name === fileStat.name)!.isPresent, isReadFailed: files.find(file => file.name === fileStat.name)!.isReadFailed, mtimeMs: fileStat.mtimeMs, size: fileStat.size })),
       outstandingRows: built.items.filter(item => item.list === 'outstanding').length,
       doneRows: built.items.filter(item => item.list === 'done').length,
       sections: built.sectionOrder.outstanding.length + built.sectionOrder.done.length,

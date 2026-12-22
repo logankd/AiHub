@@ -54,22 +54,22 @@
 
 @layer tokens {
   :root {
-    --terminal-selection: #2e3a5f;
-    --terminal-cursor: #7d9bff;
-    --skeleton-base: #e3e6ee;
-    --skeleton-shine: #f1f3f8;
+    --terminal-selection: #454a24;
+    --terminal-cursor: #b9c66a;
+    --skeleton-base: #e4dbd0;
+    --skeleton-shine: #f3ede5;
   }
 
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
-      --skeleton-base: #222733;
-      --skeleton-shine: #2d3342;
+      --skeleton-base: #2b2924;
+      --skeleton-shine: #37352e;
     }
   }
 
   :root[data-theme="dark"] {
-    --skeleton-base: #222733;
-    --skeleton-shine: #2d3342;
+    --skeleton-base: #2b2924;
+    --skeleton-shine: #37352e;
   }
 }
 

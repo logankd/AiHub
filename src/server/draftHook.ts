@@ -7,8 +7,8 @@ export const gmailGetThreadToolName = 'mcp__claude_ai_Gmail__get_thread';
 const passiveToolNames = ['ToolSearch', 'AskUserQuestion', 'TodoWrite'];
 
 export interface SeededChatPlan {
-  kind: 'draft' | 'prep';
-  draftTool: string | null;
+  kind: 'draft';
+  draftTool: string;
   slackTarget?: { channel_id: string; thread_ts: string };
   gmailThreadId?: string;
 }
@@ -45,7 +45,7 @@ export function decideDraftHook(toolName: string, plan: SeededChatPlan, isDraftC
     return { output: buildHookOutput('allow', undefined), isDraftWrite: false };
   }
 
-  if (plan.draftTool === null || toolName !== plan.draftTool) {
+  if (toolName !== plan.draftTool) {
     return { output: buildHookOutput('deny', `${toolName} is not allowed in this chat`), isDraftWrite: false };
   }
 

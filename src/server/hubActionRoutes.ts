@@ -2,15 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Express } from 'express';
-import type { HubSettings } from './config.ts';
 import { gmailDraftToolName, slackDraftToolName } from './draftHook.ts';
 import type { SeededChatPlan } from './draftHook.ts';
 import type { HubLaunchers } from './hubLaunch.ts';
 import { buildGmailDraftSeed, buildSlackDraftSeed, readSlackDraftTarget } from './hubSeeds.ts';
-import { calendarSource, notesSource } from './hubStore.ts';
 import type { HubItemRow, HubStore } from './hubStore.ts';
 import { buildIssueText, issueFileName, writeIssue } from './issueFile.ts';
-import { buildPrepSeed, pickSeriesNotes } from './prepSeed.ts';
 import { createSeededChat } from './seededChat.ts';
 import { slackSourcePrefix } from './slackAdapter.ts';
 import { isStoryId } from './stories.ts';
@@ -21,14 +18,12 @@ export interface HubActionRoutesOptions {
   chatsFolder: string;
   launchers: HubLaunchers;
   readStoryRoot: () => Promise<string>;
-  readSettings: () => Promise<HubSettings>;
   now?: () => Date;
 }
 
 const unavailableError = 'The hub store is not open; see hub_store_failed in the AiHub log';
 const slackThreadReadLimit = 1000;
 const taskReadLimit = 1000;
-const seriesReadLimit = 1000;
 const taskSource = 'task';
 const itemNotFoundError = 'Item not found';
 const launchStatusByReason = { exists: 409, 'no-root': 404, 'invalid-id': 400, 'invalid-profile': 400 } as const;
@@ -98,43 +93,6 @@ export function registerHubActionRoutes(app: Express, options: HubActionRoutesOp
 
     try {
       const chat = await createSeededChat({ chatsFolder: options.chatsFolder, plan, seedText, launch: options.launchers.launchSeededChat, now: readNow });
-      response.json({ pid: chat.pid, runId: chat.runId });
-    } catch (error) {
-      response.status(500).json({ error: (error as Error).message });
-    }
-  });
-
-  app.post('/api/hub/meetings/:eventId/prep', async (request, response) => {
-    const store = options.storeHolder.store;
-    if (store === undefined) {
-      response.status(503).json({ error: unavailableError });
-      return;
-    }
-
-    const event = store.readItem(calendarSource, request.params.eventId);
-    if (event === undefined) {
-      response.status(404).json({ error: 'Calendar event not found' });
-      return;
-    }
-
-    if (new Date(event.endAt ?? event.time).getTime() <= readNow().getTime()) {
-      response.status(409).json({ error: 'The event is over; there is nothing to prepare' });
-      return;
-    }
-
-    const timeZone = (await options.readSettings()).workHours.timeZone;
-    const calendarRows = store.listItems({ source: calendarSource, until: event.time, limit: seriesReadLimit });
-    const notesRows = store.listItems({ source: notesSource, limit: seriesReadLimit });
-    const seriesNotes = pickSeriesNotes(event, calendarRows, notesRows);
-    const confirmedLinks = readConfirmedLinks(store, [event]);
-    try {
-      const chat = await createSeededChat({
-        chatsFolder: options.chatsFolder,
-        plan: { kind: 'prep', draftTool: null },
-        seedText: buildPrepSeed({ event, confirmedLinks, seriesNotes, timeZone }),
-        launch: options.launchers.launchSeededChat,
-        now: readNow,
-      });
       response.json({ pid: chat.pid, runId: chat.runId });
     } catch (error) {
       response.status(500).json({ error: (error as Error).message });

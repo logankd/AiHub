@@ -1,6 +1,7 @@
 import { listHubLinks, patchHubLink } from '../../shared/hubApi.ts';
 import type { HubItemRow, HubLinkRow, HubTaskRow } from '../../shared/hubApi.ts';
 import { createElement } from '../../shared/dom.ts';
+import { dedupeLinks } from '../../shared/linkDedup.ts';
 import { draftReply, makeStory } from '../hubActions.ts';
 import { createRowKey } from './rows.ts';
 import type { InboxKindChip } from './rows.ts';
@@ -44,7 +45,8 @@ const linkReadMilliseconds = 3000;
 const knownTitles = new Map<string, string>();
 const linkReads = new Map<string, { readAt: number; reading: Promise<HubLinkRow[] | undefined> }>();
 
-type LinkDecisionHandler = (link: HubLinkRow, status: 'confirmed' | 'rejected') => void;
+type LinkDecisionHandler = (links: HubLinkRow[], status: 'confirmed' | 'rejected') => void;
+type ChipDecisionHandler = (status: 'confirmed' | 'rejected') => void;
 
 function formatTime(timeText: string): string {
   return new Date(timeText).toLocaleString('en-GB', { dateStyle: 'short', timeStyle: 'short' });
@@ -99,23 +101,23 @@ function createConfirmedChip(link: HubLinkRow): HTMLElement {
   return chipLink;
 }
 
-function createSuggestedChip(link: HubLinkRow, onDecide: LinkDecisionHandler): HTMLElement {
+function createSuggestedChip(link: HubLinkRow, onDecide: ChipDecisionHandler): HTMLElement {
   const chipElement = createElement('span', `link-chip link-chip-suggested link-chip-${link.targetKind}`);
   chipElement.append(
     createElement('span', 'link-chip-label', `${describeLinkTarget(link)}?`),
-    createButton('link-chip-button', 'Confirm', () => onDecide(link, 'confirmed')),
-    createButton('link-chip-button', 'Reject', () => onDecide(link, 'rejected')),
+    createButton('link-chip-button', 'Confirm', () => onDecide('confirmed')),
+    createButton('link-chip-button', 'Reject', () => onDecide('rejected')),
   );
   return chipElement;
 }
 
 export function createLinkChips(links: HubLinkRow[], onDecide: LinkDecisionHandler): HTMLElement[] {
   const chipElements: HTMLElement[] = [];
-  for (const link of links) {
+  for (const { link, duplicates } of dedupeLinks(links)) {
     if (link.status === 'confirmed') {
       chipElements.push(createConfirmedChip(link));
-    } else if (link.status === 'suggested') {
-      chipElements.push(createSuggestedChip(link, onDecide));
+    } else {
+      chipElements.push(createSuggestedChip(link, status => onDecide([link, ...duplicates], status)));
     }
   }
 
@@ -140,12 +142,12 @@ async function fillRowLinks(linksElement: HTMLElement, row: HubItemRow): Promise
   }
 
   const ownLinks = links.filter(link => link.externalId === row.externalId);
-  linksElement.replaceChildren(...createLinkChips(ownLinks, (link, status) => void decideRowLink(linksElement, row, link, status)));
+  linksElement.replaceChildren(...createLinkChips(ownLinks, (group, status) => void decideRowLink(linksElement, row, group, status)));
 }
 
-async function decideRowLink(linksElement: HTMLElement, row: HubItemRow, link: HubLinkRow, status: 'confirmed' | 'rejected'): Promise<void> {
-  const response = await patchHubLink(link, status);
-  if (!response.ok) {
+async function decideRowLink(linksElement: HTMLElement, row: HubItemRow, group: HubLinkRow[], status: 'confirmed' | 'rejected'): Promise<void> {
+  const responses = await Promise.all(group.map(link => patchHubLink(link, status)));
+  if (responses.some(response => !response.ok)) {
     return;
   }
 

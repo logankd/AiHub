@@ -154,3 +154,18 @@ test('read_MissingFile_IsPresentFalse', async () => {
     await rm(emptyFolder, { recursive: true, force: true });
   }
 });
+
+test('read_MissingFile_IsNotReadFailed', async () => {
+  const emptyFolder = await mkdtemp(join(tmpdir(), 'aihub-ledger-missing-'));
+  await writeFile(join(emptyFolder, 'outstanding_features.md'), outstandingText);
+  try {
+    const data = await createLedgerReader().read(emptyFolder);
+
+    assert.deepEqual(
+      data.files.map(file => [file.name, file.isReadFailed]),
+      [['outstanding_features.md', false], ['features.md', false]],
+    );
+  } finally {
+    await rm(emptyFolder, { recursive: true, force: true });
+  }
+});

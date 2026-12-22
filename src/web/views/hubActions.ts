@@ -64,12 +64,6 @@ export async function draftReply(source: string, externalId: string, button: HTM
   });
 }
 
-export async function prepMeeting(eventId: string, button: HTMLButtonElement, statusElement?: HTMLElement): Promise<void> {
-  await runWithButton(button, async () => {
-    await openChat(await postAction<{ pid: number }>('Prep', `/api/hub/meetings/${encodeURIComponent(eventId)}/prep`, {}, statusElement));
-  });
-}
-
 export async function makeStory(item: { source: string; externalId: string; title: string }, button: HTMLButtonElement, statusElement?: HTMLElement): Promise<void> {
   await runWithButton(button, async () => {
     const answers = await showForm<{ storyId: string }>(makeStoryLabel, [{ name: 'storyId', label: 'Story id', kind: 'text', value: createSlug(item.title), isRequired: true }], { submitLabel: 'Write issue.md' });

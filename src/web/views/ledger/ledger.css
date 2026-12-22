@@ -92,7 +92,7 @@
 }
 
 .ledger-stat.is-owed .ledger-stat-count {
-  color: var(--busy);
+  color: var(--st-wait);
 }
 
 .ledger-summary-line {
@@ -192,8 +192,8 @@
 
 .ledger-chip[aria-pressed="true"] {
   border-color: var(--accent);
-  background: var(--accent);
-  color: var(--surface);
+  background: var(--accent-soft);
+  color: var(--fg);
 }
 
 .ledger-chip-count {
@@ -418,12 +418,12 @@
 
 .ledger-pill.is-owed {
   background: color-mix(in srgb, var(--busy) 18%, transparent);
-  color: var(--busy);
+  color: var(--st-wait);
 }
 
 .ledger-pill.is-pick {
   background: var(--accent);
-  color: var(--surface);
+  color: var(--on-accent);
 }
 
 .ledger-pill.is-tag-p,

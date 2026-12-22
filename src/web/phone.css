@@ -36,7 +36,7 @@
 .devices-qr {
   width: 200px;
   height: 200px;
-  background: #fff;
+  background: var(--qr-bg);
 }
 
 .devices-code {
@@ -222,7 +222,8 @@
   min-height: 240px;
   overflow: auto;
   overscroll-behavior: contain;
-  background: var(--terminal-bg, #161a22);
+  padding-bottom: 12px;
+  background: var(--terminal-bg);
 }
 
 :is(:root[data-remote], :root[data-phone-preview]) .phone-keyrow {

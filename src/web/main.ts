@@ -8,6 +8,7 @@ import { renderRail } from './shell/rail.ts';
 import { startRouter } from './shell/router.ts';
 import { isPhoneShell } from './phone/remoteMode.ts';
 import { openPeek } from './shared/peek.ts';
+import { applyTheme, loadTheme, readCachedTheme } from './shared/theme.ts';
 import { registerPeek } from './shared/triage.ts';
 import { agentsView } from './views/agents.ts';
 import { inboxView } from './views/inbox.ts';
@@ -24,6 +25,8 @@ import { todayView } from './views/today.ts';
 const views = [needsView, todayView, meetingsView, agentsView, storiesView, inboxView, slackView, tasksView, spendView, settingsView, ledgerView];
 
 function startDesk(): void {
+  applyTheme(readCachedTheme());
+  void loadTheme();
   renderRail();
   if (document.querySelector('#needs-view') === null) {
     const needsSection = document.createElement('section');

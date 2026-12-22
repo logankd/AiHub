@@ -8,6 +8,67 @@ interface NeedsFile {
   firstSeenAt: Record<string, string>;
   seen: Record<string, string>;
   inboxOpenedAt?: string;
+  sectionSeenAt?: Record<string, string>;
+  ledgerSeenIds?: string[];
+  agentSeenIds?: string[];
+  theme?: ThemeSetting;
+}
+
+export type SeenIdsKind = 'ledger' | 'agents';
+
+export type ThemeSetting = 'system' | 'light' | 'dark';
+
+export function isThemeSetting(value: unknown): value is ThemeSetting {
+  return value === 'system' || value === 'light' || value === 'dark';
+}
+
+function readThemeField(value: unknown): ThemeSetting | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  if (!isThemeSetting(value)) {
+    diagnostics.detail('needs_store_field_ignored', { field: 'theme', found: JSON.stringify(value), expected: 'system, light or dark', action: 'the theme reads as system' });
+    return undefined;
+  }
+
+  return value;
+}
+
+function readSectionSeenAtField(value: unknown): Record<string, string> | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    diagnostics.detail('needs_store_field_ignored', { field: 'sectionSeenAt', found: Array.isArray(value) ? 'array' : value === null ? 'null' : typeof value, expected: 'an object of ISO times', action: 'the field reads as empty, so the next counts read stores a new baseline' });
+    return undefined;
+  }
+
+  const sections: Record<string, string> = {};
+  for (const [section, seenAt] of Object.entries(value)) {
+    if (typeof seenAt !== 'string') {
+      diagnostics.detail('needs_store_field_ignored', { field: `sectionSeenAt.${section}`, found: typeof seenAt, expected: 'an ISO time string', action: 'this section reads as never opened, so the next counts read stores a new baseline' });
+      continue;
+    }
+
+    sections[section] = seenAt;
+  }
+
+  return sections;
+}
+
+function readSeenIdsField(field: string, value: unknown): string[] | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  if (!Array.isArray(value) || value.some(entry => typeof entry !== 'string')) {
+    diagnostics.detail('needs_store_field_ignored', { field, found: Array.isArray(value) ? 'array with a non-string entry' : value === null ? 'null' : typeof value, expected: 'an array of strings', action: 'the field reads as empty, so the next counts read stores a new baseline' });
+    return undefined;
+  }
+
+  return value as string[];
 }
 
 export interface NeedsStoreOptions {
@@ -22,6 +83,12 @@ export interface NeedsStore {
   markSeen(id: string, nowIso: string): Promise<void>;
   readInboxOpenedAt(): string | undefined;
   markInboxOpened(nowIso: string): Promise<void>;
+  readSectionSeenAt(section: string): string | undefined;
+  markSectionSeen(section: string, nowIso: string): Promise<void>;
+  readSeenIds(kind: SeenIdsKind): string[] | undefined;
+  writeSeenIds(kind: SeenIdsKind, ids: string[]): Promise<void>;
+  readTheme(): ThemeSetting;
+  setTheme(value: ThemeSetting): Promise<void>;
 }
 
 export function readKind(id: string): string {
@@ -42,8 +109,16 @@ export function createNeedsStore({ dataFolder, port }: NeedsStoreOptions): Needs
         throw new Error('the file has no firstSeenAt and seen objects');
       }
 
-      file = { firstSeenAt: parsed.firstSeenAt, seen: parsed.seen, inboxOpenedAt: parsed.inboxOpenedAt };
-      diagnostics.detail('needs_store_read', { path, bytes: text.length, firstSeenCount: Object.keys(file.firstSeenAt).length, seenCount: Object.keys(file.seen).length, inboxOpenedAt: file.inboxOpenedAt });
+      file = {
+        firstSeenAt: parsed.firstSeenAt,
+        seen: parsed.seen,
+        inboxOpenedAt: parsed.inboxOpenedAt,
+        sectionSeenAt: readSectionSeenAtField(parsed.sectionSeenAt),
+        ledgerSeenIds: readSeenIdsField('ledgerSeenIds', parsed.ledgerSeenIds),
+        agentSeenIds: readSeenIdsField('agentSeenIds', parsed.agentSeenIds),
+        theme: readThemeField(parsed.theme),
+      };
+      diagnostics.detail('needs_store_read', { path, bytes: text.length, firstSeenCount: Object.keys(file.firstSeenAt).length, seenCount: Object.keys(file.seen).length, inboxOpenedAt: file.inboxOpenedAt, sectionsStored: Object.keys(file.sectionSeenAt ?? {}).length, ledgerIdsStored: file.ledgerSeenIds?.length, agentIdsStored: file.agentSeenIds?.length });
     } catch (error) {
       const badPath = `${path}.bad`;
       renameSync(path, badPath);
@@ -58,7 +133,7 @@ export function createNeedsStore({ dataFolder, port }: NeedsStoreOptions): Needs
       const text = JSON.stringify(file, null, 2);
       await writeFile(temporaryPath, text);
       await rename(temporaryPath, path);
-      diagnostics.detail('needs_store_write', { path, temporaryPath, reason, bytes: text.length, firstSeenCount: Object.keys(file.firstSeenAt).length, seenCount: Object.keys(file.seen).length });
+      diagnostics.detail('needs_store_write', { path, temporaryPath, reason, bytes: text.length, firstSeenCount: Object.keys(file.firstSeenAt).length, seenCount: Object.keys(file.seen).length, sectionsStored: Object.keys(file.sectionSeenAt ?? {}).length, ledgerIdsStored: file.ledgerSeenIds?.length, agentIdsStored: file.agentSeenIds?.length });
     });
     const handled = written.catch(error => {
       diagnostics.warn('needs_store_write_failed', { path, reason, failure: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'the change is kept in memory and written again by the next change' });
@@ -104,6 +179,26 @@ export function createNeedsStore({ dataFolder, port }: NeedsStoreOptions): Needs
     markInboxOpened(nowIso) {
       file.inboxOpenedAt = nowIso;
       return save('inbox_opened');
+    },
+    readSectionSeenAt: section => file.sectionSeenAt?.[section],
+    markSectionSeen(section, nowIso) {
+      file.sectionSeenAt = { ...file.sectionSeenAt, [section]: nowIso };
+      return save(`section_seen:${section}`);
+    },
+    readSeenIds: kind => (kind === 'ledger' ? file.ledgerSeenIds : file.agentSeenIds),
+    writeSeenIds(kind, ids) {
+      if (kind === 'ledger') {
+        file.ledgerSeenIds = ids;
+      } else {
+        file.agentSeenIds = ids;
+      }
+
+      return save(`seen_ids:${kind}`);
+    },
+    readTheme: () => file.theme ?? 'system',
+    setTheme(value) {
+      file.theme = value;
+      return save(`theme:${value}`);
     },
   };
 }

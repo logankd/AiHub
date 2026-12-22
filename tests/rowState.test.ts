@@ -24,7 +24,6 @@ test('describeSessionRow_WithWaitingRequest_ReturnsInputWaitWithRequestAge', () 
   };
   const description = describeSessionRow(session, story, undefined, comms, [], [], []);
   assert.equal(description.group, 'input');
-  assert.equal(description.mark, 'wait');
   assert.equal(description.sinceMilliseconds, Date.parse('2026-01-01T00:00:00.000Z'));
 });
 
@@ -37,7 +36,6 @@ test('describeSessionRow_WithGateNeed_ReturnsInputWithGateSince', () => {
 test('describeSessionRow_WithBusySession_ReturnsWorkingRun', () => {
   const description = describeSessionRow({ ...session, status: 'busy' }, story, undefined, undefined, [], [], []);
   assert.equal(description.group, 'working');
-  assert.equal(description.mark, 'run');
 });
 
 test('describeSessionRow_WithChatReviewNeed_ReturnsReview', () => {
@@ -48,13 +46,11 @@ test('describeSessionRow_WithChatReviewNeed_ReturnsReview', () => {
 test('describeSessionRow_WithoutNeeds_ReturnsDone', () => {
   const description = describeSessionRow(session, story, undefined, undefined, [], [], []);
   assert.equal(description.group, 'done');
-  assert.equal(description.mark, 'done');
 });
 
 test('describeRunRow_WithFailedRun_ReturnsReviewFail', () => {
   const description = describeRunRow(createRun('failed'), []);
   assert.equal(description.group, 'review');
-  assert.equal(description.mark, 'fail');
 });
 
 test('describeRunRow_WithFinishedRunAndReviewNeed_ReturnsReview', () => {
@@ -62,8 +58,8 @@ test('describeRunRow_WithFinishedRunAndReviewNeed_ReturnsReview', () => {
   assert.equal(describeRunRow(createRun('finished'), []).group, 'done');
 });
 
-test('describeSubagentRow_WithRunningAndFinishedAgent_ReturnsRunThenDone', () => {
+test('describeSubagentRow_WithRunningAndFinishedAgent_ReturnsWorkingThenDone', () => {
   const agent: AgentSummary = { agentId: 'a', agentType: 'x', description: '', isFinished: false, startedAt: 0 };
-  assert.equal(describeSubagentRow(agent).mark, 'run');
-  assert.equal(describeSubagentRow({ ...agent, isFinished: true }).mark, 'done');
+  assert.equal(describeSubagentRow(agent).group, 'working');
+  assert.equal(describeSubagentRow({ ...agent, isFinished: true }).group, 'done');
 });

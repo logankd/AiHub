@@ -37,68 +37,86 @@
 /* Tokens: the theme (light, then dark by system preference, then dark by choice) and the scales. */
 @layer tokens {
   :root {
-    --bg: #f5f6f9;
-    --surface: #ffffff;
-    --surface-muted: #eceef4;
-    --border: #dcdfe8;
-    --fg: #1b1f2a;
-    --fg-muted: #5d6475;
-    --accent: #2f5bd3;
-    --accent-soft: #e3e9fb;
-    --user: #2f5bd3;
-    --assistant: #7a4fd6;
-    --tool: #8a8f9c;
-    --busy: #c98a06;
-    --idle: #2e9b57;
-    --terminal-bg: #161a22;
-    --agent-lightness: 42%;
+    --bg: #f3eee8;
+    --surface: #fdfaf6;
+    --surface-muted: #e8dfd5;
+    --border: #d6c9bb;
+    --fg: #2b2622;
+    --fg-muted: #685c52;
+    --accent: #5a651c;
+    --accent-soft: #e7ebc9;
+    --user: #5a651c;
+    --assistant: #8a4f7d;
+    --tool: #766c62;
+    --busy: #f0b541;
+    --idle: #17694e;
+    --terminal-bg: #201e1a;
+    --on-accent: #fdfaf6;
+    --on-busy: #2b2622;
+    --shadow-1: 0 1px 2px rgb(50 40 30 / 7%);
+    --shadow-2: 0 2px 6px rgb(50 40 30 / 10%);
+    --scrim: rgb(35 28 20 / 45%);
+    --qr-bg: #fff;
+    --agent-lightness: 26%;
     --font-display: 'Space Grotesk', 'Segoe UI', system-ui, sans-serif;
     --font-body: 'Inter', 'Segoe UI', system-ui, sans-serif;
     --font-mono: 'JetBrains Mono', Consolas, 'Cascadia Mono', monospace;
-    --radius: 8px;
+    --radius: 6px;
     /* The workspace panels (agents, centre, shell) are cards with this gap around and between them. */
     --panel-gap: 10px;
-    --panel-radius: 10px;
+    --panel-radius: 8px;
     color-scheme: light;
   }
 
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
-      --bg: #12151c;
-      --surface: #1a1e27;
-      --surface-muted: #222733;
-      --border: #2e3442;
-      --fg: #e4e7ee;
-      --fg-muted: #9299a9;
-      --accent: #7d9bff;
-      --accent-soft: #23305a;
-      --user: #7d9bff;
-      --assistant: #b393ff;
-      --tool: #7c8394;
-      --busy: #e8b23a;
-      --idle: #4cc47a;
-      --terminal-bg: #0e1117;
-      --agent-lightness: 68%;
+      --bg: #181715;
+      --surface: #21201c;
+      --surface-muted: #2b2924;
+      --border: #3d3a32;
+      --fg: #ece7dc;
+      --fg-muted: #a6a092;
+      --accent: #b9c66a;
+      --accent-soft: #353b17;
+      --user: #b9c66a;
+      --assistant: #d39bc5;
+      --tool: #969082;
+      --busy: #e9b04a;
+      --idle: #5cc4a0;
+      --terminal-bg: #100f0d;
+      --on-accent: #181715;
+      --on-busy: #221a10;
+      --shadow-1: 0 1px 2px rgb(0 0 0 / 34%);
+      --shadow-2: 0 2px 6px rgb(0 0 0 / 42%);
+      --scrim: rgb(0 0 0 / 60%);
+      --qr-bg: #fff;
+      --agent-lightness: 75%;
       color-scheme: dark;
     }
   }
 
   :root[data-theme="dark"] {
-    --bg: #12151c;
-    --surface: #1a1e27;
-    --surface-muted: #222733;
-    --border: #2e3442;
-    --fg: #e4e7ee;
-    --fg-muted: #9299a9;
-    --accent: #7d9bff;
-    --accent-soft: #23305a;
-    --user: #7d9bff;
-    --assistant: #b393ff;
-    --tool: #7c8394;
-    --busy: #e8b23a;
-    --idle: #4cc47a;
-    --terminal-bg: #0e1117;
-    --agent-lightness: 68%;
+    --bg: #181715;
+    --surface: #21201c;
+    --surface-muted: #2b2924;
+    --border: #3d3a32;
+    --fg: #ece7dc;
+    --fg-muted: #a6a092;
+    --accent: #b9c66a;
+    --accent-soft: #353b17;
+    --user: #b9c66a;
+    --assistant: #d39bc5;
+    --tool: #969082;
+    --busy: #e9b04a;
+    --idle: #5cc4a0;
+    --terminal-bg: #100f0d;
+    --on-accent: #181715;
+    --on-busy: #221a10;
+    --shadow-1: 0 1px 2px rgb(0 0 0 / 34%);
+    --shadow-2: 0 2px 6px rgb(0 0 0 / 42%);
+    --scrim: rgb(0 0 0 / 60%);
+    --qr-bg: #fff;
+    --agent-lightness: 75%;
     color-scheme: dark;
   }
 
@@ -122,11 +140,11 @@
     --tap: 32px;
     /* State colours: the only saturated colours besides the accent. Pair each with a shape so state never relies on
        colour alone (wait = diamond, run = pulsing dot, ok = ring, fail = square). */
-    --st-wait: #b86a00;
-    --st-run: var(--accent);
-    --st-ok: #2e8b50;
-    --st-fail: #c4314b;
-    --terminal-fg: #dfe3ec;
+    --st-wait: #8a5100;
+    --st-run: #27638f;
+    --st-ok: #17694e;
+    --st-fail: #b3261e;
+    --terminal-fg: #ece7dc;
     /* Stacking order. Existing literals: .centre-toolbar 1, .resizer 2, the phone rail 20, #toasts 1000. */
     --z-sticky: 1;
     --z-bar: 40;
@@ -136,16 +154,18 @@
 
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
-      --st-wait: #f0a23b;
-      --st-ok: #4cc27a;
-      --st-fail: #f06a80;
+      --st-wait: #f0a83c;
+      --st-run: #74b3e0;
+      --st-ok: #5cc4a0;
+      --st-fail: #f48e83;
     }
   }
 
   :root[data-theme="dark"] {
-    --st-wait: #f0a23b;
-    --st-ok: #4cc27a;
-    --st-fail: #f06a80;
+    --st-wait: #f0a83c;
+    --st-run: #74b3e0;
+    --st-ok: #5cc4a0;
+    --st-fail: #f48e83;
   }
 
   @media (pointer: coarse) {
@@ -214,6 +234,10 @@
     font-weight: 500;
   }
 
+  .rail-link[aria-current="page"] svg {
+    color: var(--accent);
+  }
+
   .rail-badge {
     position: absolute;
     top: 2px;
@@ -222,7 +246,8 @@
     padding: 0 4px;
     border-radius: 8px;
     background: var(--busy);
-    color: #1b1f2a;
+    box-shadow: 0 0 0 2px var(--surface);
+    color: var(--on-busy);
     font-size: 10px;
     font-weight: 600;
     line-height: 16px;
@@ -322,12 +347,12 @@
     border: 1px solid var(--border);
     border-left: 4px solid var(--agent-accent);
     border-radius: var(--radius);
-    box-shadow: 0 1px 3px color-mix(in srgb, var(--fg) 8%, transparent);
+    box-shadow: var(--shadow-1);
   }
 
   .agent-panel.is-finished {
     --agent-accent: var(--tool);
-    opacity: 0.7;
+    color: var(--fg-muted);
   }
 
   .agent-header {
@@ -350,6 +375,10 @@
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--agent-accent);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .agent-name {
@@ -357,6 +386,9 @@
     font-size: 15px;
     font-weight: 600;
     line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .agent-activity {
@@ -406,13 +438,28 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.05em;
-    background: color-mix(in srgb, var(--busy) 18%, transparent);
-    color: var(--busy);
+    background: color-mix(in srgb, var(--st-run) 18%, var(--surface));
+    color: var(--st-run);
   }
 
   .agent-panel.is-finished .agent-state {
     background: var(--surface-muted);
     color: var(--fg-muted);
+  }
+
+  .agent-panel.is-waiting .agent-state {
+    background: color-mix(in srgb, var(--st-wait) 18%, var(--surface));
+    color: var(--st-wait);
+  }
+
+  .agent-panel.is-failed .agent-state {
+    background: color-mix(in srgb, var(--st-fail) 18%, var(--surface));
+    color: var(--st-fail);
+  }
+
+  .agent-panel.is-ok .agent-state {
+    background: color-mix(in srgb, var(--st-ok) 18%, var(--surface));
+    color: var(--st-ok);
   }
 
   .agent-body {
@@ -424,6 +471,10 @@
 
   .agent-panel.is-run {
     cursor: pointer;
+  }
+
+  .agent-panel.is-run:hover {
+    box-shadow: var(--shadow-2);
   }
 
   .agent-panel.is-selected {
@@ -468,7 +519,7 @@
 
   .rerun-button:hover {
     background: var(--accent);
-    color: var(--surface);
+    color: var(--on-accent);
   }
 
   .resume-button {
@@ -483,7 +534,7 @@
 
   .resume-button:hover {
     background: var(--accent);
-    color: var(--surface);
+    color: var(--on-accent);
   }
 
   .entry {
@@ -555,10 +606,14 @@
 
   .terminal-host {
     height: 100%;
-    /* Even padding on every side, so the text lines up inside its card; xterm's fit subtracts it. */
-    padding: 10px 6px 10px 12px;
+    /* Host padding sits outside .terminal-fit, which FitAddon measures, so the last row is never clipped. */
+    padding: 10px 6px 12px 12px;
     overflow: hidden;
     background: var(--terminal-bg);
+  }
+
+  .terminal-fit {
+    height: 100%;
   }
 
   .dismiss-button {
@@ -567,7 +622,12 @@
     border-radius: 999px;
     background: var(--surface);
     color: var(--fg);
+    box-shadow: var(--shadow-1);
     cursor: pointer;
+  }
+
+  .dismiss-button:hover {
+    border-color: var(--fg-muted);
   }
 
   .agent-progress {
@@ -680,12 +740,12 @@
     border-radius: var(--panel-radius);
     background: var(--surface);
     color: var(--fg);
-    box-shadow: 0 4px 16px rgb(0 0 0 / 25%);
+    box-shadow: var(--shadow-2);
     cursor: pointer;
   }
 
   .toast-title {
-    color: var(--busy);
+    color: var(--st-wait);
     font-family: var(--font-mono);
     font-size: 12px;
   }
@@ -754,7 +814,7 @@
   }
 
   .app-dialog::backdrop {
-    background: rgba(0, 0, 0, 0.45);
+    background: var(--scrim);
   }
 
   .dialog-title {
@@ -939,12 +999,13 @@
   #shell-toggle:hover {
     color: var(--fg);
     border-color: var(--fg-muted);
+    box-shadow: var(--shadow-1);
   }
 
   #shell-toggle[aria-pressed="true"] {
     background: var(--terminal-bg);
     border-color: var(--terminal-bg);
-    color: #e4e7ee;
+    color: var(--terminal-fg);
   }
 
   #shell {
@@ -954,6 +1015,7 @@
     border: 1px solid var(--border);
     border-radius: var(--panel-radius);
     background: var(--terminal-bg);
+    box-shadow: var(--shadow-2);
   }
 
   #shell[hidden],
@@ -967,7 +1029,7 @@
     border: 0;
     border-radius: 999px;
     background: var(--accent);
-    color: var(--surface);
+    color: var(--on-accent);
     font-family: var(--font-display);
     font-weight: 600;
     cursor: pointer;
@@ -1088,6 +1150,7 @@
     padding: 0;
     overflow: hidden;
     background: var(--terminal-bg);
+    box-shadow: var(--shadow-2);
   }
 
   .centre-toolbar {
@@ -1158,13 +1221,13 @@
     border: 1px solid var(--busy);
     border-radius: var(--panel-radius);
     background: var(--busy);
-    color: #1b1f2a;
+    color: var(--on-busy);
     font-size: 12px;
   }
 
   #story-strip.is-attention {
     background: var(--busy);
-    color: #1b1f2a;
+    color: var(--on-busy);
   }
 
   .story-field {
@@ -1529,7 +1592,7 @@
   }
 
   .meetings-event.is-past {
-    opacity: 0.8;
+    color: var(--fg-muted);
   }
 
   .meetings-event-header {
@@ -1610,6 +1673,10 @@
     padding-top: 8px;
     border-top: 1px solid var(--border);
     font-size: 13px;
+  }
+
+  .meetings-notes > summary + * {
+    margin-top: 6px;
   }
 
   .meetings-notes-label {
@@ -1707,6 +1774,10 @@
   .slack-text {
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+
+  .slack-text a {
+    color: var(--accent);
   }
 
   .slack-text-empty {
@@ -1977,5 +2048,11 @@
   .slack-thread,
   .inbox-row {
     container: card / inline-size;
+  }
+
+  .story-row,
+  .meetings-event,
+  .inbox-row {
+    box-shadow: var(--shadow-1);
   }
 }

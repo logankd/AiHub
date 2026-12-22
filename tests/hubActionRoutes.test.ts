@@ -5,7 +5,6 @@ import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { after, before, test } from 'node:test';
 import express from 'express';
-import { defaultHubSettings } from '../src/server/config.ts';
 import { registerHubActionRoutes } from '../src/server/hubActionRoutes.ts';
 import type { SeededLaunchRequest, StoryLaunchRequest } from '../src/server/hubLaunch.ts';
 import { openHubStore } from '../src/server/hubStore.ts';
@@ -47,7 +46,6 @@ before(async () => {
       },
     },
     readStoryRoot: async () => storyRoot,
-    readSettings: async () => defaultHubSettings,
     now: () => new Date('2026-12-14T12:00:00.000Z'),
   });
   server = app.listen(0, '127.0.0.1');
@@ -80,14 +78,6 @@ test('postDraft_UnknownItem_Returns404', async () => {
   const response = await postJson('/api/hub/drafts', { source: 'slack:sample', externalId: 'C0SAMPLE01:0.1' });
 
   assert.equal(response.status, 404);
-});
-
-test('postPrep_UpcomingEvent_LaunchesReadOnlyPlan', async () => {
-  const response = await postJson('/api/hub/meetings/sample-event-future/prep', {});
-
-  assert.equal(response.status, 200);
-  const plan = JSON.parse(readFileSync(join(dirname(seededLaunches[seededLaunches.length - 1].args[1]), 'plan.json'), 'utf8'));
-  assert.deepEqual(plan, { kind: 'prep', draftTool: null });
 });
 
 test('postStory_SlackItem_WritesIssueWithTitleAndLinks', async () => {

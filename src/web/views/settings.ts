@@ -4,6 +4,8 @@ import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
 import { createSkeleton, createSkeletonClock } from '../shared/skeleton.ts';
 import { desktopNotificationsStorageKey } from '../shared/storage.ts';
+import { applyTheme, cacheTheme, loadTheme, readCachedTheme } from '../shared/theme.ts';
+import type { ThemeChoice } from '../shared/theme.ts';
 import type { ConfigView, PriceView, View } from '../shared/types.ts';
 
 const weekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -52,6 +54,8 @@ let pairButtonElement: HTMLButtonElement;
 let pairPanelElement: HTMLElement;
 let devicesListElement: HTMLElement;
 let pairCountdownTimer: number | undefined;
+let themeRadioElements: HTMLInputElement[] = [];
+let themeStatusElement: HTMLElement;
 
 function createLabeledInput(labelText: string, type: string, attributes: Record<string, string> = {}): { labelElement: HTMLElement; inputElement: HTMLInputElement } {
   const labelElement = createElement('label', 'settings-field');
@@ -402,6 +406,53 @@ function buildDevicesSection(): HTMLElement {
   return devicesSection;
 }
 
+function selectThemeRadio(value: ThemeChoice): void {
+  for (const radioElement of themeRadioElements) {
+    radioElement.checked = radioElement.value === value;
+  }
+}
+
+async function saveTheme(value: ThemeChoice): Promise<void> {
+  applyTheme(value);
+  cacheTheme(value);
+  const fallbackMessage = 'Saved on this device. AiHub needs a restart to keep it for the phone.';
+  try {
+    const response = await fetch('/api/ui/theme', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ theme: value }) });
+    const body: unknown = await response.json();
+    if (!response.ok || typeof body !== 'object' || body === null || (body as { theme?: unknown }).theme !== value) {
+      console.warn('AiHub settings: the theme PUT was not accepted, so the choice stays on this device only', { status: response.status, value });
+      themeStatusElement.textContent = fallbackMessage;
+      return;
+    }
+
+    themeStatusElement.textContent = '';
+  } catch (error) {
+    console.warn('AiHub settings: the theme PUT failed, so the choice stays on this device only', { value, failure: String(error) });
+    themeStatusElement.textContent = fallbackMessage;
+  }
+}
+
+function buildThemeSection(): HTMLElement {
+  const themeSection = createSection('Theme');
+  const choices: { value: ThemeChoice; label: string }[] = [{ value: 'system', label: 'System' }, { value: 'light', label: 'Light' }, { value: 'dark', label: 'Dark' }];
+  themeRadioElements = choices.map(choice => {
+    const labelElement = createElement('label', 'settings-switch');
+    const radioElement = document.createElement('input');
+    radioElement.type = 'radio';
+    radioElement.name = 'theme';
+    radioElement.value = choice.value;
+    radioElement.addEventListener('change', () => void saveTheme(choice.value));
+    labelElement.append(radioElement, choice.label);
+    themeSection.append(labelElement);
+    return radioElement;
+  });
+  selectThemeRadio(readCachedTheme());
+  themeStatusElement = createElement('div', 'settings-note');
+  themeSection.append(themeStatusElement);
+  themeSection.addEventListener('input', inputEvent => inputEvent.stopPropagation());
+  return themeSection;
+}
+
 function buildForm(): HTMLFormElement {
   const formElement = document.createElement('form');
   formElement.id = 'settings-form';
@@ -492,7 +543,7 @@ function buildForm(): HTMLFormElement {
   const saveRowElement = createElement('div', 'settings-save');
   saveRowElement.append(saveButtonElement, statusElement);
 
-  formElement.append(rootsSection, pricesSection, hubSection, slackSection, briefSection, notificationsSection, buildDevicesSection(), profilesSection, saveRowElement);
+  formElement.append(buildThemeSection(), rootsSection, pricesSection, hubSection, slackSection, briefSection, notificationsSection, buildDevicesSection(), profilesSection, saveRowElement);
   formElement.addEventListener('input', () => {
     isFormDirty = true;
   });
@@ -521,6 +572,7 @@ export const settingsView: View = {
     skeletonClock.start();
     enableNotificationsButtonElement.hidden = readNotificationPermission() !== 'default';
     void refreshDevices();
+    void loadTheme().then(selectThemeRadio);
     if (isFormDirty) {
       return;
     }

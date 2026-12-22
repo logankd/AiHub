@@ -9,7 +9,6 @@ import type { SeededChatPlan } from '../src/server/draftHook.ts';
 
 const slackPlan: SeededChatPlan = { kind: 'draft', draftTool: slackDraftToolName, slackTarget: { channel_id: 'C0SAMPLE01', thread_ts: '1700000000.000100' } };
 const gmailPlan: SeededChatPlan = { kind: 'draft', draftTool: gmailDraftToolName, gmailThreadId: 'sample-thread-1' };
-const prepPlan: SeededChatPlan = { kind: 'prep', draftTool: null };
 const hookScriptPath = join(import.meta.dirname, '..', 'scripts', 'draft-hook.ts');
 
 interface HookAnswer {
@@ -83,12 +82,6 @@ test('decideDraftHook_ReadOnlyTool_Allows', () => {
   const decision = decideDraftHook('mcp__claude_ai_Slack__slack_read_thread', slackPlan, false, { channel_id: 'C0OTHER001' });
 
   assert.equal(readAnswer(decision.output).permissionDecision, 'allow');
-});
-
-test('decideDraftHook_PrepPlan_DeniesDraftTool', () => {
-  const decision = decideDraftHook(slackDraftToolName, prepPlan, false, { message: 'sample reply' });
-
-  assert.equal(readAnswer(decision.output).permissionDecision, 'deny');
 });
 
 test('decideDraftHook_BuiltInWrite_Denies', () => {

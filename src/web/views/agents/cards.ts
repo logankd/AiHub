@@ -1,4 +1,4 @@
-import { type CommsData, createMessagesThreadElement, createRequestCardElements, describeCommsSignature, describeProgress } from '../../comms.ts';
+import { type CommsData, createMessagesThreadElement, createProgressElement, createRequestCardElements, describeCommsSignature } from '../../comms.ts';
 import { showAlert } from '../../shared/dialog.ts';
 import { createElement } from '../../shared/dom.ts';
 import { readErrorMessage } from '../../shared/api.ts';
@@ -6,17 +6,19 @@ import { readStringSet, writeStringSet } from '../../shared/storage.ts';
 import type { AgentSummary, RunCard, RunDetail, SessionSummary, TranscriptView } from '../../shared/types.ts';
 import { getNeeds, markNeedSeen } from '../../shell/needsBadge.ts';
 import { agentsElement } from './elements.ts';
-import { describeActivity, describeAgentCard, headlessCardId, hueFor, humanizeAgentType } from './format.ts';
+import { describeActivity, describeAgentCard, describeUsage, headlessCardId, hueFor, humanizeAgentType } from './format.ts';
 import { refresh } from './refresh.ts';
 import { describeRunRow, describeSubagentRow, findChatReviewNeedId, findRunReviewNeedId, rowGroupHeadings, rowGroupOrder } from './rowState.ts';
-import type { RowGroup, RowMark } from './rowState.ts';
+import type { RowGroup } from './rowState.ts';
 import { agentsState, closeSymbol, dismissedAgentsKey } from './state.ts';
 
-const subRowClass = 'is-sub-row';
 const selectedClass = 'is-selected';
-const rowLineClass = 'row-line';
 const agentRoleClass = 'agent-role';
 const agentNameClass = 'agent-name';
+const agentActivityClass = 'agent-activity';
+const agentUsageClass = 'agent-usage';
+const summaryLabelClass = 'agent-summary-label';
+const summaryClass = 'agent-summary';
 
 async function rerunAgent(run: RunCard): Promise<void> {
   const response = await fetch(`/api/agents/${encodeURIComponent(run.agentId)}/rerun`, { method: 'POST' });
@@ -29,18 +31,10 @@ async function rerunAgent(run: RunCard): Promise<void> {
   await refresh();
 }
 
-function createMarkElement(mark: RowMark): HTMLElement {
-  const markElement = createElement('span', 'state');
-  markElement.dataset.s = mark;
-  return markElement;
-}
-
-function createRowElement(cardId: string, extraClasses: string[]): HTMLElement {
-  const classNames = ['agent-panel', 'agent-row', ...extraClasses, cardId === agentsState.cursorCardId ? 'is-cursor' : ''].filter(className => className !== '');
-  const rowElement = createElement('div', classNames.join(' '));
-  rowElement.dataset.cardId = cardId;
-  rowElement.style.setProperty('--agent-hue', String(hueFor(cardId)));
-  return rowElement;
+function createNameElement(fullText: string): HTMLElement {
+  const nameElement = createElement('div', agentNameClass, fullText);
+  nameElement.title = fullText;
+  return nameElement;
 }
 
 function createDismissButton(sessionId: string, agentId: string, agentTitle: string): HTMLElement {
@@ -57,33 +51,54 @@ function createDismissButton(sessionId: string, agentId: string, agentTitle: str
   return dismissButton;
 }
 
-function createRunRowElement(sessionId: string, run: RunCard, detail: RunDetail | undefined, comms: CommsData | undefined): HTMLElement {
-  const description = describeRunRow(run, getNeeds());
-  const progressText = describeProgress(comms, run.agentId);
+function createPanelElement(cardId: string, classNames: string[]): HTMLElement {
+  const panelElement = createElement('div', ['agent-panel', ...classNames, cardId === agentsState.cursorCardId ? 'is-cursor' : ''].filter(className => className !== '').join(' '));
+  panelElement.dataset.cardId = cardId;
+  panelElement.style.setProperty('--agent-hue', String(hueFor(cardId)));
+  return panelElement;
+}
+
+function createRunCardElement(sessionId: string, run: RunCard, detail: RunDetail | undefined): HTMLElement {
   const isRunning = run.state === 'running';
-  const lineText = progressText ?? (isRunning && detail !== undefined ? describeActivity(detail.transcript) : run.summary);
-  const rowElement = createRowElement(run.agentId, ['is-run', subRowClass, run.agentId === agentsState.selectedCardId ? selectedClass : '']);
-  rowElement.append(
-    createMarkElement(description.mark),
-    createElement('span', agentRoleClass, humanizeAgentType(run.role)),
-    createElement('span', agentNameClass, run.kind === 'visible' ? `hosted · ${run.tool}` : `headless · ${run.tool}`),
-    createElement('span', rowLineClass, lineText),
+  const titleElement = createElement('div', 'agent-title');
+  titleElement.append(
+    createElement('div', agentRoleClass, humanizeAgentType(run.role)),
+    createNameElement(run.kind === 'visible' ? `hosted · ${run.tool}` : `headless · ${run.tool}`),
   );
+  const headerElement = createElement('div', 'agent-header');
+  headerElement.append(titleElement, createElement('span', 'agent-state', run.state));
+  if (!isRunning) {
+    headerElement.append(createDismissButton(sessionId, run.agentId, humanizeAgentType(run.role)));
+  }
+
+  const bodyElement = createElement('div', 'agent-body');
+  if (isRunning && detail !== undefined) {
+    bodyElement.append(createElement('div', agentActivityClass, describeActivity(detail.transcript)));
+  }
+
+  bodyElement.append(createElement('div', agentUsageClass, describeUsage(detail?.tokens ?? run.tokens, detail?.costUsd ?? run.costUsd)));
+  const runProgressElement = createProgressElement(agentsState.commsByStory.get(run.story), run.agentId);
+  if (!isRunning || runProgressElement === undefined) {
+    bodyElement.append(createElement('div', summaryLabelClass, 'Summary'), createElement('div', summaryClass, run.summary));
+  }
+
+  if (runProgressElement !== undefined) {
+    bodyElement.append(runProgressElement);
+  }
+
   if (run.state === 'ended (AiHub restarted)') {
     const rerunButton = createElement('button', 'rerun-button', 'Re-run');
     rerunButton.addEventListener('click', clickEvent => {
       clickEvent.stopPropagation();
       void rerunAgent(run);
     });
-    rowElement.append(rerunButton);
+    bodyElement.append(rerunButton);
   }
 
-  if (!isRunning) {
-    rowElement.append(createDismissButton(sessionId, run.agentId, humanizeAgentType(run.role)));
-  }
-
-  rowElement.title = `${run.state}: ${run.summary}`;
-  rowElement.addEventListener('click', () => {
+  const stateClass = run.state === 'failed' || run.state.startsWith('ended') ? 'is-failed' : run.state === 'waiting' ? 'is-waiting' : run.state === 'finished' ? 'is-ok' : '';
+  const panelElement = createPanelElement(run.agentId, ['is-run', isRunning ? '' : 'is-finished', stateClass, run.agentId === agentsState.selectedCardId ? selectedClass : '']);
+  panelElement.append(headerElement, bodyElement);
+  panelElement.addEventListener('click', () => {
     agentsState.selectedCardId = run.agentId;
     const needId = findRunReviewNeedId(getNeeds(), run.agentId);
     if (needId !== undefined) {
@@ -92,31 +107,50 @@ function createRunRowElement(sessionId: string, run: RunCard, detail: RunDetail 
 
     void refresh();
   });
-  return rowElement;
+  return panelElement;
 }
 
-function createSubagentRowElement(sessionId: string, agent: AgentSummary, transcript: TranscriptView, comms: CommsData | undefined): HTMLElement {
-  const description = describeSubagentRow(agent);
+function createSubagentCardElement(sessionId: string, agent: AgentSummary, transcript: TranscriptView, comms: CommsData | undefined): HTMLElement {
   const cardNames = describeAgentCard(agent);
-  const latestMessage = transcript.entries.findLast(entry => entry.role === 'assistant' && entry.kind === 'text');
-  const lineText = describeProgress(comms, agent.agentId) ?? (agent.isFinished ? latestMessage?.text : describeActivity(transcript)) ?? description.text;
-  const rowElement = createRowElement(agent.agentId, [subRowClass, agent.isFinished ? 'is-finished' : '']);
-  rowElement.append(
-    createMarkElement(description.mark),
-    createElement('span', agentRoleClass, cardNames.title),
-    createElement('span', agentNameClass, cardNames.subtitle),
-    createElement('span', rowLineClass, lineText),
+  const titleElement = createElement('div', 'agent-title');
+  const roleElement = createElement('div', agentRoleClass, cardNames.title);
+  roleElement.title = cardNames.title;
+  titleElement.append(roleElement, createNameElement(cardNames.subtitle));
+  const headerElement = createElement('div', 'agent-header');
+  headerElement.append(
+    titleElement,
+    createElement('span', 'agent-state', agent.isFinished ? 'finished' : 'running'),
+    createDismissButton(sessionId, agent.agentId, cardNames.title),
   );
-  rowElement.title = latestMessage?.text ?? cardNames.title;
-  rowElement.append(createDismissButton(sessionId, agent.agentId, cardNames.title));
-  return rowElement;
+
+  const bodyElement = createElement('div', 'agent-body');
+  if (!agent.isFinished) {
+    bodyElement.append(createElement('div', agentActivityClass, describeActivity(transcript)));
+  }
+
+  const latestMessage = transcript.entries.findLast(entry => entry.role === 'assistant' && entry.kind === 'text');
+  if (latestMessage !== undefined) {
+    bodyElement.append(
+      createElement('div', summaryLabelClass, agent.isFinished ? 'Result' : 'Latest update'),
+      createElement('div', summaryClass, latestMessage.text),
+    );
+  }
+
+  const agentProgressElement = createProgressElement(comms, agent.agentId);
+  if (agentProgressElement !== undefined) {
+    bodyElement.append(agentProgressElement);
+  }
+
+  const panelElement = createPanelElement(agent.agentId, [agent.isFinished ? 'is-finished' : '']);
+  panelElement.append(headerElement, bodyElement);
+  return panelElement;
 }
 
 export function createHeadlessGroupElement(runDetails: Map<string, RunDetail>): HTMLElement {
   const titleElement = createElement('div', 'agent-title');
   titleElement.append(
     createElement('div', agentRoleClass, 'Headless'),
-    createElement('div', agentNameClass, `${agentsState.headlessSessions.length} running outside run-story`),
+    createNameElement(`${agentsState.headlessSessions.length} running outside run-story`),
   );
   const headerElement = createElement('div', 'agent-header');
   headerElement.append(titleElement);
@@ -126,9 +160,10 @@ export function createHeadlessGroupElement(runDetails: Map<string, RunDetail>): 
     const detail = runDetails.get(headlessCardId(headlessSession));
     const rowElement = createElement('div', headlessCardId(headlessSession) === agentsState.selectedCardId ? `headless-row ${selectedClass}` : 'headless-row');
     rowElement.append(
-      createElement('div', agentNameClass, headlessSession.name || `Unnamed headless session ${headlessSession.pid}`),
+      createNameElement(headlessSession.name || `Unnamed headless session ${headlessSession.pid}`),
       createElement('div', 'agent-state', headlessSession.status),
-      createElement('div', 'agent-activity', detail === undefined ? 'Getting started' : describeActivity(detail.transcript)),
+      createElement('div', agentActivityClass, detail === undefined ? 'Getting started' : describeActivity(detail.transcript)),
+      createElement('div', agentUsageClass, describeUsage(detail?.tokens, detail?.costUsd)),
     );
     rowElement.addEventListener('click', () => {
       agentsState.selectedCardId = headlessCardId(headlessSession);
@@ -143,24 +178,7 @@ export function createHeadlessGroupElement(runDetails: Map<string, RunDetail>): 
   return panelElement;
 }
 
-function createHeadlessRowElement(headlessSession: SessionSummary, detail: RunDetail | undefined): HTMLElement {
-  const cardId = headlessCardId(headlessSession);
-  const mark: RowMark = headlessSession.status === 'busy' ? 'run' : 'done';
-  const rowElement = createRowElement(cardId, [subRowClass, cardId === agentsState.selectedCardId ? selectedClass : '']);
-  rowElement.append(
-    createMarkElement(mark),
-    createElement('span', agentRoleClass, 'Headless'),
-    createElement('span', agentNameClass, headlessSession.name || `Unnamed headless session ${headlessSession.pid}`),
-    createElement('span', rowLineClass, detail === undefined ? 'Getting started' : describeActivity(detail.transcript)),
-  );
-  rowElement.addEventListener('click', () => {
-    agentsState.selectedCardId = cardId;
-    void refresh();
-  });
-  return rowElement;
-}
-
-interface AgentRowModel {
+interface AgentCardModel {
   group: RowGroup;
   element: HTMLElement;
 }
@@ -224,23 +242,22 @@ export function renderAgents(session: SessionSummary, agentTranscripts: Map<stri
     }
   }
 
-  // One-line rows for the selected tab's agents only; the tabs at the top stay the session picker.
-  const rowModels: AgentRowModel[] = [
-    ...agentsState.headlessSessions.map(headlessSession => ({
-      group: (headlessSession.status === 'busy' ? 'working' : 'done') as RowGroup,
-      element: createHeadlessRowElement(headlessSession, runDetails.get(headlessCardId(headlessSession))),
-    })),
+  if (agentsState.headlessSessions.length > 0) {
+    agentsElement.append(createHeadlessGroupElement(runDetails));
+  }
+
+  const cardModels: AgentCardModel[] = [
     ...visibleRuns.map(run => ({
       group: describeRunRow(run, needs).group,
-      element: createRunRowElement(session.sessionId, run, runDetails.get(run.agentId), agentsState.commsByStory.get(run.story) ?? comms),
+      element: createRunCardElement(session.sessionId, run, runDetails.get(run.agentId)),
     })),
     ...plainAgents.map(agent => ({
       group: describeSubagentRow(agent).group,
-      element: createSubagentRowElement(session.sessionId, agent, agentTranscripts.get(agent.agentId)!, comms),
+      element: createSubagentCardElement(session.sessionId, agent, agentTranscripts.get(agent.agentId)!, comms),
     })),
   ];
   for (const group of rowGroupOrder) {
-    const groupModels = rowModels.filter(model => model.group === group);
+    const groupModels = cardModels.filter(model => model.group === group);
     if (groupModels.length === 0) {
       continue;
     }
@@ -250,6 +267,6 @@ export function renderAgents(session: SessionSummary, agentTranscripts: Map<stri
     agentsElement.append(headingElement, ...groupModels.map(model => model.element));
   }
 
-  console.debug('AiHub agents: rows rendered', { session: session.pid, rows: rowModels.length, runs: visibleRuns.length, subagents: plainAgents.length, headless: agentsState.headlessSessions.length, needs: needs.length });
+  console.debug('AiHub agents: cards rendered', { session: session.pid, cards: cardModels.length, runs: visibleRuns.length, subagents: plainAgents.length, headless: agentsState.headlessSessions.length, needs: needs.length });
   agentsElement.scrollTop = scrollTop;
 }

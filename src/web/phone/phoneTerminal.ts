@@ -10,7 +10,8 @@ const cellWidthRatio = 0.6;
 const terminalScrollback = 5000;
 const fontWaitMilliseconds = 3000;
 const snapshotPrefix = '{"type":"snapshot"';
-const fallbackTheme = { background: '#161a22', foreground: '#e4e7ee', cursor: '#7d9bff', selectionBackground: '#2e3a5f' };
+const openTerminals = new Set<Terminal>();
+let isWatchingTheme = false;
 
 interface Snapshot {
   type: 'snapshot';
@@ -19,15 +20,41 @@ interface Snapshot {
   data: string;
 }
 
-function readTheme(): typeof fallbackTheme {
+function readTheme(): { background: string; foreground: string; cursor: string; selectionBackground: string } {
   const styles = getComputedStyle(document.documentElement);
-  const readToken = (name: string, fallback: string) => styles.getPropertyValue(name).trim() || fallback;
-  return {
-    background: readToken('--terminal-bg', fallbackTheme.background),
-    foreground: readToken('--terminal-fg', fallbackTheme.foreground),
-    cursor: readToken('--terminal-cursor', fallbackTheme.cursor),
-    selectionBackground: readToken('--terminal-selection', fallbackTheme.selectionBackground),
+  const readToken = (name: string) => {
+    const value = styles.getPropertyValue(name).trim();
+    if (value === '') {
+      console.warn(`AiHub phone terminal: the token ${name} has no value, so xterm uses its own default for it`);
+    }
+
+    return value;
   };
+  return {
+    background: readToken('--terminal-bg'),
+    foreground: readToken('--terminal-fg'),
+    cursor: readToken('--terminal-cursor'),
+    selectionBackground: readToken('--terminal-selection'),
+  };
+}
+
+function applyThemeToOpenTerminals(reason: string): void {
+  const theme = readTheme();
+  for (const liveTerminal of openTerminals) {
+    liveTerminal.options.theme = theme;
+  }
+
+  console.debug('AiHub phone terminal: theme applied', { reason, background: theme.background, foreground: theme.foreground, terminalCount: openTerminals.size });
+}
+
+function watchThemeChanges(): void {
+  if (isWatchingTheme) {
+    return;
+  }
+
+  isWatchingTheme = true;
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => applyThemeToOpenTerminals('os color scheme changed'));
+  new MutationObserver(() => applyThemeToOpenTerminals('data-theme changed')).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 }
 
 function waitForFont(): Promise<string> {
@@ -38,6 +65,7 @@ function waitForFont(): Promise<string> {
 }
 
 export function openPhoneTerminal(panelElement: HTMLElement, pid: number): () => void {
+  watchThemeChanges();
   const bannerElement = createElement('div', 'phone-terminal-banner');
   const bannerText = createElement('span', 'phone-terminal-banner-text', 'Read-only. Unlock to type.');
   const unlockButton = createElement('button', 'phone-terminal-unlock', 'Unlock') as HTMLButtonElement;
@@ -57,6 +85,7 @@ export function openPhoneTerminal(panelElement: HTMLElement, pid: number): () =>
     theme: readTheme(),
     disableStdin: !getUnlockState().isUnlocked,
   });
+  openTerminals.add(terminal);
   let socket: WebSocket | undefined;
   let isDisposed = false;
   let isOpened = false;
@@ -152,6 +181,7 @@ export function openPhoneTerminal(panelElement: HTMLElement, pid: number): () =>
     stopListening();
     document.removeEventListener('visibilitychange', reconnectWhenVisible);
     socket?.close();
+    openTerminals.delete(terminal);
     if (isOpened) {
       terminal.dispose();
     }
