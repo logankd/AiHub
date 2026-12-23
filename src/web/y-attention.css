@@ -1,0 +1,13 @@
+.tab-cost {
+  flex: none;
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tab-quota {
+  flex: none;
+  color: var(--busy);
+  font-size: 11px;
+  white-space: nowrap;
+}

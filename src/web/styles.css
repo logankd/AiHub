@@ -15,6 +15,7 @@
 @import '@xterm/xterm/css/xterm.css' layer(vendor);
 @import './polish.css';
 @import './u1-attention-core.css' layer(views);
+@import './y-attention.css' layer(views);
 @import './phone.css' layer(views);
 
 /* Reset: element defaults. */

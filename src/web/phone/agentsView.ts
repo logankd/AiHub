@@ -39,7 +39,7 @@ function renderList(): void {
   closeTerminal();
   const liveChats = chats.filter(chat => chat.state === 'live');
   if (liveChats.length === 0) {
-    contentElement?.replaceChildren(createEmptyState({ title: hasLoaded ? 'No live chats' : 'Loading chats', text: hasLoaded ? 'Claude chats hosted by AiHub show here while they run.' : 'Reading the hosted chats.' }));
+    contentElement?.replaceChildren(createEmptyState({ title: hasLoaded ? 'No live chats' : 'Loading chats', text: hasLoaded ? 'Claude and agy chats hosted by AiHub show here while they run.' : 'Reading the hosted chats.' }));
     return;
   }
 

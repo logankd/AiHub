@@ -6,6 +6,7 @@ interface FormField {
   kind: 'text' | 'select';
   value?: string;
   options?: string[];
+  optionLabels?: Record<string, string>;
   suggestions?: string[];
   isDisabled?: boolean;
   isRequired?: boolean;
@@ -84,7 +85,7 @@ function createFieldControl(field: FormField, datalistId: string): HTMLInputElem
     for (const option of field.options ?? []) {
       const optionElement = document.createElement('option');
       optionElement.value = option;
-      optionElement.textContent = option;
+      optionElement.textContent = field.optionLabels?.[option] ?? option;
       selectElement.append(optionElement);
     }
 

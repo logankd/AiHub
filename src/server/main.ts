@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
 import express from 'express';
 import { homedir } from 'node:os';
-import { existsSync, mkdirSync, statSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdirSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { IncomingMessage } from 'node:http';
 import { Session as InspectorSession } from 'node:inspector/promises';
@@ -11,7 +11,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { WebSocketServer } from 'ws';
 import { answerRun } from './answerRun.ts';
-import { agySource, agyTranscriptPath, isConversationId, lookUpAgyExecutable, readConversationTranscript } from './sources/agySource.ts';
+import { readRequestedTool } from './chatTool.ts';
+import { agySource, agyTranscriptPath, findAgyTerminalPid, isAgyConversation, isConversationId, lookUpAgyExecutable, readConversationTranscript } from './sources/agySource.ts';
 import { claudeExecutablePath, claudeSource, findTranscriptPath, isPidAlive, listSessionsShared, resolveClaudeExecutable, sessionIdPattern } from './sources/claudeSource.ts';
 import { mapProgressByRowId, orchestratorName } from './agentComms.ts';
 import type { CommsItem, StoryRef } from './agentComms.ts';
@@ -53,6 +54,9 @@ import { startBriefScheduler } from './briefScheduler.ts';
 import * as slackSender from './slackSender.ts';
 import { fetchRunReadLimit } from './spendReport.ts';
 import { registerSpendRoutes } from './spendRoutes.ts';
+import { registerAgyQuotaRoutes } from './agyQuota.ts';
+import { registerSessionCostRoutes } from './sessionCostRoutes.ts';
+import { readSessionCost } from './sessionTranscript.ts';
 import { readAgentCost, readStoryCost } from './storyCost.ts';
 import { buildTodaySummary } from './todaySummary.ts';
 import type { TodaySummaryDeps } from './todaySummary.ts';
@@ -67,6 +71,7 @@ import type { RemoteListenerState } from './remoteDeskRoutes.ts';
 import { readWebMode, registerWebClient } from './webClient.ts';
 import type { TokenTotals } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
+import { isDirectoryPath, pathExists } from './asyncFs.ts';
 import { findDeskRefusal } from './deskGate.ts';
 import * as mcp from './mcp.ts';
 import * as notifier from './notifier.ts';
@@ -192,7 +197,7 @@ async function findAgentFolder(record: AgentRecord, storyList: stories.StoryStat
   }
 
   const agentFolder = join(story.root, story.id, 'agents', record.agentId);
-  if (!existsSync(agentFolder)) {
+  if (!(await pathExists(agentFolder))) {
     return agentFolder;
   }
 
@@ -208,7 +213,7 @@ async function findAgentFolder(record: AgentRecord, storyList: stories.StoryStat
 
 async function readRunnerChildPid(record: AgentRecord, agentFolder: string): Promise<number | undefined> {
   const pidPath = join(agentFolder, 'pid.json');
-  if (!existsSync(pidPath)) {
+  if (!(await pathExists(pidPath))) {
     return undefined;
   }
 
@@ -245,7 +250,7 @@ async function findClaudeRunSessionId(record: AgentRecord): Promise<string | und
   }
 
   const stdoutPath = join(agentFolder, 'stdout.txt');
-  if (!existsSync(stdoutPath)) {
+  if (!(await pathExists(stdoutPath))) {
     return undefined;
   }
 
@@ -540,7 +545,7 @@ const hubRoutesOptions = {
 };
 registerHubRoutes(app, hubRoutesOptions);
 const hubChatsFolder = join(repoFolder, 'data', 'hub-chats');
-const hubLaunchers = createHubLaunchers({ fakeLaunchPath: process.env.AIHUB_HUB_FAKE_LAUNCH });
+const hubLaunchers = createHubLaunchers({ fakeLaunchPath: process.env.AIHUB_HUB_FAKE_LAUNCH, readDefaultChatTool: async () => config.readDefaultChatTool((await config.readConfig()).config) });
 registerHubActionRoutes(app, { storeHolder: hubStoreHolder, chatsFolder: hubChatsFolder, launchers: hubLaunchers, readStoryRoot: async () => (await config.readConfig()).config.storyRoots[0] });
 registerLedgerRoutes(app, { readConfig: async () => (await config.readConfig()).config });
 const needsStore = createNeedsStore({ dataFolder: join(repoFolder, 'data'), port });
@@ -628,7 +633,7 @@ app.get('/api/agents/:id', async (request, response) => {
 
 app.get('/api/config', async (_request, response) => {
   const { config: currentConfig, isInvalid } = await config.readConfig();
-  response.json({ ...currentConfig, slack: config.readSlackSettings(currentConfig), hub: config.readHubSettings(currentConfig), isInvalid });
+  response.json({ ...currentConfig, slack: config.readSlackSettings(currentConfig), hub: config.readHubSettings(currentConfig), defaultChatTool: config.readDefaultChatTool(currentConfig), isInvalid });
 });
 
 app.put('/api/config', async (request, response) => {
@@ -645,7 +650,7 @@ app.put('/api/config', async (request, response) => {
 
   await config.writeConfig(config.mergeConfigForSave(request.body, diskRead.config));
   const { config: currentConfig, isInvalid } = await config.readConfig();
-  response.json({ ...currentConfig, slack: config.readSlackSettings(currentConfig), hub: config.readHubSettings(currentConfig), isInvalid });
+  response.json({ ...currentConfig, slack: config.readSlackSettings(currentConfig), hub: config.readHubSettings(currentConfig), defaultChatTool: config.readDefaultChatTool(currentConfig), isInvalid });
 });
 
 app.get('/api/stories', async (_request, response) => {
@@ -941,13 +946,14 @@ registerSpendRoutes(app, {
   readRunViews: storyFolder => readRunEvents(storyFolder),
   readTimeZone: async () => (await readHubSettingsNow()).workHours.timeZone,
   readAgentCost: async (agentId, event) => await readAgentCost(agentId, event, (await config.readConfig()).config.prices),
-  readSessionCost: async sessionId => {
-    const transcriptPath = await findTranscriptPath(sessionId);
-    return transcriptPath === undefined ? undefined : await readCost(transcriptPath, 'claude', (await config.readConfig()).config.prices);
-  },
+  readSessionCost: async sessionId => await readSessionCost(sessionId, (await config.readConfig()).config.prices),
   listFetchRuns: () => hubStoreHolder.store?.listRuns(fetchRunReadLimit) ?? [],
   now: () => new Date(),
 });
+
+registerSessionCostRoutes(app, { readPrices: async () => (await config.readConfig()).config.prices });
+
+registerAgyQuotaRoutes(app, { listStories: stories.listStories });
 
 const buildSessionsResponse = createSharedMemo('sessions', () => buildSessionsResponseFresh(), sharedReadMilliseconds);
 
@@ -1154,16 +1160,16 @@ app.post('/api/terminals', async (request, response) => {
     return;
   }
 
-  if (!existsSync(cwd)) {
+  if (!(await pathExists(cwd))) {
     if (request.body.shouldCreate !== true) {
       response.status(404).json({ error: missingFolderError });
       return;
     }
 
-    mkdirSync(cwd, { recursive: true });
+    await mkdir(cwd, { recursive: true });
   }
 
-  if (!statSync(cwd).isDirectory()) {
+  if (!(await isDirectoryPath(cwd))) {
     response.status(400).json({ error: notDirectoryError });
     return;
   }
@@ -1175,13 +1181,9 @@ app.post('/api/terminals', async (request, response) => {
     return;
   }
 
-  // agy is offered even when its quota is used up: AiHub cannot see the quota, so agy itself reports it in the terminal.
-  diagnostics.detail('new_chat_tool_chosen', { tool: source.tool, cwd, isHostedChat: source.tool === 'claude', meaning: source.tool === 'claude' ? 'claude chats are tracked as hosted chats' : 'agy chats run as a plain terminal and are not tracked as hosted chats' });
-  const terminal = await terminals.launch(source.newChatCommand([]), cwd, source.tool, source.tool === 'claude' ? hostedChats.launchOptions() : {});
-  if (source.tool === 'claude') {
-    await hostedChats.track(terminal, {});
-  }
-
+  diagnostics.detail('new_chat_tool_chosen', { tool: source.tool, cwd, isHostedChat: true, meaning: 'claude and agy chats are both tracked as hosted chats' });
+  const terminal = await terminals.launch(source.newChatCommand([]), cwd, source.tool, hostedChats.launchOptions());
+  await hostedChats.track(terminal, {});
   response.json({ pid: terminal.pid });
 });
 
@@ -1209,8 +1211,8 @@ app.post('/api/shell', async (request, response) => {
   }
 
   const requestedCwd = request.body.cwd;
-  const cwd = typeof requestedCwd === 'string' && existsSync(requestedCwd) ? requestedCwd : homedir();
-  if (shellPath === undefined || !existsSync(shellPath)) {
+  const cwd = typeof requestedCwd === 'string' && await pathExists(requestedCwd) ? requestedCwd : homedir();
+  if (shellPath === undefined || !(await pathExists(shellPath))) {
     const startedAt = performance.now();
     const previousPath = shellPath;
     const { stdout } = await execFileAsync('where.exe', [shellToolName], { encoding: 'utf8' });
@@ -1231,17 +1233,14 @@ app.post('/api/launch', async (request, response) => {
   }
 
   const cwd = request.body.cwd;
-  if (typeof cwd !== 'string' || !existsSync(cwd) || !statSync(cwd).isDirectory()) {
+  if (typeof cwd !== 'string' || !(await isDirectoryPath(cwd))) {
     response.status(400).json({ error: notDirectoryError });
     return;
   }
 
   const args = Array.isArray(request.body.args) ? request.body.args.map(String) : [];
-  const terminal = await terminals.launch(source.newChatCommand(args), cwd, source.tool, source.tool === 'claude' ? hostedChats.launchOptions() : {});
-  if (source.tool === 'claude') {
-    await hostedChats.track(terminal, {});
-  }
-
+  const terminal = await terminals.launch(source.newChatCommand(args), cwd, source.tool, hostedChats.launchOptions());
+  await hostedChats.track(terminal, {});
   terminals.requestFocus(terminal.pid);
   response.json({ pid: terminal.pid });
 });
@@ -1264,13 +1263,24 @@ app.post('/api/terminals/resume', async (request, response) => {
   }
 
   const cwd = request.body.cwd;
-  if (typeof cwd !== 'string' || !existsSync(cwd) || !statSync(cwd).isDirectory()) {
+  if (typeof cwd !== 'string' || !(await isDirectoryPath(cwd))) {
     response.status(400).json({ error: notDirectoryError });
     return;
   }
 
-  if (typeof request.body.sessionId !== 'string' || !sessionIdPattern.test(request.body.sessionId)) {
-    response.status(400).json({ error: 'The session id is not a UUID.' });
+  const requestedTool = readRequestedTool(request.body.tool);
+  if (requestedTool === 'invalid') {
+    diagnostics.log('terminal_resume_rejected', { reason: 'unknown_tool', tool: request.body.tool, pid: request.body.pid, cwd });
+    response.status(400).json({ error: 'unknown tool' });
+    return;
+  }
+
+  const source = requestedTool === 'agy' ? agySource : claudeSource;
+  const sessionId = request.body.sessionId;
+  const isIdValid = typeof sessionId === 'string' && (source.tool === 'agy' ? isConversationId(sessionId) : sessionIdPattern.test(sessionId));
+  if (!isIdValid) {
+    diagnostics.log('terminal_resume_rejected', { reason: 'bad_session_id', tool: source.tool, sessionId: typeof sessionId === 'string' ? sessionId : null, pid: request.body.pid, cwd });
+    response.status(400).json({ error: source.tool === 'agy' ? 'The conversation id is not valid.' : 'The session id is not a UUID.' });
     return;
   }
 
@@ -1279,8 +1289,10 @@ app.post('/api/terminals/resume', async (request, response) => {
     return;
   }
 
-  const terminal = await terminals.launch(claudeSource.resumeCommand(request.body.sessionId), request.body.cwd, claudeSource.tool, hostedChats.launchOptions());
-  await hostedChats.track(terminal, { sessionId: request.body.sessionId });
+  const command = source.resumeCommand(sessionId);
+  const terminal = await terminals.launch(command, request.body.cwd, source.tool, hostedChats.launchOptions());
+  diagnostics.log('terminal_resume_launched', { tool: source.tool, toolSource: requestedTool === undefined ? 'default_claude' : 'request', sessionId, previousPid: request.body.pid, pid: terminal.pid, cwd, argv: [command.file, ...command.args] });
+  await hostedChats.track(terminal, { sessionId });
   response.json({ pid: terminal.pid });
 });
 
@@ -1424,18 +1436,18 @@ app.post('/api/hosted-chats/:sessionId/resume', async (request, response) => {
     return;
   }
 
-  const isLive = (await listSessionsShared()).some(session => session.sessionId === sessionId);
+  const isLive = await hostedChats.isEntrySessionLive(entry);
   if (entry.state !== 'lost' || isLive) {
     response.status(409).json({ error: 'The chat is not lost, so there is nothing to resume.' });
     return;
   }
 
-  if (!existsSync(entry.cwd) || !statSync(entry.cwd).isDirectory()) {
+  if (!(await isDirectoryPath(entry.cwd))) {
     response.status(400).json({ error: notDirectoryError });
     return;
   }
 
-  if ((await findTranscriptPath(sessionId)) === undefined) {
+  if (!(await hostedChats.hasEntryTranscript(entry))) {
     response.status(409).json({ error: `No transcript was found for session ${sessionId}, so it cannot be resumed. Dismiss the row.` });
     return;
   }
@@ -1514,7 +1526,16 @@ function sendTranscript(response: express.Response, routeKind: TranscriptRouteKi
 }
 
 app.get('/api/sessions/:sessionId/transcript', async (request, response) => {
-  sendTranscript(response, 'session', request.query.since, await claudeSource.readTranscript(request.params.sessionId));
+  const sessionId = request.params.sessionId;
+  const isAgy = isAgyConversation(sessionId);
+  const source = isAgy ? agySource : claudeSource;
+  logOnce(`transcript-source:${sessionId}:${source.tool}`, 'transcript_source_chosen', {
+    sessionId,
+    tool: source.tool,
+    terminalPid: findAgyTerminalPid(sessionId) ?? null,
+    reason: isAgy ? 'current or earlier conversation of a live agy terminal' : 'not an agy conversation, so claude',
+  });
+  sendTranscript(response, 'session', request.query.since, await source.readTranscript(sessionId));
 });
 
 app.get('/api/sessions/:sessionId/agents/:agentId/transcript', async (request, response) => {
@@ -1624,8 +1645,7 @@ process.on('exit', exitCode => {
 diagnostics.start(port, config.configPath);
 diagnostics.log('web_mode', { webMode, isFromEnvironment: process.env.AIHUB_WEB !== undefined });
 const webClientReady = registerWebClient(app, { mode: webMode, webRoot: join(import.meta.dirname, '..', 'web'), distFolder: join(repoFolder, 'dist', 'web'), port, httpServer, repoFolder });
-void lookUpAgyExecutable('startup');
-await Promise.all([hostedChats.loadChats(), resolveClaudeExecutable('startup')]);
+await Promise.all([hostedChats.loadChats(), resolveClaudeExecutable('startup'), lookUpAgyExecutable('startup')]);
 if (hubStoreHolder.store !== undefined && hubRefresh !== undefined) {
   startHubScheduler({ port, store: hubStoreHolder.store, hubRefresh, readSettings: readHubSettingsNow, readClientLastSeenAt });
 }

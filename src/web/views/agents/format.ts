@@ -1,5 +1,6 @@
+import type { AgyQuota } from '../../../server/agyQuota.ts';
 import { createElement } from '../../shared/dom.ts';
-import type { AgentSummary, HostedChatRow, SessionSummary, SessionView, StoryState, StoryStatus, TokenTotals, TranscriptView } from '../../shared/types.ts';
+import type { AgentSummary, HostedChatRow, SessionCostEntry, SessionSummary, SessionView, StoryState, StoryStatus, TokenTotals, TranscriptView } from '../../shared/types.ts';
 import { type FoldGroup, foldTranscriptEntries, readToolName } from './fold.ts';
 import { listPanelRequests } from './rowState.ts';
 import { agentsState, placeholderClass } from './state.ts';
@@ -196,4 +197,71 @@ export function describeUsage(tokens: TokenTotals | undefined, costUsd: number |
 
   const tokenText = `${tokens.input} in, ${tokens.output} out, ${tokens.cacheWrite5m + tokens.cacheWrite1h} cache write, ${tokens.cacheRead} cache read`;
   return costUsd === undefined ? `tokens: ${tokenText} (cost: unpriced)` : `tokens: ${tokenText}, $${costUsd.toFixed(2)}`;
+}
+
+export function describeChatCost(entry: SessionCostEntry | undefined): string | undefined {
+  if (entry === undefined || 'missing' in entry) {
+    return undefined;
+  }
+
+  if (entry.costUsd === null) {
+    return entry.outputTokens > 0 ? 'unpriced' : undefined;
+  }
+
+  return `$${entry.costUsd.toFixed(2)}`;
+}
+
+const weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const dateShownFromDays = 6;
+const dayMilliseconds = 24 * 3600 * 1000;
+
+function formatHourMinute(time: Date): string {
+  return `${String(time.getHours()).padStart(2, '0')}:${String(time.getMinutes()).padStart(2, '0')}`;
+}
+
+function countCalendarDays(from: Date, to: Date): number {
+  const fromDay = new Date(from.getFullYear(), from.getMonth(), from.getDate()).getTime();
+  const toDay = new Date(to.getFullYear(), to.getMonth(), to.getDate()).getTime();
+  return Math.round((toDay - fromDay) / dayMilliseconds);
+}
+
+export function describeAgyQuota(quota: AgyQuota | undefined, now: Date): string | undefined {
+  if (quota === undefined || quota.state === 'ok') {
+    return undefined;
+  }
+
+  if (quota.resetsAt === null) {
+    return 'out of quota';
+  }
+
+  const resetsAt = new Date(quota.resetsAt);
+  if (resetsAt.getTime() <= now.getTime()) {
+    return undefined;
+  }
+
+  const dayCount = countCalendarDays(now, resetsAt);
+  if (dayCount === 0) {
+    return `out of quota until ${formatHourMinute(resetsAt)}`;
+  }
+
+  if (dayCount >= dateShownFromDays) {
+    return `out of quota until ${weekdayNames[resetsAt.getDay()]} ${resetsAt.getDate()} ${monthNames[resetsAt.getMonth()]} ${formatHourMinute(resetsAt)}`;
+  }
+
+  return `out of quota until ${weekdayNames[resetsAt.getDay()]} ${formatHourMinute(resetsAt)}`;
+}
+
+export function describeToolOption(tool: string, quota: AgyQuota | undefined, now: Date): string {
+  const quotaText = tool === 'agy' ? describeAgyQuota(quota, now) : undefined;
+  return quotaText === undefined ? tool : `${tool}, ${quotaText}`;
+}
+
+export function describeAgyQuotaTitle(quota: AgyQuota | undefined, now: Date): string | undefined {
+  if (quota === undefined || quota.state === 'ok' || describeAgyQuota(quota, now) === undefined) {
+    return undefined;
+  }
+
+  const resetText = quota.resetsAt === null ? 'reset time unknown' : `resets ${new Date(quota.resetsAt).toLocaleString()}`;
+  return `agy is out of quota, ${resetText}; source: ${quota.source}; seen ${new Date(quota.observedAt).toLocaleString()}`;
 }

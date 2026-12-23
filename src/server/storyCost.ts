@@ -7,7 +7,7 @@ import * as diagnostics from './diagnostics.ts';
 import { dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from './idleCaches.ts';
 import { agentResumeSlackMilliseconds, logEvidence } from './runLog.ts';
 import type { RunEvent } from './runLog.ts';
-import { findTranscriptPath } from './sources/claudeSource.ts';
+import { findSessionTranscript } from './sessionTranscript.ts';
 
 const lastShapeKeyByStoryFolder = new Map<string, { shapeKey: string; lastUsedAt: number }>();
 
@@ -96,17 +96,20 @@ export async function readStoryCost(story: { id: string; folder: string }, runEv
   const parts: StoryCostPart[] = [];
   const missingSessionIds: string[] = [];
   const unpricedModels = new Set<string>();
+  const sessionTools: Record<string, string> = {};
 
   for (const sessionId of sessionIds) {
-    const transcriptPath = await findTranscriptPath(sessionId);
-    if (transcriptPath === undefined) {
+    const transcript = await findSessionTranscript(sessionId);
+    if (transcript === undefined) {
       missingSessionIds.push(sessionId);
       continue;
     }
 
-    const cost = await readCost(transcriptPath, 'claude', prices);
+    const cost = await readCost(transcript.transcriptPath, transcript.format, prices);
     cost.unpricedModels.forEach(model => unpricedModels.add(model));
-    const label = sessionId === currentSessionId ? `session ${sessionId.slice(0, 8)} (current)` : `session ${sessionId.slice(0, 8)}`;
+    sessionTools[sessionId] = transcript.tool;
+    const toolLabel = transcript.tool === 'agy' ? ' (agy)' : '';
+    const label = sessionId === currentSessionId ? `session ${sessionId.slice(0, 8)}${toolLabel} (current)` : `session ${sessionId.slice(0, 8)}${toolLabel}`;
     parts.push({ kind: 'session', id: sessionId, label, tokens: cost.tokens, costUsd: cost.costUsd });
   }
 
@@ -144,6 +147,7 @@ export async function readStoryCost(story: { id: string; folder: string }, runEv
     const costDetails = {
       sessionIds,
       missingSessionIds,
+      sessionTools,
       sessionPartCount: parts.filter(part => part.kind === 'session').length,
       agentPartCount: parts.filter(part => part.kind === 'agent').length,
       costUsd,

@@ -7,6 +7,7 @@ import type { AgentSummary, HostedChatRow, RunDetail, SessionsResponse, StorySta
 import { processPendingResumes } from './actions.ts';
 import { createHeadlessGroupElement, renderAgents } from './cards.ts';
 import { renderCardCentre, renderCentre, renderStoryStrip } from './centre.ts';
+import { scheduleAgyQuota, scheduleChatCosts } from './chatExtras.ts';
 import { agentsElement, centreElement } from './elements.ts';
 import { headlessCardId } from './format.ts';
 import { renderLostChats } from './lostChats.ts';
@@ -141,6 +142,8 @@ export async function refresh(): Promise<void> {
   const commsList = await Promise.all(commsStoryIds.map(storyId => fetchComms(storyId)));
   agentsState.commsByStory = new Map(commsStoryIds.flatMap((storyId, storyIndex) => (commsList[storyIndex] === undefined ? [] : [[storyId, commsList[storyIndex]!] as const])));
 
+  scheduleChatCosts(visibleSessions);
+  scheduleAgyQuota(visibleSessions);
   renderTabs(visibleSessions);
 
   const selectedSession = visibleSessions.find(session => session.pid === agentsState.selectedPid);

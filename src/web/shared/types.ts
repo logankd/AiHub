@@ -239,3 +239,12 @@ export interface View {
   hide(): void;
   listKeys?: ListKeys;
 }
+
+export type SessionCostEntry =
+  | { missing: true }
+  | { tool: 'claude' | 'agy'; costUsd: number | null; isEstimated: boolean; unpricedModels: string[]; outputTokens: number };
+
+export interface SessionCostsResponse {
+  costs: Record<string, SessionCostEntry>;
+  generatedAt: string;
+}

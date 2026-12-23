@@ -2,6 +2,7 @@ import { showConfirm } from '../../shared/dialog.ts';
 import { createElement } from '../../shared/dom.ts';
 import { readStringSet, writeStringSet } from '../../shared/storage.ts';
 import type { SessionView } from '../../shared/types.ts';
+import { readAgyQuotaText, readAgyQuotaTitle, readChatCostText, readChatCostTitle } from './chatExtras.ts';
 import { tabsElement } from './elements.ts';
 import { describeChatStatus } from './format.ts';
 import { startNewChat } from './newChat.ts';
@@ -26,12 +27,17 @@ export function renderTabs(visibleSessions: SessionView[]): void {
 
     return agentsState.pendingResumes.has(session.pid) ? `${label}${waitingSuffix}` : label;
   });
+  const costTexts = visibleSessions.map(session => readChatCostText(session.sessionId));
+  const quotaNow = new Date();
+  const quotaTexts = visibleSessions.map(session => (session.tool === 'agy' ? readAgyQuotaText(quotaNow) : undefined));
   const signature = JSON.stringify([
     agentsState.selectedPid,
     tabLabels,
     visibleSessions.map(session => [session.pid, session.cwd, session.status, session.isHosted]),
     attentionFlags,
     badges,
+    costTexts,
+    quotaTexts,
   ]);
   if (signature === agentsState.tabsSignature) {
     return;
@@ -86,6 +92,20 @@ export function renderTabs(visibleSessions: SessionView[]): void {
       createElement('span', `dot is-${session.status}`),
       createElement('span', 'tab-label', tabLabels[sessionIndex]),
     );
+    const costText = costTexts[sessionIndex];
+    if (costText !== undefined) {
+      const costElement = createElement('span', 'tab-cost', costText);
+      costElement.title = readChatCostTitle(session.sessionId) ?? '';
+      tabButton.append(costElement);
+    }
+
+    const quotaText = quotaTexts[sessionIndex];
+    if (quotaText !== undefined) {
+      const quotaElement = createElement('span', 'tab-quota', quotaText);
+      quotaElement.title = readAgyQuotaTitle(quotaNow) ?? '';
+      tabButton.append(quotaElement);
+    }
+
     const badge = badges[sessionIndex];
     if (badge !== undefined) {
       tabButton.append(createElement('span', `tab-badge is-${badge}`, badge));

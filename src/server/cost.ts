@@ -3,6 +3,7 @@ import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
 import type { ModelPrice } from './config.ts';
 import * as diagnostics from './diagnostics.ts';
 
@@ -45,11 +46,15 @@ interface TranscriptCostState {
   // Counted since this state was created (not saved): keys skipped as repeats, and keys dropped off the window.
   repeatedKeyCount: number;
   forgottenKeyCount: number;
+  lastAgyModel: string | undefined;
+  isSaving: boolean;
+  loading: Promise<void> | undefined;
 }
 
 const chunkBytes = 1024 * 1024;
 const newlineByte = 10;
 const tokensPerMillion = 1_000_000;
+const unknownCheckpointModel = 'agy checkpoint (model unknown)';
 // A state is dropped when nobody has asked for its cost for this long; the next read resumes from the cost cache.
 const stateIdleMilliseconds = 60 * 60 * 1000;
 const states = new Map<string, TranscriptCostState>();
@@ -73,6 +78,147 @@ const cachePath = join(cacheFolder, 'cost-cache.sqlite');
 const cacheBusyTimeoutMilliseconds = 2000;
 let cacheReady: Promise<DatabaseSync | undefined> | undefined;
 let openedCache: DatabaseSync | undefined;
+const upsertCostRowSql = `INSERT INTO transcript_cost (transcript_path, format, read_offset, carried, splitless_cache_line_count, tokens_by_model, seen_keys, saved_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (transcript_path) DO UPDATE SET format = excluded.format, read_offset = excluded.read_offset, carried = excluded.carried,
+        splitless_cache_line_count = excluded.splitless_cache_line_count, tokens_by_model = excluded.tokens_by_model,
+        seen_keys = excluded.seen_keys, saved_at = excluded.saved_at`;
+const selectCostRowSql = 'SELECT format, read_offset, carried, splitless_cache_line_count, tokens_by_model, seen_keys, saved_at FROM transcript_cost WHERE transcript_path = ?';
+
+const cacheWriterSource = `
+const { parentPort, workerData } = require('node:worker_threads');
+const { statSync } = require('node:fs');
+const { DatabaseSync } = require('node:sqlite');
+let database;
+let openProblem;
+try {
+  database = new DatabaseSync(workerData.cachePath, { timeout: workerData.busyTimeoutMilliseconds });
+} catch (error) {
+  openProblem = String(error);
+}
+
+let upsertStatement;
+let selectStatement;
+function readWriteAheadLogBytes() {
+  try {
+    return statSync(workerData.cachePath + '-wal').size;
+  } catch {
+    return undefined;
+  }
+}
+
+parentPort.on('message', message => {
+  const startedAt = performance.now();
+  const elapsed = () => Math.round(performance.now() - startedAt);
+  try {
+    if (database === undefined) {
+      throw new Error('the writer connection did not open: ' + openProblem);
+    }
+
+    if (message.kind === 'save') {
+      upsertStatement ??= database.prepare(workerData.upsertSql);
+      const row = message.row;
+      upsertStatement.run(row.transcriptPath, row.format, row.offset, row.carried, row.splitlessCacheLineCount, row.tokensByModel, row.seenKeys, row.savedAt);
+      parentPort.postMessage({ id: message.id, isOk: true, milliseconds: elapsed() });
+    } else if (message.kind === 'load') {
+      selectStatement ??= database.prepare(workerData.selectSql);
+      const row = selectStatement.get(message.transcriptPath);
+      parentPort.postMessage({ id: message.id, isOk: true, milliseconds: elapsed(), row: row === undefined ? undefined : { ...row } });
+    } else if (message.kind === 'checkpoint') {
+      const walBytesBefore = readWriteAheadLogBytes();
+      const result = database.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
+      parentPort.postMessage({ id: message.id, isOk: true, milliseconds: elapsed(), walBytesBefore, walBytesAfter: readWriteAheadLogBytes(), busy: result.busy, log: result.log, checkpointed: result.checkpointed });
+    } else {
+      throw new Error('unknown request kind ' + message.kind);
+    }
+  } catch (error) {
+    parentPort.postMessage({ id: message.id, isOk: false, milliseconds: elapsed(), reason: String(error) });
+  }
+});
+`;
+
+interface CachedRowToSave {
+  transcriptPath: string;
+  format: TranscriptFormat;
+  offset: number;
+  carried: Buffer;
+  splitlessCacheLineCount: number;
+  tokensByModel: string;
+  seenKeys: string;
+  savedAt: string;
+}
+
+interface WriterReply {
+  id: number;
+  isOk: boolean;
+  milliseconds: number;
+  reason?: string;
+  row?: CachedCostRow;
+  walBytesBefore?: number;
+  walBytesAfter?: number;
+  busy?: number;
+  log?: number;
+  checkpointed?: number;
+}
+
+let cacheWriter: Worker | undefined;
+let nextWriterRequestId = 1;
+const pendingWriterRequests = new Map<number, { kind: string; postedAt: number; resolve: (reply: WriterReply) => void }>();
+
+function startCacheWriter(): void {
+  try {
+    const worker = new Worker(cacheWriterSource, {
+      eval: true,
+      workerData: { cachePath, busyTimeoutMilliseconds: cacheBusyTimeoutMilliseconds, upsertSql: upsertCostRowSql, selectSql: selectCostRowSql },
+    });
+    worker.on('message', (reply: WriterReply) => {
+      const pending = pendingWriterRequests.get(reply.id);
+      pendingWriterRequests.delete(reply.id);
+      if (pendingWriterRequests.size === 0) {
+        worker.unref();
+      }
+
+      pending?.resolve(reply);
+    });
+    worker.on('error', error => stopCacheWriter('error', String(error)));
+    worker.on('exit', exitCode => stopCacheWriter('exit', `exit code ${exitCode}`));
+    worker.unref();
+    cacheWriter = worker;
+    diagnostics.log('cost_cache_writer_started', { cachePath, threadId: worker.threadId, meaning: 'cost cache saves, loads and checkpoints now run on a worker thread, so a held disk write no longer freezes the server' });
+  } catch (error) {
+    diagnostics.warn('cost_cache_writer_failed', { step: 'start', cachePath, reason: String(error), action: 'saves, loads and checkpoints run on the main thread, as before; a held disk write can freeze the server again' });
+  }
+}
+
+function stopCacheWriter(step: string, reason: string): void {
+  if (cacheWriter === undefined) {
+    return;
+  }
+
+  cacheWriter = undefined;
+  const pendingKinds = [...pendingWriterRequests.values()].map(pending => pending.kind);
+  for (const [id, pending] of pendingWriterRequests) {
+    pending.resolve({ id, isOk: false, milliseconds: Math.round(performance.now() - pending.postedAt), reason: `the writer stopped (${step}: ${reason}) before answering` });
+  }
+
+  pendingWriterRequests.clear();
+  diagnostics.warn('cost_cache_writer_failed', { step, cachePath, reason, pendingCount: pendingKinds.length, pendingKinds, action: 'later saves, loads and checkpoints run on the main thread, as before; unconfirmed saves stay dirty and are saved again' });
+}
+
+function requestCacheWriter(kind: string, payload: object): Promise<WriterReply> | undefined {
+  const worker = cacheWriter;
+  if (worker === undefined) {
+    return undefined;
+  }
+
+  const id = nextWriterRequestId;
+  nextWriterRequestId += 1;
+  return new Promise(resolve => {
+    pendingWriterRequests.set(id, { kind, postedAt: performance.now(), resolve });
+    worker.ref();
+    worker.postMessage({ ...payload, kind, id });
+  });
+}
 
 async function openCache(openReason: string): Promise<DatabaseSync | undefined> {
   const startedAt = performance.now();
@@ -94,6 +240,7 @@ async function openCache(openReason: string): Promise<DatabaseSync | undefined> 
     const rowCount = (database.prepare('SELECT COUNT(*) AS rowCount FROM transcript_cost').get() as { rowCount: number }).rowCount;
     diagnostics.log('cost_cache_opened', { cachePath, rowCount, openReason, milliseconds: Math.round(performance.now() - startedAt) });
     openedCache = database;
+    startCacheWriter();
     // Prepended so it runs before other exit listeners (main.ts stops diagnostics on exit). The save is synchronous,
     // so it completes inside the exit handler.
     process.prependListener('exit', exitCode => saveDirtyStates(database, `process exit ${exitCode}`));
@@ -126,11 +273,36 @@ export async function checkpointCostCache(trigger: string): Promise<void> {
   }
 
   const startedAt = performance.now();
+  const writerReply = requestCacheWriter('checkpoint', {});
+  if (writerReply !== undefined) {
+    const reply = await writerReply;
+    if (!reply.isOk) {
+      diagnostics.warn('cost_cache_failed', { step: 'checkpoint', thread: 'writer', trigger, cachePath, reason: reply.reason, milliseconds: Math.round(performance.now() - startedAt), action: 'the log keeps its size until the next checkpoint; costs are unaffected' });
+      return;
+    }
+
+    diagnostics.log('cost_cache_checkpointed', {
+      trigger,
+      thread: 'writer',
+      cachePath,
+      walBytesBefore: reply.walBytesBefore,
+      walBytesAfter: reply.walBytesAfter,
+      isBusy: reply.busy !== 0,
+      walFrameCount: reply.log,
+      checkpointedFrameCount: reply.checkpointed,
+      writerMilliseconds: reply.milliseconds,
+      milliseconds: Math.round(performance.now() - startedAt),
+      meaning: reply.busy !== 0 ? 'another connection held the log, so the checkpoint was partial; the next one tries again' : 'the log was copied into the database and truncated',
+    });
+    return;
+  }
+
   const walBytesBefore = readWriteAheadLogBytes();
   try {
     const result = database.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number; log: number; checkpointed: number };
     diagnostics.log('cost_cache_checkpointed', {
       trigger,
+      thread: 'main',
       cachePath,
       walBytesBefore,
       walBytesAfter: readWriteAheadLogBytes(),
@@ -161,13 +333,25 @@ interface CachedCostRow {
   saved_at: string;
 }
 
-function loadCachedState(database: DatabaseSync | undefined, transcriptPath: string, state: TranscriptCostState): void {
+async function loadCachedState(database: DatabaseSync | undefined, transcriptPath: string, state: TranscriptCostState): Promise<void> {
   if (database === undefined) {
     return;
   }
 
   try {
-    const row = database.prepare('SELECT format, read_offset, carried, splitless_cache_line_count, tokens_by_model, seen_keys, saved_at FROM transcript_cost WHERE transcript_path = ?').get(transcriptPath) as CachedCostRow | undefined;
+    let row: CachedCostRow | undefined;
+    const writerReply = requestCacheWriter('load', { transcriptPath });
+    if (writerReply === undefined) {
+      row = database.prepare(selectCostRowSql).get(transcriptPath) as CachedCostRow | undefined;
+    } else {
+      const reply = await writerReply;
+      if (!reply.isOk) {
+        throw new Error(`writer load failed after ${reply.milliseconds} ms: ${reply.reason}`);
+      }
+
+      row = reply.row;
+    }
+
     if (row === undefined) {
       diagnostics.detail('cost_cache_missed', { transcriptPath, format: state.format, action: 'parsing from offset 0' });
       return;
@@ -223,6 +407,11 @@ function saveDirtyStates(database: DatabaseSync | undefined, trigger: string): v
     return;
   }
 
+  if (trigger === 'dirty timer' && cacheWriter !== undefined) {
+    postDirtySaves(dirtyPaths, trigger);
+    return;
+  }
+
   const startedAt = performance.now();
   let savedCount = 0;
   for (const transcriptPath of dirtyPaths) {
@@ -239,6 +428,68 @@ function saveDirtyStates(database: DatabaseSync | undefined, trigger: string): v
   }
 }
 
+function postDirtySaves(dirtyPaths: string[], trigger: string): void {
+  let postedCount = 0;
+  let alreadySavingCount = 0;
+  for (const transcriptPath of dirtyPaths) {
+    const state = states.get(transcriptPath)!;
+    if (state.isSaving) {
+      alreadySavingCount += 1;
+      continue;
+    }
+
+    if (postCachedStateSave(transcriptPath, state, trigger)) {
+      postedCount += 1;
+    }
+  }
+
+  diagnostics.detail('cost_cache_dirty_saves_posted', { trigger, dirtyCount: dirtyPaths.length, postedCount, alreadySavingCount, stateCount: states.size, totalSaveCount, coalescedAdvanceCount, dirtySaveDelayMilliseconds, meaning: 'the saves were handed to the writer thread, and each answer logs cost_cache_saved or cost_cache_failed; alreadySavingCount transcripts still have an unanswered save and are saved again after it' });
+}
+
+function toRowToSave(transcriptPath: string, state: TranscriptCostState): CachedRowToSave {
+  return {
+    transcriptPath,
+    format: state.format,
+    offset: state.offset,
+    carried: state.carried,
+    splitlessCacheLineCount: state.splitlessCacheLineCount,
+    tokensByModel: JSON.stringify(Object.fromEntries(state.tokensByModel)),
+    seenKeys: JSON.stringify([...state.seenKeys]),
+    savedAt: new Date().toISOString(),
+  };
+}
+
+function postCachedStateSave(transcriptPath: string, state: TranscriptCostState, trigger: string): boolean {
+  const row = toRowToSave(transcriptPath, state);
+  const writerReply = requestCacheWriter('save', { row });
+  if (writerReply === undefined) {
+    return false;
+  }
+
+  state.isSaving = true;
+  const postedAt = performance.now();
+  void writerReply.then(reply => {
+    state.isSaving = false;
+    const isUnchangedSincePost = state.format === row.format && state.offset === row.offset;
+    const isStillTracked = states.get(transcriptPath) === state;
+    const roundTripMilliseconds = Math.round(performance.now() - postedAt);
+    if (!reply.isOk) {
+      diagnostics.warn('cost_cache_failed', { step: 'save', thread: 'writer', trigger, transcriptPath, cachePath, offset: row.offset, reason: reply.reason, writerMilliseconds: reply.milliseconds, roundTripMilliseconds, isStillTracked, action: isStillTracked ? 'this read is kept in memory and stays unsaved; the next save tries again' : 'the state was already evicted, so this save is lost; the next read resumes from the older cached row' });
+      return;
+    }
+
+    totalSaveCount += 1;
+    if (isUnchangedSincePost) {
+      state.isDirty = false;
+    } else if (isStillTracked) {
+      scheduleDirtySave();
+    }
+
+    diagnostics.detail('cost_cache_saved', { transcriptPath, trigger, thread: 'writer', format: row.format, offset: row.offset, seenKeysCharacters: row.seenKeys.length, totalSaveCount, writerMilliseconds: reply.milliseconds, roundTripMilliseconds, isUnchangedSincePost, isStillTracked, meaning: isUnchangedSincePost ? 'saved and clean' : 'saved, but the transcript moved while the save was out, so it stays dirty for the next save' });
+  });
+  return true;
+}
+
 function saveCachedState(database: DatabaseSync | undefined, transcriptPath: string, state: TranscriptCostState, trigger: string): boolean {
   if (database === undefined) {
     return false;
@@ -246,20 +497,15 @@ function saveCachedState(database: DatabaseSync | undefined, transcriptPath: str
 
   const startedAt = performance.now();
   try {
-    const tokensByModel = JSON.stringify(Object.fromEntries(state.tokensByModel));
-    const seenKeys = JSON.stringify([...state.seenKeys]);
-    database.prepare(`INSERT INTO transcript_cost (transcript_path, format, read_offset, carried, splitless_cache_line_count, tokens_by_model, seen_keys, saved_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (transcript_path) DO UPDATE SET format = excluded.format, read_offset = excluded.read_offset, carried = excluded.carried,
-        splitless_cache_line_count = excluded.splitless_cache_line_count, tokens_by_model = excluded.tokens_by_model,
-        seen_keys = excluded.seen_keys, saved_at = excluded.saved_at`)
-      .run(transcriptPath, state.format, state.offset, state.carried, state.splitlessCacheLineCount, tokensByModel, seenKeys, new Date().toISOString());
+    const row = toRowToSave(transcriptPath, state);
+    database.prepare(upsertCostRowSql)
+      .run(row.transcriptPath, row.format, row.offset, row.carried, row.splitlessCacheLineCount, row.tokensByModel, row.seenKeys, row.savedAt);
     state.isDirty = false;
     totalSaveCount += 1;
-    diagnostics.detail('cost_cache_saved', { transcriptPath, trigger, format: state.format, offset: state.offset, seenKeyCount: state.seenKeys.size, seenKeysCharacters: seenKeys.length, totalSaveCount, milliseconds: Math.round(performance.now() - startedAt) });
+    diagnostics.detail('cost_cache_saved', { transcriptPath, trigger, thread: 'main', format: state.format, offset: state.offset, seenKeyCount: state.seenKeys.size, seenKeysCharacters: row.seenKeys.length, totalSaveCount, milliseconds: Math.round(performance.now() - startedAt) });
     return true;
   } catch (error) {
-    diagnostics.warn('cost_cache_failed', { step: 'save', trigger, transcriptPath, cachePath, offset: state.offset, reason: String(error), action: 'this read is kept in memory and stays unsaved; the next save tries again' });
+    diagnostics.warn('cost_cache_failed', { step: 'save', thread: 'main', trigger, transcriptPath, cachePath, offset: state.offset, reason: String(error), action: 'this read is kept in memory and stays unsaved; the next save tries again' });
     return false;
   }
 }
@@ -270,6 +516,7 @@ function resetState(state: TranscriptCostState): void {
   state.seenKeys = new Set();
   state.tokensByModel = new Map();
   state.splitlessCacheLineCount = 0;
+  state.lastAgyModel = undefined;
 }
 
 function evictIdleStates(database: DatabaseSync | undefined, nowMilliseconds: number): void {
@@ -278,7 +525,7 @@ function evictIdleStates(database: DatabaseSync | undefined, nowMilliseconds: nu
   for (const [transcriptPath, state] of states) {
     const idleMilliseconds = nowMilliseconds - state.lastReadMilliseconds;
     if (state.inflight === undefined && idleMilliseconds > stateIdleMilliseconds) {
-      if (state.isDirty && saveCachedState(database, transcriptPath, state, 'eviction')) {
+      if (state.isDirty && (postCachedStateSave(transcriptPath, state, 'eviction') || saveCachedState(database, transcriptPath, state, 'eviction'))) {
         savedOnEvictionPaths.push(transcriptPath);
       }
 
@@ -324,7 +571,7 @@ function rememberKey(state: TranscriptCostState, key: string): void {
   }
 }
 
-function addLine(state: TranscriptCostState, line: string): boolean {
+function addLine(state: TranscriptCostState, line: string, transcriptPath: string): boolean {
   let key: string;
   let model: string;
   let tokens: TokenTotals;
@@ -357,18 +604,38 @@ function addLine(state: TranscriptCostState, line: string): boolean {
       state.splitlessCacheLineCount += 1;
     }
   } else {
-    if (!line.includes('"PLANNER_RESPONSE"')) {
+    if (!line.includes('"PLANNER_RESPONSE"') && !line.includes('"CHECKPOINT"')) {
       return false;
     }
 
     const parsed = JSON.parse(line);
-    if (parsed.type !== 'PLANNER_RESPONSE') {
+    if (parsed.type !== 'PLANNER_RESPONSE' && parsed.type !== 'CHECKPOINT') {
       return false;
     }
 
     key = `step-${parsed.step_index}`;
-    model = parsed.model;
     tokens = { input: parsed.input_tokens, output: parsed.output_tokens, cacheWrite5m: 0, cacheWrite1h: 0, cacheRead: parsed.cache_read_tokens };
+    if (parsed.type === 'PLANNER_RESPONSE') {
+      model = parsed.model;
+      state.lastAgyModel = model;
+    } else {
+      const cachedModels = [...state.tokensByModel.keys()].filter(cachedModel => cachedModel !== unknownCheckpointModel);
+      let modelSource: string;
+      if (state.lastAgyModel !== undefined) {
+        model = state.lastAgyModel;
+        modelSource = 'last planner response';
+      } else if (cachedModels.length === 1) {
+        model = cachedModels[0];
+        modelSource = 'only model in cache';
+      } else {
+        model = unknownCheckpointModel;
+        modelSource = 'unknown';
+      }
+
+      if (!state.seenKeys.has(key)) {
+        diagnostics.detail('cost_agy_checkpoint_counted', { transcriptPath, stepIndex: parsed.step_index, model, modelSource, tokens, meaning: 'a compaction checkpoint carries billed token counts but no model, so it is priced under the model named by modelSource' });
+      }
+    }
   }
 
   const missingTokenFields = Object.entries(tokens).filter(([, value]) => typeof value !== 'number' || Number.isNaN(value)).map(([name]) => name);
@@ -422,7 +689,7 @@ async function advance(transcriptPath: string, state: TranscriptCostState): Prom
       if (lastNewline >= 0) {
         for (const [lineIndex, line] of buffer.toString('utf8', 0, lastNewline).split('\n').entries()) {
           try {
-            if (line !== '' && addLine(state, line)) {
+            if (line !== '' && addLine(state, line, transcriptPath)) {
               parsedLineCount += 1;
             }
           } catch (error) {
@@ -476,12 +743,13 @@ export async function readCost(transcriptPath: string, format: TranscriptFormat,
   evictIdleStates(database, nowMilliseconds);
   let state = states.get(transcriptPath);
   if (state === undefined) {
-    state = { format, offset: 0, carried: Buffer.alloc(0), seenKeys: new Set(), tokensByModel: new Map(), inflight: undefined, splitlessCacheLineCount: 0, lastReadMilliseconds: nowMilliseconds, isDirty: false, repeatedKeyCount: 0, forgottenKeyCount: 0 };
-    loadCachedState(database, transcriptPath, state);
+    state = { format, offset: 0, carried: Buffer.alloc(0), seenKeys: new Set(), tokensByModel: new Map(), inflight: undefined, splitlessCacheLineCount: 0, lastReadMilliseconds: nowMilliseconds, isDirty: false, repeatedKeyCount: 0, forgottenKeyCount: 0, lastAgyModel: undefined, isSaving: false, loading: undefined };
     states.set(transcriptPath, state);
+    state.loading = loadCachedState(database, transcriptPath, state);
   }
 
   state.lastReadMilliseconds = nowMilliseconds;
+  await state.loading;
 
   const costState = state;
   costState.inflight ??= advance(transcriptPath, costState).finally(() => {
