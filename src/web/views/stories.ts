@@ -232,7 +232,7 @@ function renderStoriesList(): void {
       rowElement.append(createElement('span', 'story-status', describeChatStatus(undefined, story, lostChat, lostChats)!.text), ...createLostChatButtons(lostChat));
     }
 
-    const timelineButton = createElement('button', 'story-timeline-toggle', story.id === timelineStoryId ? 'hide timeline' : 'timeline');
+    const timelineButton = createElement('button', 'story-timeline-toggle pill-button', story.id === timelineStoryId ? 'hide timeline' : 'timeline');
     timelineButton.addEventListener('click', () => void toggleTimeline(story.id));
     rowElement.append(timelineButton);
     storiesListElement.append(rowElement);

@@ -1,6 +1,6 @@
 import { showStatusToast } from '../../notifications.ts';
 import { createElement } from '../../shared/dom.ts';
-import type { RunDetail, SessionView, TranscriptView } from '../../shared/types.ts';
+import type { RunDetail, SessionView, StoryStatus, TranscriptView } from '../../shared/types.ts';
 import { openTerminal } from '../../terminal.ts';
 import { resumeInAiHub } from './actions.ts';
 import { centreElement, storyStripElement } from './elements.ts';
@@ -91,7 +91,7 @@ export function renderCentre(session: SessionView, transcript: TranscriptView): 
     if (isTerminal) {
       const terminalElement = createElement('div', 'terminal-host');
       centreElement.append(terminalElement);
-      agentsState.disposeTerminal = openTerminal(terminalElement, session.pid, session.tool === 'claude');
+      agentsState.disposeTerminal = openTerminal(terminalElement, session.pid, session.tool);
       return;
     }
 
@@ -135,7 +135,7 @@ export function renderCardCentre(cardId: string, stateText: string, terminalPid:
   if (terminalPid !== undefined) {
     const terminalElement = createElement('div', 'terminal-host');
     centreElement.append(terminalElement);
-    agentsState.disposeTerminal = openTerminal(terminalElement, terminalPid, false);
+    agentsState.disposeTerminal = openTerminal(terminalElement, terminalPid, undefined);
     return;
   }
 
@@ -148,19 +148,24 @@ export function renderCardCentre(cardId: string, stateText: string, terminalPid:
 export function renderStoryStrip(session: SessionView | undefined): void {
   const story = session === undefined ? undefined : agentsState.stories.find(candidate => candidate.session === session.sessionId);
   const chat = session === undefined ? undefined : agentsState.hostedChatRows.find(candidate => candidate.sessionId === session.sessionId);
-  const status = session === undefined || story === undefined ? undefined : describeChatStatus(session, story, chat, agentsState.lostChats);
+  const status = session === undefined ? undefined : describeChatStatus(session, story, chat, agentsState.lostChats);
   const linkCount = story === undefined ? 0 : agentsState.linkCounts.get(story.id) ?? 0;
   const costUsd = story === undefined ? undefined : getStoryCostUsd(story.id);
-  const signature = JSON.stringify([story, status, linkCount, costUsd]);
+  const signature = JSON.stringify([session?.sessionId, session?.name, session?.status, session?.peerName, story, status, linkCount, costUsd]);
   if (signature === agentsState.storyStripSignature) {
     return;
   }
 
   agentsState.storyStripSignature = signature;
-  storyStripElement.hidden = story === undefined;
+  storyStripElement.hidden = session === undefined;
   storyStripElement.classList.toggle('is-attention', status?.isAttention === true);
   storyStripElement.replaceChildren();
+  if (session === undefined) {
+    return;
+  }
+
   if (story === undefined) {
+    renderSessionStrip(session, status);
     return;
   }
 
@@ -194,6 +199,18 @@ export function renderStoryStrip(session: SessionView | undefined): void {
     findingsLink.href = `/api/stories/${story.id}/findings`;
     findingsLink.target = '_blank';
     storyStripElement.append(findingsLink);
+  }
+}
+
+// A session with no run-story story still gets the strip: its name, busy or idle, and the copyable session id.
+function renderSessionStrip(session: SessionView, status: StoryStatus | undefined): void {
+  storyStripElement.append(
+    createElement('strong', storyNameClass, session.name),
+    createElement('span', storyFieldClass, session.status),
+    createSessionIdElement(session.sessionId, session.peerName),
+  );
+  if (status !== undefined) {
+    storyStripElement.append(createElement('span', 'story-status', status.text));
   }
 }
 

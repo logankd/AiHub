@@ -94,6 +94,13 @@ export async function resolveRecipient(deps: AgentMcpDeps, story: string, to: st
 
 export function registerAgentTools(server: McpServer, deps: AgentMcpDeps, context: McpCallContext = {}): void {
   async function callAgentTool(toolName: string, token: string, loggedInputs: Record<string, unknown>, work: (agent: AgentIdentity, storyRef: StoryRef) => Promise<unknown>) {
+    // An agy agent (C4) is known by its token like a claude agent; its agy conversation id rides along in the
+    // logged inputs so a reviewer can tie the agentId to the conversation the agy run result names.
+    if (context.caller !== undefined) {
+      loggedInputs.callerTool = context.caller.tool;
+      loggedInputs.callerConversationId = context.caller.conversationId;
+    }
+
     return await runTool(toolName, loggedInputs, async () => {
       const liveness = await findLiveAgent(deps.store, token, deps.readStatuses);
       if (!liveness.isLive) {
@@ -105,6 +112,10 @@ export function registerAgentTools(server: McpServer, deps: AgentMcpDeps, contex
       const agent = liveness.agent;
       loggedInputs.agentId = agent.agentId;
       loggedInputs.story = agent.story;
+      if (context.caller !== undefined) {
+        diagnostics.log('agy_agent_tool_call', { toolName, agentId: agent.agentId, story: agent.story, role: agent.role, conversationId: context.caller.conversationId, meaning: 'an agy run used its token on the agent tools (C4); conversationId is the agy conversation of that run' });
+      }
+
       const storyRef = { story: agent.story, folder: await deps.readStoryFolder(agent.story) };
       try {
         return await work(agent, storyRef);

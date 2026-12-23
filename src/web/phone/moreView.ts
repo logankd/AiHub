@@ -56,11 +56,11 @@ export function createMoreView(onForgotten: () => void): View {
     const unlockElement = createElement('section', 'phone-more-block');
     unlockElement.append(createElement('h2', 'phone-subheading', 'Unlock'), createElement('p', 'phone-unlock-state', describeCountdown(state)));
     if (state.isUnlocked) {
-      unlockElement.append(createButton('phone-lock-now', 'Lock now', () => void lockNow()));
+      unlockElement.append(createButton('phone-lock-now pill-button', 'Lock now', () => void lockNow()));
     } else if (state.hasPasskey) {
-      unlockElement.append(createButton('phone-unlock', 'Unlock', () => void unlockWithPasskey().then(showMessage)));
+      unlockElement.append(createButton('phone-unlock pill-button', 'Unlock', () => void unlockWithPasskey().then(showMessage)));
     } else if (state.canEnrol) {
-      unlockElement.append(createButton('phone-enrol', 'Register a passkey', () => void enrolPasskey().then(showMessage)));
+      unlockElement.append(createButton('phone-enrol pill-button', 'Register a passkey', () => void enrolPasskey().then(showMessage)));
     } else {
       unlockElement.append(createElement('p', 'phone-more-note', 'No passkey is registered and the 10 minute window after pairing has passed. Pair the phone again to register one.'));
     }
@@ -80,13 +80,13 @@ export function createMoreView(onForgotten: () => void): View {
     } else if (!pushStatus.isAvailable) {
       pushElement.append(createElement('p', 'phone-push-state', pushStatus.reason));
     } else if (pushStatus.isOn) {
-      pushElement.append(createElement('p', 'phone-push-state', 'On: this phone is told when something needs you.'), createButton('phone-push-off', 'Switch notifications off', () => void changePush(disablePush)));
+      pushElement.append(createElement('p', 'phone-push-state', 'On: this phone is told when something needs you.'), createButton('phone-push-off pill-button', 'Switch notifications off', () => void changePush(disablePush)));
     } else {
-      pushElement.append(createElement('p', 'phone-push-state', 'Off'), createButton('phone-push-on', 'Switch notifications on', () => void changePush(enablePush)));
+      pushElement.append(createElement('p', 'phone-push-state', 'Off'), createButton('phone-push-on pill-button', 'Switch notifications on', () => void changePush(enablePush)));
     }
 
     const forgetElement = createElement('section', 'phone-more-block');
-    forgetElement.append(createButton('phone-forget', isForgetArmed ? 'Tap again to forget this device' : 'Forget this device', () => void handleForget()));
+    forgetElement.append(createButton('phone-forget pill-button', isForgetArmed ? 'Tap again to forget this device' : 'Forget this device', () => void handleForget()));
     contentElement.replaceChildren(createElement('h1', 'phone-heading', 'More'), deviceElement, unlockElement, pushElement, streamElement, forgetElement);
   }
 

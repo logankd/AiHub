@@ -82,7 +82,7 @@ async function setShellOpen(isOpen: boolean): Promise<void> {
 
     const terminalElement = createElement('div', 'terminal-host');
     shellElement.append(terminalElement);
-    disposeShell = openTerminal(terminalElement, (await response.json()).pid, false);
+    disposeShell = openTerminal(terminalElement, (await response.json()).pid, undefined);
   }
 
   window.dispatchEvent(new Event('resize'));

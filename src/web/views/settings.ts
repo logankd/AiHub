@@ -117,7 +117,7 @@ function addPriceRow(modelId: string, price: PriceView | undefined): void {
     rowElement.append(valueInputElement);
   }
 
-  const removeButtonElement = createElement('button', 'price-remove', 'remove') as HTMLButtonElement;
+  const removeButtonElement = createElement('button', 'price-remove ghost-button', 'remove') as HTMLButtonElement;
   removeButtonElement.type = 'button';
   removeButtonElement.addEventListener('click', () => {
     isFormDirty = true;

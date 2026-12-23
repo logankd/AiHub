@@ -120,6 +120,8 @@ export interface HubLinkRow {
   status: string;
   rule: string | null;
   createdAt: string;
+  targetTitle?: string | null;
+  targetTime?: string | null;
 }
 
 export interface RuleLinkInput {
@@ -396,14 +398,18 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
     WHERE links.status = 'suggested'`);
   const readLinkStatement = database.prepare('SELECT * FROM links WHERE source = ? AND external_id = ? AND target_kind = ? AND target_id = ?');
   const patchLinkStatement = database.prepare('UPDATE links SET status = ? WHERE source = ? AND external_id = ? AND target_kind = ? AND target_id = ?');
-  const listLinksBySourceStatement = database.prepare('SELECT * FROM links WHERE source = ? AND (? IS NULL OR status = ?) ORDER BY created_at DESC, external_id, target_kind, target_id LIMIT ?');
+  // Meeting and item targets are stored by id only; look up the target item so chips can show its name instead of a raw id.
+  const linkTargetSql = `SELECT links.*, target.title AS target_title, target.time AS target_time
+    FROM links LEFT JOIN items AS target ON links.target_kind IN ('meeting', 'item')
+      AND (target.external_id = links.target_id OR target.source || '|' || target.external_id = links.target_id)`;
+  const listLinksBySourceStatement = database.prepare(`${linkTargetSql} WHERE links.source = ? AND (? IS NULL OR links.status = ?) GROUP BY links.source, links.external_id, links.target_kind, links.target_id ORDER BY links.created_at DESC, links.external_id, links.target_kind, links.target_id LIMIT ?`);
   const countStoryLinksStatement = database.prepare("SELECT target_id, COUNT(*) AS link_count FROM links WHERE target_kind = 'story' AND status = 'confirmed' GROUP BY target_id ORDER BY target_id");
   const listStoryLinksStatement = database.prepare(`SELECT links.*, items.title AS item_title, items.url AS item_url, items.sender AS item_sender, items.time AS item_time
     FROM links LEFT JOIN items ON items.source = links.source AND items.external_id = links.external_id
     WHERE links.target_kind = 'story' AND links.target_id = ? AND links.status IN ('confirmed', 'suggested')
     ORDER BY items.time DESC, links.external_id LIMIT ?`);
   const findSlackItemStatement = database.prepare("SELECT * FROM items WHERE source LIKE 'slack:%' AND external_id = ? LIMIT 1");
-  const listLinksStatement = database.prepare('SELECT * FROM links WHERE source = ? AND external_id = ? ORDER BY created_at, target_kind, target_id');
+  const listLinksStatement = database.prepare(`${linkTargetSql} WHERE links.source = ? AND links.external_id = ? GROUP BY links.source, links.external_id, links.target_kind, links.target_id ORDER BY links.created_at, links.target_kind, links.target_id`);
   const listTasksStatement = database.prepare('SELECT * FROM tasks WHERE (? IS NULL OR state = ?) ORDER BY created_at DESC LIMIT ?');
   const taskWithItemSql = `SELECT tasks.*, items.title AS item_title, items.url AS item_url
     FROM tasks LEFT JOIN items ON items.source = tasks.source AND items.external_id = tasks.external_id`;
@@ -496,6 +502,7 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
       status: row.status as string,
       rule: row.rule as string | null,
       createdAt: row.created_at as string,
+      ...(row.target_title === undefined ? {} : { targetTitle: row.target_title as string | null, targetTime: row.target_time as string | null }),
     };
   }
 

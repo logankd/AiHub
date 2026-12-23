@@ -68,7 +68,7 @@ export function openPhoneTerminal(panelElement: HTMLElement, pid: number): () =>
   watchThemeChanges();
   const bannerElement = createElement('div', 'phone-terminal-banner');
   const bannerText = createElement('span', 'phone-terminal-banner-text', 'Read-only. Unlock to type.');
-  const unlockButton = createElement('button', 'phone-terminal-unlock', 'Unlock') as HTMLButtonElement;
+  const unlockButton = createElement('button', 'phone-terminal-unlock pill-button is-primary', 'Unlock') as HTMLButtonElement;
   unlockButton.type = 'button';
   bannerElement.append(bannerText, unlockButton);
   const scrollElement = createElement('div', 'phone-terminal-scroll');

@@ -32,22 +32,23 @@ export async function startNewChat(): Promise<void> {
   const form = await showForm<NewChatForm>('New chat', [
     { name: 'folder', label: 'Folder', kind: 'text', value: defaultFolder, suggestions: listFolderSuggestions(), isRequired: true },
     { name: 'profile', label: 'Profile', kind: 'select', options: [noProfilesText], isDisabled: true },
-    { name: 'tool', label: 'Tool', kind: 'select', options: ['claude'], value: 'claude' },
+    { name: 'tool', label: 'Tool', kind: 'select', options: ['claude', 'agy'], value: 'claude' },
   ], { submitLabel: 'Start chat' });
   if (form === undefined) {
     return;
   }
 
   const folder = form.folder.trim().replace(/^"(.*)"$/, '$1');
-  console.debug('AiHub new chat: folder entered', { folder, defaultFolder, isDefaultKept: folder === defaultFolder });
-  let response = await postJson('/api/terminals', { cwd: folder });
+  const tool = form.tool;
+  console.debug('AiHub new chat: folder and tool entered', { folder, tool, defaultFolder, isDefaultKept: folder === defaultFolder });
+  let response = await postJson('/api/terminals', { cwd: folder, tool });
   if (response.status === 404) {
     const shouldCreate = await showConfirm(`${folder} does not exist. Create it?`, { confirmLabel: 'Create folder' });
     if (!shouldCreate) {
       return;
     }
 
-    response = await postJson('/api/terminals', { cwd: folder, shouldCreate: true });
+    response = await postJson('/api/terminals', { cwd: folder, tool, shouldCreate: true });
   }
 
   if (!response.ok) {

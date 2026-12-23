@@ -12,7 +12,7 @@ import * as diagnostics from './diagnostics.ts';
 import { isSameStartTime, killTree, readProcessLiveness, readProcessStartTime, readProcessStartTimes, startTimeToleranceMilliseconds } from './processes.ts';
 import type { KillOutcome, ProcessProbe } from './processes.ts';
 import { findLastAgentEvents, isResumedAfterFinish, logEvidence, logRunEvent, readRunEvents, readRunId } from './runLog.ts';
-import { agySource, agyTranscriptPath, findLastConversationId, readFinalResponse } from './sources/agySource.ts';
+import { agyDirectCommand, agyTranscriptPath, findLastConversationId, readFinalResponse } from './sources/agySource.ts';
 import { findAgentTranscriptPath, listSessionsShared } from './sources/claudeSource.ts';
 import * as stories from './stories.ts';
 import * as terminals from './terminals.ts';
@@ -475,7 +475,7 @@ export async function launchAgent(request: LaunchRequest): Promise<{ agentId: st
     } else {
       const prompt = await readFile(checked.argsFile, 'utf8');
       const visibleCommand = buildVisibleArgs(checked.role, checked.model, prompt);
-      const command = agySource.newChatCommand(visibleCommand.args);
+      const command = agyDirectCommand(visibleCommand.args);
       const terminal = await terminals.launch(command, checked.cwd, 'agy', {
         loggedArgs: visibleCommand.loggedArgs,
         agentId: record.agentId,

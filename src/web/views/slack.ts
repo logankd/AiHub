@@ -226,7 +226,7 @@ async function snoozeThread(thread: SlackThread): Promise<void> {
 }
 
 function createActionButton(label: string, onClick: (button: HTMLButtonElement) => void): HTMLButtonElement {
-  const actionButton = createElement('button', 'slack-action', label) as HTMLButtonElement;
+  const actionButton = createElement('button', 'slack-action pill-button', label) as HTMLButtonElement;
   actionButton.type = 'button';
   actionButton.addEventListener('click', () => onClick(actionButton));
   return actionButton;
@@ -461,7 +461,7 @@ function createToolbar(): HTMLElement {
     toolbarElement.append(chipButton);
   }
 
-  refreshButton = createElement('button', 'slack-refresh', 'Refresh') as HTMLButtonElement;
+  refreshButton = createElement('button', 'slack-refresh pill-button', 'Refresh') as HTMLButtonElement;
   refreshButton.type = 'button';
   refreshButton.addEventListener('click', () => void refresh());
   fetchedElement = createElement('span', 'slack-fetched');

@@ -112,7 +112,7 @@ function decideNeed(need: Need, decision: 'approve' | 'refuse'): Promise<boolean
 }
 
 function createDecisionButton(need: Need, decision: 'approve' | 'refuse'): HTMLElement {
-  const button = createElement('button', `need-${decision}`, decision === 'approve' ? 'Approve' : 'Refuse');
+  const button = createElement('button', `need-${decision} pill-button${decision === 'approve' ? ' is-primary' : ''}`, decision === 'approve' ? 'Approve' : 'Refuse');
   button.addEventListener('click', event => {
     event.stopPropagation();
     button.setAttribute('disabled', '');

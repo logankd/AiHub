@@ -346,7 +346,7 @@ export const meetingsView: View = {
   route: 'meetings',
   mount(sectionElement) {
     const toolbarElement = createElement('div', 'meetings-toolbar');
-    refreshButton = createElement('button', 'meetings-refresh', 'Refresh') as HTMLButtonElement;
+    refreshButton = createElement('button', 'meetings-refresh pill-button', 'Refresh') as HTMLButtonElement;
     refreshButton.type = 'button';
     refreshButton.addEventListener('click', () => void refresh());
     refreshStatusElement = createElement('span', 'meetings-refresh-status');

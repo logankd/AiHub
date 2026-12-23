@@ -81,8 +81,31 @@ function copySelection(terminal: Terminal): void {
     .catch(error => console.warn('AiHub terminal: clipboard write failed', error));
 }
 
-export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: boolean): () => void {
+export type TerminalChatTool = 'claude' | 'agy';
+
+// What Shift+Enter sends to each chat tool, so it adds a line to the prompt instead of submitting it. xterm
+// sends a plain \r for Shift+Enter, which both tools read as submit.
+// claude: Alt+Enter (\x1b\r) inserts a newline in the Claude Code prompt.
+// agy: its prompt hint reads "shift/alt+enter" for "Insert newline"; Shift+Enter needs the Kitty keyboard
+// protocol, which xterm does not speak here, so Alt+Enter (\x1b\r) is the legacy key that reaches it.
+const newlineSequenceByTool: Record<TerminalChatTool, string> = {
+  claude: '\x1b\r',
+  agy: '\x1b\r',
+};
+
+function describeSequence(sequence: string | undefined): string {
+  if (sequence === undefined) {
+    return 'none (plain Enter)';
+  }
+
+  return JSON.stringify(sequence);
+}
+
+// chatTool is undefined for plain shells and run-story card terminals: Shift+Enter then stays xterm's default.
+export function openTerminal(container: HTMLElement, pid: number, chatTool: TerminalChatTool | undefined): () => void {
   watchThemeChanges();
+  const newlineSequence = chatTool === undefined ? undefined : newlineSequenceByTool[chatTool];
+  console.debug('AiHub terminal: shift+enter newline sequence chosen', { pid, chatTool: chatTool ?? 'none', newlineSequence: describeSequence(newlineSequence) });
   const terminal = new Terminal({
     fontFamily: terminalFontFamily,
     fontSize: terminalFontSize,
@@ -200,9 +223,9 @@ export function openTerminal(container: HTMLElement, pid: number, isClaudeChat: 
       return false;
     }
 
-    if (isClaudeChat && keyboardEvent.key === 'Enter' && keyboardEvent.shiftKey) {
+    if (newlineSequence !== undefined && keyboardEvent.key === 'Enter' && keyboardEvent.shiftKey) {
       if (isKeyDown && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: 'input', data: '\x1b\r' }));
+        socket.send(JSON.stringify({ type: 'input', data: newlineSequence }));
       }
 
       return false;

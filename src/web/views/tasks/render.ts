@@ -76,7 +76,7 @@ export function createToolbar(handlers: ToolbarHandlers): TasksToolbar {
   textInput.maxLength = maximumTextCharacters;
   const dueInput = createElement('input', 'tasks-add-due') as HTMLInputElement;
   dueInput.type = 'date';
-  const addButton = createButton('tasks-add-button', 'Add', () => {
+  const addButton = createButton('tasks-add-button pill-button is-primary', 'Add', () => {
     const text = textInput.value.trim();
     if (text !== '') {
       handlers.onAdd(text, dueInput.value === '' ? undefined : dueInput.value);
@@ -138,19 +138,19 @@ function createActions(task: MergedTask, handlers: TaskHandlers): HTMLElement {
   }
 
   if (task.state !== 'done') {
-    actionsElement.append(createButton('inbox-action', 'Done', () => handlers.onPatch(task, { state: 'done' })));
+    actionsElement.append(createButton('inbox-action pill-button', 'Done', () => handlers.onPatch(task, { state: 'done' })));
   }
 
   if (task.state === 'open') {
-    actionsElement.append(createButton('inbox-action', 'Snooze', () => handlers.onSnooze(task)));
+    actionsElement.append(createButton('inbox-action pill-button', 'Snooze', () => handlers.onSnooze(task)));
   }
 
   if (task.state !== 'open') {
-    actionsElement.append(createButton('inbox-action', 'Reopen', () => handlers.onPatch(task, { state: 'open' })));
+    actionsElement.append(createButton('inbox-action pill-button', 'Reopen', () => handlers.onPatch(task, { state: 'open' })));
   }
 
   const statusElement = createElement('span', 'inbox-status');
-  const storyButton = createButton('inbox-action', 'Make story', () => void makeStory({ source: 'task', externalId: task.id, title: task.text }, storyButton, statusElement));
+  const storyButton = createButton('inbox-action pill-button', 'Make story', () => void makeStory({ source: 'task', externalId: task.id, title: task.text }, storyButton, statusElement));
   actionsElement.append(storyButton, statusElement);
   return actionsElement;
 }

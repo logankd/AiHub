@@ -13,8 +13,8 @@ import { createFileStore } from './agentCommsFile.ts';
 import { linkAgent, registerAgent } from './agentIdentity.ts';
 import { agentToolNames, createAgentMcpServer, createCachedStatusReader, logRefusal, registerAgentTools, resolveRecipient } from './mcpAgent.ts';
 import type { AgentMcpDeps } from './mcpAgent.ts';
-import { runTool } from './mcpTool.ts';
-import type { McpCallContext } from './mcpTool.ts';
+import { agyRootConversationMetaKey, readMcpCaller, runTool } from './mcpTool.ts';
+import type { McpCallContext, McpCaller } from './mcpTool.ts';
 import { eventKinds, logRunEvent } from './runLog.ts';
 import { isStoryId, listStories } from './stories.ts';
 import { applyStoryRules, createRuleStore } from './storyRules.ts';
@@ -34,6 +34,12 @@ export function setWebStatus(status: { mode: string; indexEtag: string | null })
 
 export function readAiHubStatus() {
   return { isUp: true, version: serverVersion, port, startedAt, web: webStatus };
+}
+
+// A claude chat learns its own session id from CLAUDE_CODE_SESSION_ID (scripts/session-id.ts --self); an agy chat
+// has no such variable, so aihub_status hands it the id AiHub read from the call's _meta.
+function describeCaller(caller: McpCaller | undefined): { caller?: { tool: McpCaller['tool']; sessionId: string } } {
+  return caller === undefined ? {} : { caller: { tool: caller.tool, sessionId: caller.conversationId } };
 }
 
 async function readDoneStoryIds(): Promise<Set<string>> {
@@ -124,8 +130,8 @@ function createMcpServer(context: McpCallContext = {}): McpServer {
 
   server.registerTool(
     'aihub_status',
-    { description: 'run-story only: reports that AiHub is up, with its version, port and start time.' },
-    () => runTool('aihub_status', {}, async () => readAiHubStatus()),
+    { description: 'run-story only: reports that AiHub is up, with its version, port and start time. For an agy caller it also returns caller.sessionId, its own agy conversation id, to pass as sessionId to the other tools.' },
+    () => runTool('aihub_status', { callerTool: context.caller?.tool }, async () => ({ ...readAiHubStatus(), ...describeCaller(context.caller) })),
   );
 
   server.registerTool(
@@ -378,6 +384,21 @@ async function waitForBoot(): Promise<boolean> {
 
 const slowToolMilliseconds = 2000;
 
+// One line per tools/call saying who called: an agy chat or agy run (root conversation id from _meta) or a
+// caller that sent no id (Claude Code, which names its session through the sessionId argument instead).
+function logMcpCaller(endpoint: string, toolName: string, caller: McpCaller | undefined, toolArguments: unknown): void {
+  if (caller === undefined) {
+    diagnostics.detail('mcp_caller_unnamed', { endpoint, toolName, meaning: `no ${agyRootConversationMetaKey} in _meta, so the caller is not agy (a claude chat or agent); it is known only by its sessionId argument or token` });
+    return;
+  }
+
+  diagnostics.log('mcp_caller_identified', { endpoint, toolName, callerTool: caller.tool, conversationId: caller.conversationId, metaKey: agyRootConversationMetaKey, meaning: 'an agy conversation called this tool; its conversation id is its session id in AiHub (the hosted agy chat row, or the agy run result conversationId)' });
+  const sessionIdArgument = typeof toolArguments === 'object' && toolArguments !== null ? (toolArguments as Record<string, unknown>).sessionId : undefined;
+  if (typeof sessionIdArgument === 'string' && sessionIdArgument !== caller.conversationId) {
+    diagnostics.warn('mcp_caller_session_mismatch', { endpoint, toolName, callerTool: caller.tool, conversationId: caller.conversationId, sessionIdArgument, action: 'the call goes on with the sessionId argument, as it does for claude callers; aihub_status returns the caller its own id (caller.sessionId)' });
+  }
+}
+
 export function createPostHandler(createServer: (context: McpCallContext) => McpServer, allowedToolNames?: string[]) {
   return async function handlePost(request: Request, response: Response): Promise<void> {
     const startedMilliseconds = performance.now();
@@ -391,9 +412,13 @@ export function createPostHandler(createServer: (context: McpCallContext) => Mcp
       return;
     }
 
-    const context: McpCallContext = {};
     const rpcMethod = request.body?.method;
     const toolName = rpcMethod === 'tools/call' ? request.body.params?.name : undefined;
+    const context: McpCallContext = { caller: readMcpCaller(request.body?.params) };
+    if (toolName !== undefined) {
+      logMcpCaller(request.path, toolName, context.caller, request.body.params?.arguments);
+    }
+
     if (allowedToolNames !== undefined && toolName !== undefined) {
       const toolArguments = request.body.params?.arguments;
       const refusal = !allowedToolNames.includes(toolName) ? `Refused: ${toolName} is not an agent tool; orchestrator tools are called on /mcp.` : typeof toolArguments?.token !== 'string' ? `Refused: ${toolName} was called without a token.` : undefined;

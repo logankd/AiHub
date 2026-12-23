@@ -17,7 +17,9 @@ const maxEntryCount = 500;
 const toolName = 'agy';
 const execFileAsync = promisify(execFile);
 const transcriptViews = new Map<string, { mtimeMs: number; size: number; view: TranscriptView }>();
+const shellToolName = 'pwsh';
 let agyExecutable: string | undefined;
+let shellExecutable: string | undefined;
 
 export function isConversationId(value: unknown): value is string {
   return typeof value === 'string' && conversationIdPattern.test(value);
@@ -113,16 +115,46 @@ export async function lookUpAgyExecutable(reason: string): Promise<void> {
   } catch (error) {
     diagnostics.warn('executable_lookup_failed', { tool: toolName, cachedPath: agyExecutable ?? null, reason, failure: String(error), lookupMilliseconds: Math.round(performance.now() - startedAt), action: 'agy launches are refused until a later launch finds agy on PATH' });
   }
+
+  const shellStartedAt = performance.now();
+  try {
+    const { stdout } = await execFileAsync('where.exe', [shellToolName], { encoding: 'utf8' });
+    const previousPath = shellExecutable;
+    shellExecutable = stdout.split(/\r?\n/)[0];
+    diagnostics.log('executable_resolved', { tool: shellToolName, path: shellExecutable, previousPath: previousPath ?? null, reason: `${reason} (agy chats start inside ${shellToolName})`, lookupMilliseconds: Math.round(performance.now() - shellStartedAt) });
+  } catch (error) {
+    diagnostics.warn('executable_lookup_failed', { tool: shellToolName, cachedPath: shellExecutable ?? null, reason, failure: String(error), lookupMilliseconds: Math.round(performance.now() - shellStartedAt), action: 'agy launches are refused until a later launch finds pwsh on PATH' });
+  }
 }
 
-function findAgyExecutable(): string {
-  if (agyExecutable === undefined || !existsSync(agyExecutable)) {
-    const missingPath = agyExecutable;
-    void lookUpAgyExecutable(missingPath === undefined ? 'a launch found no cached agy path' : `the cached path ${missingPath} no longer exists`);
-    throw new Error(`The agy executable ${missingPath ?? '(not found at startup)'} is not available. It is being looked up on PATH again; retry the launch.`);
+// The cached path of `name`, or a thrown error that starts a fresh PATH lookup so the next launch can succeed.
+function findExecutable(name: string, cachedPath: string | undefined): string {
+  if (cachedPath === undefined || !existsSync(cachedPath)) {
+    void lookUpAgyExecutable(cachedPath === undefined ? `a launch found no cached ${name} path` : `the cached path ${cachedPath} no longer exists`);
+    throw new Error(`The ${name} executable ${cachedPath ?? '(not found at startup)'} is not available. It is being looked up on PATH again; retry the launch.`);
   }
 
-  return agyExecutable;
+  return cachedPath;
+}
+
+function quoteForPowerShell(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+// agy run straight from its exe, so the terminal ends when agy exits. Visible run-story agents need this:
+// their onExit hook collects the output, which a shell left open by agyInShellCommand would never trigger.
+export function agyDirectCommand(agyArgs: string[]) {
+  return { file: findExecutable(toolName, agyExecutable), args: agyArgs };
+}
+
+// agy starts inside a PowerShell, as if `agy` was typed at a prompt: the user's profile and PATH are loaded,
+// and when agy exits the tab stays open at a prompt in the same folder instead of closing.
+function agyInShellCommand(agyArgs: string[]) {
+  const shellPath = findExecutable(shellToolName, shellExecutable);
+  const agyPath = findExecutable(toolName, agyExecutable);
+  const typedLine = ['&', quoteForPowerShell(agyPath), ...agyArgs.map(quoteForPowerShell)].join(' ');
+  diagnostics.detail('agy_shell_command_built', { shellPath, agyPath, agyArgs, typedLine, meaning: 'the line pwsh runs as if typed at its prompt; -NoExit keeps the shell open after agy exits' });
+  return { file: shellPath, args: ['-NoLogo', '-NoExit', '-Command', typedLine] };
 }
 
 export const agySource: SessionSource = {
@@ -141,10 +173,10 @@ export const agySource: SessionSource = {
   },
 
   newChatCommand(args: string[]) {
-    return { file: findAgyExecutable(), args };
+    return agyInShellCommand(args);
   },
 
   resumeCommand(sessionId: string) {
-    return { file: findAgyExecutable(), args: ['--conversation', sessionId] };
+    return agyInShellCommand(['--conversation', sessionId]);
   },
 };

@@ -30,7 +30,7 @@ interface RemoteListenerOptions {
   push?: PushStore;
 }
 
-type PhonePtyDeps = Pick<RemotePtyDeps, 'attach' | 'isClaudeChat'>;
+type PhonePtyDeps = Pick<RemotePtyDeps, 'attach' | 'isChatTerminal' | 'readTerminalKind'>;
 
 interface RemoteListener {
   close: () => Promise<void>;

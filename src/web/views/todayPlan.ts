@@ -210,7 +210,7 @@ export function createMorningPlan(): MorningPlan {
     const shownTasks = isShowingAll ? currentPlan.tasks : currentPlan.tasks.slice(0, shownTaskLimit);
     const elements = shownTasks.map(task => createTaskRow(currentPlan, task));
     if (currentPlan.tasks.length > shownTasks.length) {
-      const showAllButton = createElement('button', 'morning-plan-button', `Show all ${currentPlan.tasks.length}`);
+      const showAllButton = createElement('button', 'pill-button', `Show all ${currentPlan.tasks.length}`);
       showAllButton.addEventListener('click', () => {
         isShowingAll = true;
         render();
@@ -259,7 +259,7 @@ export function createMorningPlan(): MorningPlan {
     const elements = [createElement('div', 'today-row-text', summaryText), createElement('div', 'today-slot-note', 'Declined meetings still count as busy')];
     if (isOver) {
       const statusElement = createElement('span', 'today-row-text');
-      const moveButton = createElement('button', 'morning-plan-button', `Move ${fit.overflowTaskIds.length} to ${formatDay(currentPlan.nextWorkDay)}`);
+      const moveButton = createElement('button', 'pill-button', `Move ${fit.overflowTaskIds.length} to ${formatDay(currentPlan.nextWorkDay)}`);
       moveButton.addEventListener('click', () => {
         void moveOverflow(currentPlan, statusElement);
       });
@@ -269,8 +269,8 @@ export function createMorningPlan(): MorningPlan {
     return elements;
   }
 
-  function createStepButton(label: string, onClick: () => void): HTMLElement {
-    const buttonElement = createElement('button', 'morning-plan-button', label);
+  function createStepButton(label: string, onClick: () => void, className = 'pill-button'): HTMLElement {
+    const buttonElement = createElement('button', className, label);
     buttonElement.addEventListener('click', onClick);
     return buttonElement;
   }
@@ -309,8 +309,8 @@ export function createMorningPlan(): MorningPlan {
     const isLast = state.step === lastStep;
     actionsElement.append(
       createStepButton('Skip', () => setStep(state, state.step + 1, 'skip')),
-      createStepButton(isLast ? 'Done' : 'Next', () => setStep(state, state.step + 1, 'next')),
-      createStepButton('Skip the morning plan today', () => setStep(state, state.step, 'close')),
+      createStepButton(isLast ? 'Done' : 'Next', () => setStep(state, state.step + 1, 'next'), 'pill-button is-primary'),
+      createStepButton('Not today ✕', () => setStep(state, state.step, 'close'), 'ghost-button'),
     );
     panelElement.append(actionsElement);
     element.replaceChildren(panelElement);

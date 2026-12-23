@@ -79,9 +79,23 @@ export function rememberLinkTitles(rows: HubItemRow[]): void {
   }
 }
 
+// Recurring meetings share one title, so the start time tells occurrences apart.
+function formatMeetingTime(time: string | null | undefined): string {
+  if (time === undefined || time === null || Number.isNaN(Date.parse(time))) {
+    return '';
+  }
+
+  return ` (${new Date(time).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })})`;
+}
+
 function describeLinkTarget(link: HubLinkRow): string {
   if (link.targetKind === 'meeting' || link.targetKind === 'item') {
-    return knownTitles.get(link.targetId) ?? link.targetId;
+    const title = link.targetTitle ?? knownTitles.get(link.targetId);
+    if (title === undefined || title === null) {
+      return link.targetKind === 'meeting' ? 'Unknown meeting' : link.targetId;
+    }
+
+    return link.targetKind === 'meeting' ? `Meeting: ${title}${formatMeetingTime(link.targetTime)}` : title;
   }
 
   return link.targetId;
@@ -103,6 +117,7 @@ function createConfirmedChip(link: HubLinkRow): HTMLElement {
 
 function createSuggestedChip(link: HubLinkRow, onDecide: ChipDecisionHandler): HTMLElement {
   const chipElement = createElement('span', `link-chip link-chip-suggested link-chip-${link.targetKind}`);
+  chipElement.title = `Suggested link to ${link.targetKind} ${link.targetId}${link.rule === null ? '' : ` (rule: ${link.rule})`}`;
   chipElement.append(
     createElement('span', 'link-chip-label', `${describeLinkTarget(link)}?`),
     createButton('link-chip-button', 'Confirm', () => onDecide('confirmed')),
@@ -172,7 +187,7 @@ export function createToolbar(handlers: ToolbarHandlers): InboxToolbar {
     element.append(chipButton);
   }
 
-  const refreshButton = createButton('inbox-refresh', 'Refresh', handlers.onRefresh);
+  const refreshButton = createButton('inbox-refresh pill-button', 'Refresh', handlers.onRefresh);
   const statusElement = createElement('span', 'inbox-status');
   element.append(refreshButton, statusElement);
   return { element, stateButtons, kindButtons, refreshButton, statusElement };
@@ -194,20 +209,20 @@ export function createItemActions(row: HubItemRow, handlers: ItemHandlers): HTML
   kindSelect.addEventListener('change', () => handlers.onPatch(row, { kindOverride: kindSelect.value === ruleOptionValue ? null : kindSelect.value }));
   actionsElement.append(kindSelect);
   if (row.state !== 'done') {
-    actionsElement.append(createButton('inbox-action', 'Done', () => handlers.onPatch(row, { state: 'done' })));
+    actionsElement.append(createButton('inbox-action pill-button', 'Done', () => handlers.onPatch(row, { state: 'done' })));
   }
 
   if (row.state === 'new') {
-    actionsElement.append(createButton('inbox-action', 'Snooze', () => handlers.onSnooze(row)));
+    actionsElement.append(createButton('inbox-action pill-button', 'Snooze', () => handlers.onSnooze(row)));
   }
 
   if (row.state !== 'new') {
-    actionsElement.append(createButton('inbox-action', 'Reopen', () => handlers.onPatch(row, { state: 'new' })));
+    actionsElement.append(createButton('inbox-action pill-button', 'Reopen', () => handlers.onPatch(row, { state: 'new' })));
   }
 
   const statusElement = createElement('span', 'inbox-status');
-  const draftButton = createButton('inbox-action', 'Draft reply', () => void draftReply(row.source, row.externalId, draftButton, statusElement));
-  const storyButton = createButton('inbox-action', 'Make story', () => void makeStory({ source: row.source, externalId: row.externalId, title: row.title }, storyButton, statusElement));
+  const draftButton = createButton('inbox-action pill-button', 'Draft reply', () => void draftReply(row.source, row.externalId, draftButton, statusElement));
+  const storyButton = createButton('inbox-action pill-button', 'Make story', () => void makeStory({ source: row.source, externalId: row.externalId, title: row.title }, storyButton, statusElement));
   actionsElement.append(draftButton, storyButton, statusElement);
   const safeUrl = toSafeUrl(row.url);
   if (safeUrl !== undefined) {

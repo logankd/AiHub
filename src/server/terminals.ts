@@ -268,8 +268,15 @@ function resizeTerminal(terminal: HostedTerminal, cols: unknown, rows: unknown):
   diagnostics.detail('pty_resized', { ptyPid: terminal.pid, previousCols, previousRows, cols, rows, viewCount: terminal.clients.size });
 }
 
-export function isClaudeChat(pid: number): boolean {
-  return terminals.get(pid)?.kind === 'claude';
+export function readTerminalKind(pid: number): TerminalKind | undefined {
+  return terminals.get(pid)?.kind;
+}
+
+// A chat terminal is a claude or agy chat the user started; the plain pwsh shell never is. The kind is recorded
+// at launch from the chosen tool, so an agy New chat tab has kind 'agy'.
+export function isChatTerminal(pid: number): boolean {
+  const kind = readTerminalKind(pid);
+  return kind === 'claude' || kind === 'agy';
 }
 
 export interface AttachOptions {

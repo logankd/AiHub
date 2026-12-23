@@ -1168,8 +1168,20 @@ app.post('/api/terminals', async (request, response) => {
     return;
   }
 
-  const terminal = await terminals.launch(claudeSource.newChatCommand([]), cwd, claudeSource.tool, hostedChats.launchOptions());
-  await hostedChats.track(terminal, {});
+  const requestedTool = request.body.tool ?? claudeSource.tool;
+  const source = sources.find(candidate => candidate.tool === requestedTool);
+  if (source === undefined) {
+    response.status(400).json({ error: `unknown tool ${String(requestedTool)}` });
+    return;
+  }
+
+  // agy is offered even when its quota is used up: AiHub cannot see the quota, so agy itself reports it in the terminal.
+  diagnostics.detail('new_chat_tool_chosen', { tool: source.tool, cwd, isHostedChat: source.tool === 'claude', meaning: source.tool === 'claude' ? 'claude chats are tracked as hosted chats' : 'agy chats run as a plain terminal and are not tracked as hosted chats' });
+  const terminal = await terminals.launch(source.newChatCommand([]), cwd, source.tool, source.tool === 'claude' ? hostedChats.launchOptions() : {});
+  if (source.tool === 'claude') {
+    await hostedChats.track(terminal, {});
+  }
+
   response.json({ pid: terminal.pid });
 });
 
@@ -1638,7 +1650,7 @@ const remoteListener = startRemoteListener({ config: remoteStartConfig, webMode,
   searchHandler: createSearchHandler(hubRoutesOptions),
   registerEventRoutes,
   readTheme: () => needsStore.readTheme(),
-}, pty: { attach: terminals.attach, isClaudeChat: terminals.isClaudeChat } });
+}, pty: { attach: terminals.attach, isChatTerminal: terminals.isChatTerminal, readTerminalKind: terminals.readTerminalKind } });
 if (remoteListener === undefined && remoteSettings !== undefined && webMode === 'dist') {
   remoteListenerState.reason = 'not_started';
 }

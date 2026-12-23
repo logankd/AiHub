@@ -62,7 +62,7 @@ function createButtonRow(...buttons: HTMLElement[]): HTMLElement {
 
 export function showAlert(text: string): Promise<void> {
   return showCustom<void>((dialogElement, finish) => {
-    const okButton = createElement('button', 'dialog-ok', 'OK') as HTMLButtonElement;
+    const okButton = createElement('button', 'dialog-ok pill-button is-primary', 'OK') as HTMLButtonElement;
     okButton.addEventListener('click', () => finish());
     dialogElement.append(createElement('div', 'dialog-text', text), createButtonRow(okButton));
   }, undefined);
@@ -70,8 +70,8 @@ export function showAlert(text: string): Promise<void> {
 
 export function showConfirm(text: string, options: ConfirmOptions = {}): Promise<boolean> {
   return showCustom<boolean>((dialogElement, finish) => {
-    const confirmButton = createElement('button', 'dialog-ok', options.confirmLabel ?? 'OK') as HTMLButtonElement;
-    const cancelButton = createElement('button', 'dialog-cancel', 'Cancel') as HTMLButtonElement;
+    const confirmButton = createElement('button', 'dialog-ok pill-button is-primary', options.confirmLabel ?? 'OK') as HTMLButtonElement;
+    const cancelButton = createElement('button', 'dialog-cancel ghost-button', 'Cancel') as HTMLButtonElement;
     confirmButton.addEventListener('click', () => finish(true));
     cancelButton.addEventListener('click', () => finish(false));
     dialogElement.append(createElement('div', 'dialog-text', text), createButtonRow(cancelButton, confirmButton));
@@ -131,10 +131,10 @@ export function showForm<TResult extends Record<string, string>>(title: string, 
       }
     }
 
-    const cancelButton = createElement('button', 'dialog-cancel', 'Cancel') as HTMLButtonElement;
+    const cancelButton = createElement('button', 'dialog-cancel ghost-button', 'Cancel') as HTMLButtonElement;
     cancelButton.type = 'button';
     cancelButton.addEventListener('click', () => finish(undefined));
-    const submitButton = createElement('button', 'dialog-ok', options.submitLabel) as HTMLButtonElement;
+    const submitButton = createElement('button', 'dialog-ok pill-button is-primary', options.submitLabel) as HTMLButtonElement;
     submitButton.type = 'submit';
     formElement.append(createButtonRow(cancelButton, submitButton));
     formElement.addEventListener('submit', submitEvent => {

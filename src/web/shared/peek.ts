@@ -33,8 +33,10 @@ function hasNumberedOptions(subject: PeekSubject): boolean {
   return subject.kind === 'request' && (subject.options ?? []).length > 0 && getCapabilities().answerOption;
 }
 
+const peekButtonLook: Record<string, string> = { 'peek-approve': 'pill-button is-primary', 'peek-close': 'ghost-button' };
+
 function createPeekButton(className: string, label: string, onClick: () => void): HTMLButtonElement {
-  const button = createElement('button', className, label) as HTMLButtonElement;
+  const button = createElement('button', `${className} ${peekButtonLook[className] ?? 'pill-button'}`, label) as HTMLButtonElement;
   button.type = 'button';
   button.addEventListener('click', onClick);
   return button;

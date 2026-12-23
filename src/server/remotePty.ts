@@ -9,15 +9,16 @@ import { readDeviceCookie } from './pairing.ts';
 import { checkRemoteRequest } from './remoteGate.ts';
 import type { RemoteRequestInput } from './remoteGate.ts';
 import { trackSocket } from './remoteSockets.ts';
-import type { AttachOptions } from './terminals.ts';
+import type { AttachOptions, TerminalKind } from './terminals.ts';
 
 interface DecideRemoteAttachDeps {
   settings: RemoteSettings;
   deviceStore: DeviceStore;
-  isClaudeChat: (pid: number) => boolean;
+  isChatTerminal: (pid: number) => boolean;
+  readTerminalKind: (pid: number) => TerminalKind | undefined;
 }
 
-type RemoteAttachDecision = { isAllowed: true; pid: number; device: PublicDevice } | { isAllowed: false; status: number; reason: string; pid?: number };
+type RemoteAttachDecision = { isAllowed: true; pid: number; device: PublicDevice; tool: TerminalKind } | { isAllowed: false; status: number; reason: string; pid?: number; tool?: TerminalKind };
 
 export interface RemotePtyDeps extends DecideRemoteAttachDeps {
   attach: (pid: number, socket: WebSocket, options: AttachOptions) => void;
@@ -30,8 +31,8 @@ const socketsPerDevice = 4;
 const refusedInputWindowMilliseconds = 60000;
 const pidPattern = /^\d{1,9}$/;
 
-function refuse(status: number, reason: string, pid?: number): RemoteAttachDecision {
-  return { isAllowed: false, status, reason, pid };
+function refuse(status: number, reason: string, pid?: number, tool?: TerminalKind): RemoteAttachDecision {
+  return { isAllowed: false, status, reason, pid, tool };
 }
 
 export function decideRemoteAttach(input: RemoteRequestInput, deps: DecideRemoteAttachDeps): RemoteAttachDecision {
@@ -63,11 +64,12 @@ export function decideRemoteAttach(input: RemoteRequestInput, deps: DecideRemote
   }
 
   const pid = Number(pidValues[0]);
-  if (!deps.isClaudeChat(pid)) {
-    return refuse(403, 'not_claude_chat', pid);
+  const tool = deps.readTerminalKind(pid);
+  if (!deps.isChatTerminal(pid) || tool === undefined) {
+    return refuse(403, 'not_chat_terminal', pid, tool);
   }
 
-  return { isAllowed: true, pid, device };
+  return { isAllowed: true, pid, device, tool };
 }
 
 function createRefusedInputLog(deviceId: string, pid: number): { record: () => void; flush: () => void } {
@@ -116,13 +118,13 @@ export function registerRemotePty(httpServer: Server, deps: RemotePtyDeps): void
     const decision = decideRemoteAttach(input, deps);
     socket.on('error', () => undefined);
     if (!decision.isAllowed) {
-      diagnostics.warn('remote_pty_refused', { reason: decision.reason, pid: decision.pid, status: decision.status, meaning: 'a phone terminal connection was refused before it was accepted', action: 'none needed for a probe; for your own phone check that the chat is a Claude chat and the phone is still paired' });
+      diagnostics.warn('remote_pty_refused', { reason: decision.reason, pid: decision.pid, tool: decision.tool ?? 'no hosted terminal with this pid', status: decision.status, meaning: 'a phone terminal connection was refused before it was accepted', action: 'none needed for a probe; for your own phone check that the tab is a claude or agy chat (never the plain shell) and the phone is still paired' });
       socket.write(`HTTP/1.1 ${decision.status} ${STATUS_CODES[decision.status] ?? 'Refused'}\r\n\r\n`);
       socket.destroy();
       return;
     }
 
-    const { pid, device } = decision;
+    const { pid, device, tool } = decision;
     webSocketServer.handleUpgrade(request, socket, head, webSocket => {
       webSocket.on('error', error => {
         diagnostics.warn('remote_pty_socket_error', { deviceId: device.id, pid, error: String(error), maximumPayloadBytes, meaning: 'the phone terminal connection failed, for example a frame over the size limit; the socket closes and AiHub keeps running', action: 'none needed; reopen the terminal view on the phone' });
@@ -143,7 +145,7 @@ export function registerRemotePty(httpServer: Server, deps: RemotePtyDeps): void
       socketCountByDevice.set(device.id, openCount + 1);
       const untrack = trackSocket(device.id, () => webSocket.terminate());
       const refusedInputLog = createRefusedInputLog(device.id, pid);
-      diagnostics.log('remote_pty_attached', { deviceId: device.id, pid, isReadOnly: !deps.isUnlocked(device.id), meaning: 'a phone view of a Claude chat opened; it never resizes the terminal and may type only while unlocked' });
+      diagnostics.log('remote_pty_attached', { deviceId: device.id, pid, tool, isReadOnly: !deps.isUnlocked(device.id), meaning: `a phone view of a ${tool} chat opened; it never resizes the terminal and may type only while unlocked` });
       webSocket.on('close', () => {
         untrack();
         refusedInputLog.flush();

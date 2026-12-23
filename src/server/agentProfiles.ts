@@ -284,10 +284,28 @@ export async function checkLaunchRequest(request: LaunchRequest, storyRoots: str
   return { tool, role: request.role, mode, model, cwd, argsFile, outputPath };
 }
 
-export function buildHeadlessCommand(tool: ToolName, role: string, model: string, prompt: string, identity?: HeadlessIdentity): HeadlessCommand {
+// C4: agy has no per-run MCP config (Y1 probe). The user registered AiHub's agent endpoint account-wide as
+// `agy mcp add aihub-agent http://127.0.0.1:4317/mcp/agent`, so an agy run reaches the tools under that server
+// name, and only a runner whose AiHub listens on that port hands out a token that server knows.
+export const agyAgentServerName = 'aihub-agent';
+export const agyAgentServerPort = 4317;
+export const agyAgentToolRules = headlessAgentToolNames.map(toolName => `mcp(${agyAgentServerName}/${toolName.replace('mcp__aihub__', '')})`);
+
+// The identity of an agy run: only the footer, since the MCP server comes from the account-wide registration.
+export interface AgyHeadlessIdentity {
+  footer: string;
+}
+
+// The session-only --settings of an agy run with an identity: allow rules for the five agent tools, so print mode
+// (which cannot answer a permission prompt) does not deny them. Rule format `mcp(<server>/<tool>)` per agy 1.6.
+export function buildAgyIdentitySettings(): string {
+  return JSON.stringify({ permissions: { allow: agyAgentToolRules } });
+}
+
+export function buildHeadlessCommand(tool: ToolName, role: string, model: string, prompt: string, identity?: HeadlessIdentity | AgyHeadlessIdentity): HeadlessCommand {
   const roleProfile = roleProfiles[role];
   if (tool === 'claude') {
-    if (identity !== undefined) {
+    if (identity !== undefined && 'mcpConfigPath' in identity) {
       const identityArgs = ['-p', '--model', model, '--tools', roleProfile.claudeTools, '--permission-mode', 'dontAsk', '--strict-mcp-config', '--mcp-config', identity.mcpConfigPath, '--allowedTools', headlessAgentToolNames.join(','), '--output-format', 'json', '--disable-slash-commands'];
       return {
         args: identityArgs,
@@ -305,6 +323,13 @@ export function buildHeadlessCommand(tool: ToolName, role: string, model: string
   }
 
   const agyArgs = ['--mode', roleProfile.agyMode, '--output-format', 'stream-json', '--model', model];
+  if (identity !== undefined) {
+    // The footer holds the token, so loggedArgs keeps only the prompt length, as for a prompt without one.
+    const promptWithFooter = `${prompt}${identity.footer}`;
+    const identityArgs = [...agyArgs, '--settings', buildAgyIdentitySettings()];
+    return { args: ['-p', promptWithFooter, ...identityArgs], loggedArgs: ['-p', `<prompt: ${prompt.length} chars + identity footer: ${identity.footer.length} chars>`, ...identityArgs] };
+  }
+
   return { args: ['-p', prompt, ...agyArgs], loggedArgs: ['-p', `<prompt: ${prompt.length} chars>`, ...agyArgs] };
 }
 

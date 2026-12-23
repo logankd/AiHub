@@ -4,8 +4,8 @@ import { closeSync, existsSync, openSync } from 'node:fs';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { assertRealPathUnder, buildHeadlessCommand, checkLaunchRequest, isAgentId, judgeAgyOutput, judgeClaudeOutput, roleProfiles, writeOutputFile } from '../src/server/agentProfiles.ts';
-import type { AgentResult, HeadlessIdentity, Verdict } from '../src/server/agentProfiles.ts';
+import { agyAgentServerName, agyAgentServerPort, agyAgentToolRules, assertRealPathUnder, buildHeadlessCommand, checkLaunchRequest, isAgentId, judgeAgyOutput, judgeClaudeOutput, roleProfiles, writeOutputFile } from '../src/server/agentProfiles.ts';
+import type { AgentResult, AgyHeadlessIdentity, HeadlessIdentity, Verdict } from '../src/server/agentProfiles.ts';
 import * as config from '../src/server/config.ts';
 import * as diagnostics from '../src/server/diagnostics.ts';
 import { logRunEvent } from '../src/server/runLog.ts';
@@ -109,13 +109,15 @@ try {
   }
 
   const agentToken = process.env.AIHUB_AGENT_TOKEN;
-  let identity: HeadlessIdentity | undefined;
+  let identity: HeadlessIdentity | AgyHeadlessIdentity | undefined;
   if (agentToken !== undefined && checked.tool === 'claude') {
     const mcpConfigPath = join(agentFolder, 'mcp.json');
     const mcpConfig = { mcpServers: { aihub: { type: 'http', url: `http://127.0.0.1:${process.env.AIHUB_PORT ?? 4317}/mcp/agent`, timeout: 5000 } } };
     await writeFile(mcpConfigPath, JSON.stringify(mcpConfig, null, 2));
     const footer = `\n\n---\nYour AiHub identity: agentId ${agentId}, token ${agentToken}. The aihub tools report_progress, send_message, read_messages, list_agents and request_access take this token. Check read_messages at the start and before your final report. Never print the token in your output.\n`;
     identity = { mcpConfigPath, footer };
+  } else if (agentToken !== undefined && checked.tool === 'agy') {
+    identity = buildAgyIdentity(agentId, agentToken);
   }
 
   const fakeCommand = fakePlan === undefined ? undefined : buildFakeCommand(fakePlan);
@@ -265,6 +267,21 @@ try {
   console.error(error instanceof Error ? error.message : String(error));
   await writeRunnerFailure(error);
   process.exit(1);
+}
+
+// C4: an agy run gets the same identity footer as a claude run, naming the account-wide `aihub-agent` MCP server
+// (agy has no per-run MCP config). That registration points at port 4317, so on any other port (a snapshot) the
+// token would be one the 4317 AiHub never issued: the run then gets no identity and reports in its text only.
+function buildAgyIdentity(agentId: string, agentToken: string): AgyHeadlessIdentity | undefined {
+  const runnerPort = Number(process.env.AIHUB_PORT ?? agyAgentServerPort);
+  if (runnerPort !== agyAgentServerPort) {
+    diagnostics.warn('agy_identity_skipped', { agentId, runnerPort, registeredPort: agyAgentServerPort, serverName: agyAgentServerName, reason: `agy reaches AiHub only through the account-wide ${agyAgentServerName} registration on port ${agyAgentServerPort}, which does not know a token issued on port ${runnerPort}`, consequence: 'the agy run starts without the identity footer and the agent tools; it reports access needs under ACCESS REQUESTS' });
+    return undefined;
+  }
+
+  const footer = `\n\n---\nYour AiHub identity: agentId ${agentId}, token ${agentToken}. The tools report_progress, send_message, read_messages, list_agents and request_access of the ${agyAgentServerName} MCP server take this token. Check read_messages at the start and before your final report. Never print the token in your output.\n`;
+  diagnostics.log('agy_identity_added', { agentId, runnerPort, serverName: agyAgentServerName, allowRules: agyAgentToolRules, footerCharacters: footer.length, meaning: 'the agy prompt ends with the identity footer and --settings allows the five agent tools for this run only' });
+  return { footer };
 }
 
 // Writes a failed result.json for a runner error, unless the folder is unknown (the error came before the
