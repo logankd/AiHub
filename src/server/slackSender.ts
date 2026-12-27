@@ -210,6 +210,35 @@ async function runSenderOnce(expectation: SlackSendExpectation, sendId: string, 
   }
 }
 
+async function sendDirectSlack(expectation: SlackSendExpectation, token: string, sendId: string): Promise<SlackSendResult> {
+  const startedAt = Date.now();
+  try {
+    const response = await fetch('https://slack.com/api/chat.postMessage', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json; charset=utf-8',
+      },
+      body: JSON.stringify({ channel: expectation.target, text: expectation.text }),
+      signal: AbortSignal.timeout(senderTimeoutMilliseconds),
+    });
+    const durationMs = Date.now() - startedAt;
+    if (!response.ok) {
+      return { isSuccess: false, reasons: [`Slack chat.postMessage HTTP ${response.status}`], costUsd: 0, durationMs, sendToolUseCount: 1 };
+    }
+
+    const payload = (await response.json()) as { ok?: boolean; error?: string; channel?: string; ts?: string };
+    if (payload.ok !== true) {
+      return { isSuccess: false, reasons: [`Slack chat.postMessage error: ${String(payload.error ?? 'unknown_error')}`], costUsd: 0, durationMs, sendToolUseCount: 1 };
+    }
+
+    diagnostics.log('slack_sender_direct_ok', { sendId, target: expectation.target, sentChannelId: payload.channel, messageTs: payload.ts, durationMs });
+    return { isSuccess: true, reasons: [], costUsd: 0, durationMs, sendToolUseCount: 1, sentChannelId: payload.channel, messageTs: payload.ts };
+  } catch (error) {
+    return { isSuccess: false, reasons: [String(error)], costUsd: 0, durationMs: Date.now() - startedAt, sendToolUseCount: 0 };
+  }
+}
+
 export async function send(request: SlackSendRequest): Promise<SlackSendResult> {
   const expectation = { target: request.target, text: request.text };
   const fakeSendPath = process.env.AIHUB_SLACK_FAKE_SEND;
@@ -221,6 +250,11 @@ export async function send(request: SlackSendRequest): Promise<SlackSendResult> 
   }
 
   const sendId = randomUUID();
+  const directToken = process.env.AIHUB_SLACK_TOKEN?.trim();
+  if (directToken !== undefined && directToken !== '') {
+    return sendDirectSlack(expectation, directToken, sendId);
+  }
+
   let result = await runSenderOnce(expectation, sendId, 1);
   for (let attempt = 2; attempt <= maximumSenderAttempts && !result.isSuccess && result.sendToolUseCount === 0; attempt++) {
     diagnostics.warn('slack_sender_retry', { sendId, attempt, reasons: result.reasons, action: 'the run ended with no send tool call, so nothing was posted; trying once more' });

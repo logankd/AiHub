@@ -1,6 +1,0 @@
-I1207 23:35:04.992988       1 resolver.go:85] Model ID gemini-4-hydrogen-high not in local config, defaulting to CCPA
-I1207 23:35:04.992988       1 resolver.go:111] Model resolved via default
-I1207 23:36:00.000000       1 handler.go:10] HandleUserInput called with text: secret prompt text that must never be logged
-E1207 23:37:15.299152    1638 errorreport.go:282] agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 157h38m51s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 157h38m51s.
-E1207 23:37:15.301312    1638 errorreport.go:282] generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 157h38m51s.: RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 157h38m51s.
-E1207 23:37:15.307898       1 session.go:289] Print mode: run ended with error and no response: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 157h38m51s.

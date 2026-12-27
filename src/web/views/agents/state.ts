@@ -4,6 +4,7 @@ import type { HostedChatRow, RunCard, SessionSummary, SessionView, StoryState, T
 export const hiddenSessionsKey = 'aihub.hiddenSessions';
 export const dismissedAgentsKey = 'aihub.dismissedAgents';
 export const lastFolderKey = 'aihub.lastFolder';
+export const lastToolKey = 'aihub.lastTool';
 export const recentFoldersKey = 'aihub.recentFolders';
 export const selectedPidKey = 'aihub.selectedPid';
 export const agentsWidthKey = 'aihub.agentsWidth';

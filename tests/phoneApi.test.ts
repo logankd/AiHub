@@ -118,12 +118,11 @@ async function startHarness(overrides: Partial<PhoneDataDeps> = {}, isDeviceList
 
 function buildUnlockStub(): Unlock {
   return {
-    status: () => ({ hasPasskey: true, canEnrol: false, isUnlocked: false, unlockedUntil: null }),
+    status: () => ({ hasPassword: true, isUnlocked: false, unlockedUntil: null }),
     isUnlocked: () => false,
-    registrationOptions: async () => ({ refusal: 'enrol_window_closed' }),
-    verifyRegistration: async () => ({ refusal: 'bad_response' }),
-    authenticationOptions: async () => ({ value: { challenge: 'challenge-1' } }),
-    verifyAuthentication: async () => ({ refusal: 'bad_response' }),
+    setPassword: async () => ({ refusal: 'already_set' }),
+    verifyPassword: async () => ({ refusal: 'wrong_password' }),
+    changePassword: async () => ({ refusal: 'wrong_password' }),
     lock: () => false,
   };
 }
@@ -224,24 +223,24 @@ test('phoneApi_UnlockStatusPaired_ReturnsLockedState', async () => {
   const response = await fetch(`${baseUrl}/api/unlock`);
 
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { hasPasskey: true, canEnrol: false, isUnlocked: false, unlockedUntil: null });
+  assert.deepEqual(await response.json(), { hasPassword: true, isUnlocked: false, unlockedUntil: null });
 });
 
-test('phoneApi_UnlockVerifyBadAssertion_Returns403', async () => {
+test('phoneApi_UnlockVerifyWrongPassword_Returns403', async () => {
   const { baseUrl } = await startHarness({}, true, buildUnlockStub());
 
-  const response = await postJson(baseUrl, '/api/unlock/verify', { response: { id: 'made-up' } });
+  const response = await postJson(baseUrl, '/api/unlock/verify', { password: 'wrong' });
 
   assert.equal(response.status, 403);
-  assert.deepEqual(await response.json(), { error: 'bad_response' });
+  assert.deepEqual(await response.json(), { error: 'wrong_password' });
 });
 
-test('phoneApi_UnlockVerifySixBadAssertions_SixthReturns429', async () => {
+test('phoneApi_UnlockVerifySixWrongPasswords_SixthReturns429', async () => {
   const { baseUrl } = await startHarness({}, true, buildUnlockStub());
   const statuses: number[] = [];
 
   for (let attempt = 0; attempt < 6; attempt += 1) {
-    statuses.push((await postJson(baseUrl, '/api/unlock/verify', { response: { id: 'made-up' } })).status);
+    statuses.push((await postJson(baseUrl, '/api/unlock/verify', { password: 'wrong' })).status);
   }
 
   assert.deepEqual(statuses, [403, 403, 403, 403, 403, 429]);
@@ -526,4 +525,167 @@ test('phoneApi_Unsubscribe_RemovesSubscription', async () => {
 
   assert.equal(response.status, 204);
   assert.equal(store.find(device.id), undefined);
+});
+
+test('phoneApi_GetTerminalDefaultsLocked_Returns403', async () => {
+  const { baseUrl } = await startHarness({
+    isUnlocked: () => false,
+    readTerminalDefaults: async () => ({ defaultFolder: 'C:\\Repos\\AiHub', defaultChatTool: 'agy', folders: ['C:\\Repos\\AiHub'] }),
+  });
+
+  const response = await fetch(`${baseUrl}/api/terminals/defaults`);
+  const body = await response.json() as { error: string };
+
+  assert.equal(response.status, 403);
+  assert.equal(body.error, 'remote_terminal_needs_unlock');
+});
+
+test('phoneApi_GetTerminalDefaultsUnlocked_ReturnsDefaults', async () => {
+  const { baseUrl } = await startHarness({
+    isUnlocked: () => true,
+    readTerminalDefaults: async () => ({ defaultFolder: 'C:\\Repos\\AiHub', defaultChatTool: 'agy', folders: ['C:\\Repos\\AiHub'] }),
+  });
+
+  const response = await fetch(`${baseUrl}/api/terminals/defaults`);
+  const body = await response.json() as { defaultFolder: string; defaultChatTool: string; folders: string[] };
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(body, { defaultFolder: 'C:\\Repos\\AiHub', defaultChatTool: 'agy', folders: ['C:\\Repos\\AiHub'] });
+});
+
+test('phoneApi_PostTerminalsLocked_Returns403WithoutCreating', async () => {
+  let createCalls = 0;
+  const { baseUrl } = await startHarness({
+    isUnlocked: () => false,
+    createTerminal: async () => {
+      createCalls += 1;
+      return { pid: 1234, tool: 'claude', cwd: 'C:\\Repos\\AiHub' };
+    },
+  });
+
+  const response = await postJson(baseUrl, '/api/terminals', { cwd: 'C:\\Repos\\AiHub', tool: 'claude' });
+  const body = await response.json() as { error: string };
+
+  assert.equal(response.status, 403);
+  assert.equal(body.error, 'remote_terminal_needs_unlock');
+  assert.equal(createCalls, 0);
+});
+
+test('phoneApi_PostTerminalsUnlocked_CreatesAndReturnsPid', async () => {
+  const createdInputs: { cwd: string; tool: unknown; shouldCreate: boolean; hasCanProceed: boolean }[] = [];
+  const { baseUrl } = await startHarness({
+    isUnlocked: () => true,
+    createTerminal: async input => {
+      createdInputs.push({ cwd: input.cwd, tool: input.tool, shouldCreate: input.shouldCreate, hasCanProceed: typeof input.canProceed === 'function' && input.canProceed() });
+      return { pid: 4321, tool: String(input.tool ?? 'claude'), cwd: input.cwd };
+    },
+  });
+
+  const response = await postJson(baseUrl, '/api/terminals', { cwd: ' C:\\Repos\\AiHub ', tool: 'agy' });
+  const body = await response.json() as { pid: number };
+
+  assert.equal(response.status, 200);
+  assert.deepEqual(body, { pid: 4321 });
+  assert.deepEqual(createdInputs, [{ cwd: 'C:\\Repos\\AiHub', tool: 'agy', shouldCreate: false, hasCanProceed: true }]);
+});
+
+test('phoneApi_PostTerminalsRelativePath_Returns400', async () => {
+  let createCalls = 0;
+  const { baseUrl } = await startHarness({
+    isUnlocked: () => true,
+    createTerminal: async () => {
+      createCalls += 1;
+      return { pid: 1234, tool: 'claude', cwd: '' };
+    },
+  });
+
+  const response = await postJson(baseUrl, '/api/terminals', { cwd: '..\\..\\Windows', tool: 'claude' });
+  const body = await response.json() as { error: string };
+
+  assert.equal(response.status, 400);
+  assert.equal(body.error, 'cwd_not_absolute');
+  assert.equal(createCalls, 0);
+});
+
+test('phoneApi_PostTerminalsUnsafePaths_Returns400', async () => {
+  let createCalls = 0;
+  const { baseUrl } = await startHarness({
+    isUnlocked: () => true,
+    createTerminal: async () => {
+      createCalls += 1;
+      return { pid: 1234, tool: 'claude', cwd: '' };
+    },
+  });
+
+  const unsafePaths = [
+    '\\\\server\\share\\folder',
+    '\\/server/share',
+    '/\\server/share',
+    '\\Windows',
+    '/Windows',
+    'C:\\Repos\\..\\Windows',
+    'C:\\Repos\\AiHub:stream',
+  ];
+  for (const unsafePath of unsafePaths) {
+    const response = await postJson(baseUrl, '/api/terminals', { cwd: unsafePath, tool: 'claude' });
+    const body = await response.json() as { error: string };
+    assert.equal(response.status, 400, unsafePath);
+    assert.equal(body.error, 'cwd_not_absolute', unsafePath);
+  }
+
+  assert.equal(createCalls, 0);
+});
+
+test('phoneApi_PostTerminalsRateLimit_EleventhInMinuteReturns429', async () => {
+  let createCalls = 0;
+  const { baseUrl } = await startHarness({
+    isUnlocked: () => true,
+    createTerminal: async input => {
+      createCalls += 1;
+      return { pid: 5000 + createCalls, tool: 'claude', cwd: input.cwd };
+    },
+  });
+
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const response = await postJson(baseUrl, '/api/terminals', { cwd: 'C:\\Repos\\AiHub', tool: 'claude' });
+    assert.equal(response.status, 200);
+  }
+
+  const eleventh = await postJson(baseUrl, '/api/terminals', { cwd: 'C:\\Repos\\AiHub', tool: 'claude' });
+  const body = await eleventh.json() as { error: string };
+
+  assert.equal(eleventh.status, 429);
+  assert.equal(body.error, 'rate_limited');
+  assert.equal(createCalls, 10);
+});
+
+test('phoneApi_PostTerminalsMissingFolder_Forwards404', async () => {
+  const { baseUrl } = await startHarness({
+    isUnlocked: () => true,
+    createTerminal: async () => ({ status: 404, error: 'folder does not exist' }),
+  });
+
+  const response = await postJson(baseUrl, '/api/terminals', { cwd: 'C:\\Repos\\Missing', tool: 'claude' });
+  const body = await response.json() as { error: string };
+
+  assert.equal(response.status, 404);
+  assert.equal(body.error, 'folder does not exist');
+});
+
+test('phoneApi_PostTerminalsNonBooleanShouldCreate_Returns400', async () => {
+  let createCalls = 0;
+  const { baseUrl } = await startHarness({
+    isUnlocked: () => true,
+    createTerminal: async () => {
+      createCalls += 1;
+      return { pid: 1234, tool: 'claude', cwd: '' };
+    },
+  });
+
+  const response = await postJson(baseUrl, '/api/terminals', { cwd: 'C:\\Repos\\AiHub', shouldCreate: 'yes' });
+  const body = await response.json() as { error: string };
+
+  assert.equal(response.status, 400);
+  assert.equal(body.error, 'should_create_not_boolean');
+  assert.equal(createCalls, 0);
 });

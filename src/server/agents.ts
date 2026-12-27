@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { assertRealPathUnder, buildVisibleArgs, checkLaunchRequest, findResponseProblems, isAgentId, isProcessId, isProcessStartTime, parseAgentResult, resolveOutputPath, roleProfiles, writeOutputFile } from './agentProfiles.ts';
 import type { LaunchRequest } from './agentProfiles.ts';
+import { pathExists } from './asyncFs.ts';
 import * as config from './config.ts';
 import { checkpointCostCache, readCost } from './cost.ts';
 import { pruneIdleCaches } from './idleCaches.ts';
@@ -146,7 +146,7 @@ async function pruneFinishedRecords(trigger: string): Promise<void> {
 }
 
 async function loadRegistry(): Promise<void> {
-  if (existsSync(registryPath)) {
+  if (await pathExists(registryPath)) {
     const text = await readFile(registryPath, 'utf8');
     let records: AgentRecord[] | undefined;
     let problem = '';
@@ -244,7 +244,15 @@ export async function listAgentStatuses(storyId: string, sessionId?: string): Pr
   if (session !== undefined) {
     for (const agent of session.agents.filter(candidate => !registryAgentIds.has(candidate.agentId))) {
       const transcriptPath = await findAgentTranscriptPath(session.sessionId, agent.agentId);
-      const lastActivityMilliseconds = transcriptPath !== undefined && existsSync(transcriptPath) ? (await stat(transcriptPath)).mtimeMs : agent.startedAt;
+      let lastActivityMilliseconds = agent.startedAt;
+      if (transcriptPath !== undefined) {
+        try {
+          lastActivityMilliseconds = (await stat(transcriptPath)).mtimeMs;
+        } catch {
+          // No transcript file yet (or it cannot be read): the agent's start time stands in, as before.
+        }
+      }
+
       const lastEvent = lastEventByAgentId.get(agent.agentId);
       const isLoggedFinished = lastEvent?.kind === 'agent_finished';
       const isRunning = isLoggedFinished ? isResumedAfterFinish(lastEvent, agent.isFinished, lastActivityMilliseconds) : !agent.isFinished;
@@ -618,7 +626,13 @@ async function finaliseFromResult(record: AgentRecord, agentFolder: string, stor
   await assertRealPathUnder(agentFolder, story.root, 'The agent folder');
   const result = parseAgentResult(await readFile(join(agentFolder, 'result.json'), 'utf8'));
   const outputPath = await resolveOutputPath(record.outputPath, join(story.root, story.id));
-  const isOutputPresent = existsSync(outputPath) && (await stat(outputPath)).size > 0;
+  let isOutputPresent = false;
+  try {
+    isOutputPresent = (await stat(outputPath)).size > 0;
+  } catch {
+    isOutputPresent = false;
+  }
+
   await finishRecord(record, result.state, result.reasons.join('; ') || 'finished', {
     exitCode: result.exitCode ?? undefined,
     isOutputPresent,
@@ -642,14 +656,14 @@ async function reconcileUnspawned(record: AgentRecord, isBoot: boolean): Promise
   }
 
   const agentFolder = join(storyFolder, 'agents', record.agentId);
-  if (existsSync(join(agentFolder, 'result.json'))) {
+  if (await pathExists(join(agentFolder, 'result.json'))) {
     await finaliseFromResult(record, agentFolder, story);
     diagnostics.log('agent_unspawned_finished_from_result', { agentId: record.agentId, isBoot });
     return;
   }
 
   const pidPath = join(agentFolder, 'pid.json');
-  if (existsSync(pidPath)) {
+  if (await pathExists(pidPath)) {
     await assertRealPathUnder(agentFolder, story.root, 'The agent folder');
     const pidFile = JSON.parse(await readFile(pidPath, 'utf8'));
     if (pidFile.agentId === record.agentId && isProcessId(pidFile.runnerPid)) {
@@ -744,7 +758,7 @@ async function reconcileRecord(record: AgentRecord, isBoot: boolean, tickProbes:
   }
 
   const agentFolder = join(storyFolder, 'agents', record.agentId);
-  if (existsSync(join(agentFolder, 'result.json'))) {
+  if (await pathExists(join(agentFolder, 'result.json'))) {
     try {
       await finaliseFromResult(record, agentFolder, story);
     } catch (error) {
@@ -781,7 +795,7 @@ async function reconcileRecord(record: AgentRecord, isBoot: boolean, tickProbes:
     const startOffsetMilliseconds = Date.parse(probe.startTime) - Date.parse(spawnedAt);
     const isStartInWindow = Math.abs(startOffsetMilliseconds) <= adoptionWindowMilliseconds;
     let pidFile: { runnerPid?: unknown } | undefined;
-    if (existsSync(pidPath)) {
+    if (await pathExists(pidPath)) {
       await assertRealPathUnder(agentFolder, story.root, 'The agent folder');
       pidFile = JSON.parse(await readFile(pidPath, 'utf8'));
     }
@@ -808,7 +822,7 @@ async function reconcileRecord(record: AgentRecord, isBoot: boolean, tickProbes:
       await logRunEvent(storyFolder, story.id, 'aihub', 'adopted', { agentId: record.agentId, role: record.role, runnerPid: record.pid, startTime: record.pidStartTime, text: `AiHub adopted the running ${record.role} run ${record.agentId} after a restart` });
     }
 
-    const outputStats = await Promise.all(['stdout.txt', 'stderr.txt'].map(fileName => join(agentFolder, fileName)).filter(filePath => existsSync(filePath)).map(filePath => stat(filePath)));
+    const outputStats = (await Promise.all(['stdout.txt', 'stderr.txt'].map(fileName => stat(join(agentFolder, fileName)).catch(() => undefined)))).filter(fileStat => fileStat !== undefined);
     const latestMilliseconds = Math.max(0, ...outputStats.map(fileStat => fileStat.mtimeMs));
     if (latestMilliseconds > Date.parse(record.lastActivityAt)) {
       record.lastActivityAt = new Date(latestMilliseconds).toISOString();
@@ -849,7 +863,7 @@ async function reconcileRecord(record: AgentRecord, isBoot: boolean, tickProbes:
 
   const deadPid = record.pid;
   const oldPidPath = join(agentFolder, 'pid.json');
-  if (existsSync(oldPidPath)) {
+  if (await pathExists(oldPidPath)) {
     await rename(oldPidPath, join(agentFolder, `pid.${deadPid}.json`));
   }
 

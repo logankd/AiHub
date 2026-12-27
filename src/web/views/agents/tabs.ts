@@ -2,7 +2,7 @@ import { showConfirm } from '../../shared/dialog.ts';
 import { createElement } from '../../shared/dom.ts';
 import { readStringSet, writeStringSet } from '../../shared/storage.ts';
 import type { SessionView } from '../../shared/types.ts';
-import { readAgyQuotaText, readAgyQuotaTitle, readChatCostText, readChatCostTitle } from './chatExtras.ts';
+import { readChatCostText, readChatCostTitle } from './chatExtras.ts';
 import { tabsElement } from './elements.ts';
 import { describeChatStatus } from './format.ts';
 import { startNewChat } from './newChat.ts';
@@ -28,8 +28,6 @@ export function renderTabs(visibleSessions: SessionView[]): void {
     return agentsState.pendingResumes.has(session.pid) ? `${label}${waitingSuffix}` : label;
   });
   const costTexts = visibleSessions.map(session => readChatCostText(session.sessionId));
-  const quotaNow = new Date();
-  const quotaTexts = visibleSessions.map(session => (session.tool === 'agy' ? readAgyQuotaText(quotaNow) : undefined));
   const signature = JSON.stringify([
     agentsState.selectedPid,
     tabLabels,
@@ -37,7 +35,6 @@ export function renderTabs(visibleSessions: SessionView[]): void {
     attentionFlags,
     badges,
     costTexts,
-    quotaTexts,
   ]);
   if (signature === agentsState.tabsSignature) {
     return;
@@ -97,13 +94,6 @@ export function renderTabs(visibleSessions: SessionView[]): void {
       const costElement = createElement('span', 'tab-cost', costText);
       costElement.title = readChatCostTitle(session.sessionId) ?? '';
       tabButton.append(costElement);
-    }
-
-    const quotaText = quotaTexts[sessionIndex];
-    if (quotaText !== undefined) {
-      const quotaElement = createElement('span', 'tab-quota', quotaText);
-      quotaElement.title = readAgyQuotaTitle(quotaNow) ?? '';
-      tabButton.append(quotaElement);
     }
 
     const badge = badges[sessionIndex];

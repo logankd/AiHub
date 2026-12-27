@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { readCost } from './cost.ts';
 import type { ModelPrice } from './config.ts';
@@ -8,6 +7,7 @@ import { dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from 
 import { agentResumeSlackMilliseconds, logEvidence } from './runLog.ts';
 import type { RunEvent } from './runLog.ts';
 import { findSessionTranscript } from './sessionTranscript.ts';
+import type { SessionTool } from './sessionTranscript.ts';
 
 const lastShapeKeyByStoryFolder = new Map<string, { shapeKey: string; lastUsedAt: number }>();
 
@@ -60,11 +60,17 @@ export async function readAgentCost(agentId: string, event: RunEvent & Record<st
     unpricedModels: eventCostUsd === undefined ? [typeof event.model === 'string' ? event.model : 'unknown model'] : [],
     source: 'agent_finished event',
   };
-  if (typeof event.transcriptPath !== 'string' || !existsSync(event.transcriptPath)) {
+  if (typeof event.transcriptPath !== 'string') {
     return eventCost;
   }
 
-  const transcriptModifiedMilliseconds = (await stat(event.transcriptPath)).mtimeMs;
+  let transcriptModifiedMilliseconds: number;
+  try {
+    transcriptModifiedMilliseconds = (await stat(event.transcriptPath)).mtimeMs;
+  } catch {
+    return eventCost;
+  }
+
   if (transcriptModifiedMilliseconds <= Date.parse(event.ts) + agentResumeSlackMilliseconds) {
     return eventCost;
   }
@@ -96,7 +102,7 @@ export async function readStoryCost(story: { id: string; folder: string }, runEv
   const parts: StoryCostPart[] = [];
   const missingSessionIds: string[] = [];
   const unpricedModels = new Set<string>();
-  const sessionTools: Record<string, string> = {};
+  const sessionTools: Record<string, SessionTool> = {};
 
   for (const sessionId of sessionIds) {
     const transcript = await findSessionTranscript(sessionId);

@@ -1,4 +1,4 @@
-import { posix } from 'node:path';
+import { isAbsolute, posix } from 'node:path';
 import express, { Router } from 'express';
 import type { ErrorRequestHandler, Request, Response } from 'express';
 import { setCallerKind } from './callerKind.ts';
@@ -13,6 +13,23 @@ import type { Unlock } from './unlock.ts';
 
 type AsyncHandler = (request: Request, response: Response) => Promise<void>;
 
+export interface TerminalDefaults {
+  defaultFolder: string;
+  defaultChatTool: 'claude' | 'agy';
+  folders: string[];
+}
+
+export type CreateTerminalResult =
+  | { pid: number; tool: string; cwd: string }
+  | { status: number; error: string };
+
+export interface CreateTerminalInput {
+  cwd: string;
+  tool: unknown;
+  shouldCreate: boolean;
+  canProceed?: () => boolean;
+}
+
 export interface PhoneDataDeps {
   buildNeedsResponse: () => Promise<{ capabilities: object }>;
   answerHandler: AsyncHandler;
@@ -23,6 +40,8 @@ export interface PhoneDataDeps {
   registerEventRoutes: (mount: Router) => void;
   isUnlocked: (deviceId: string) => boolean;
   readTheme?: () => string;
+  readTerminalDefaults?: () => Promise<TerminalDefaults>;
+  createTerminal?: (input: CreateTerminalInput) => Promise<CreateTerminalResult>;
 }
 
 interface PhoneApiDeps {
@@ -59,6 +78,29 @@ const cspContentTypes = ['application/csp-report', 'application/reports+json'];
 const cspReportsPerMinute = 30;
 const cspWindowMilliseconds = 60000;
 const maximumFieldLength = 200;
+const maximumFolderPathLength = 1000;
+const windowsDrivePathPattern = /^[A-Za-z]:[\\/]/;
+const parentTraversalSegmentPattern = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+const controlCharacterPattern = /[\x00-\x1f]/;
+const uncOrMixedSlashPrefixPattern = /^[\\/]{2}/;
+const remoteTerminalsPerMinute = 10;
+const remoteTerminalWindowMilliseconds = 60000;
+
+function isSafeAbsoluteFolderPath(folderPath: string): boolean {
+  if (folderPath === '' || folderPath.length > maximumFolderPathLength) {
+    return false;
+  }
+
+  if (controlCharacterPattern.test(folderPath) || uncOrMixedSlashPrefixPattern.test(folderPath) || parentTraversalSegmentPattern.test(folderPath)) {
+    return false;
+  }
+
+  if (process.platform === 'win32') {
+    return windowsDrivePathPattern.test(folderPath) && folderPath.indexOf(':', 2) === -1;
+  }
+
+  return isAbsolute(folderPath);
+}
 
 function readText(value: unknown): string {
   return typeof value === 'string' ? value.slice(0, maximumFieldLength) : '';
@@ -138,17 +180,17 @@ function mountUnlockRoutes(router: Router, deps: PhoneApiDeps, unlock: Unlock): 
   }
 
   function refuseRateLimited(response: Response, deviceId: string): void {
-    diagnostics.warn('unlock_refused', { deviceId, reason: 'rate_limited', limit: unlockFailuresPerWindow, windowMilliseconds: unlockFailureWindowMilliseconds, meaning: 'this phone failed the passkey check too often in five minutes, so the attempt was refused without checking', action: 'wait five minutes before trying again' });
+    diagnostics.warn('unlock_refused', { deviceId, reason: 'rate_limited', limit: unlockFailuresPerWindow, windowMilliseconds: unlockFailureWindowMilliseconds, meaning: 'this phone failed the password check too often in five minutes, so the attempt was refused without checking', action: 'wait five minutes before trying again' });
     response.status(429).json({ error: 'rate_limited' });
   }
 
-  function readVerifyBody(request: Request, response: Response, deviceId: string): unknown {
-    if (!isPlainObject(request.body) || !isPlainObject(request.body.response)) {
-      refuseBody(response, 'body_needs_response', 'unlock_refused', { deviceId }, 'send { response: <the passkey result object> }');
+  function readPasswordField(request: Request, response: Response, deviceId: string, field = 'password'): string | undefined {
+    if (!isPlainObject(request.body) || typeof request.body[field] !== 'string') {
+      refuseBody(response, `body_needs_${field}`, 'unlock_refused', { deviceId }, `send { ${field}: string }`);
       return undefined;
     }
 
-    return request.body.response;
+    return request.body[field];
   }
 
   router.get('/api/unlock', (_request, response) => {
@@ -158,60 +200,26 @@ function mountUnlockRoutes(router: Router, deps: PhoneApiDeps, unlock: Unlock): 
     }
   });
 
-  router.post('/api/unlock/register/options', async (_request, response) => {
+  router.post('/api/unlock/setup', async (request, response) => {
     const device = readDevice(response);
     if (device === undefined) {
       return;
     }
 
-    const result = await unlock.registrationOptions(device.id);
+    const password = readPasswordField(request, response, device.id);
+    if (password === undefined) {
+      return;
+    }
+
+    const result = await unlock.setPassword(device.id, password);
     if ('refusal' in result) {
-      response.status(403).json({ error: result.refusal });
+      const status = result.refusal === 'password_too_short' || result.refusal === 'password_too_long' ? 400 : 403;
+      response.status(status).json({ error: result.refusal });
       return;
     }
 
-    response.json(result.value);
-  });
-
-  router.post('/api/unlock/register/verify', async (request, response) => {
-    const device = readDevice(response);
-    if (device === undefined) {
-      return;
-    }
-
-    if (isRateLimited(device.id)) {
-      refuseRateLimited(response, device.id);
-      return;
-    }
-
-    const body = readVerifyBody(request, response, device.id);
-    if (body === undefined) {
-      return;
-    }
-
-    const result = await unlock.verifyRegistration(device.id, body);
-    if ('refusal' in result) {
-      recordFailure(device.id);
-      response.status(403).json({ error: result.refusal });
-      return;
-    }
-
+    failuresByDevice.delete(device.id);
     response.json(unlock.status(device.id));
-  });
-
-  router.post('/api/unlock/options', async (_request, response) => {
-    const device = readDevice(response);
-    if (device === undefined) {
-      return;
-    }
-
-    const result = await unlock.authenticationOptions(device.id);
-    if ('refusal' in result) {
-      response.status(403).json({ error: result.refusal });
-      return;
-    }
-
-    response.json(result.value);
   });
 
   router.post('/api/unlock/verify', async (request, response) => {
@@ -225,12 +233,12 @@ function mountUnlockRoutes(router: Router, deps: PhoneApiDeps, unlock: Unlock): 
       return;
     }
 
-    const body = readVerifyBody(request, response, device.id);
-    if (body === undefined) {
+    const password = readPasswordField(request, response, device.id);
+    if (password === undefined) {
       return;
     }
 
-    const result = await unlock.verifyAuthentication(device.id, body);
+    const result = await unlock.verifyPassword(device.id, password);
     if ('refusal' in result) {
       recordFailure(device.id);
       response.status(403).json({ error: result.refusal });
@@ -241,14 +249,48 @@ function mountUnlockRoutes(router: Router, deps: PhoneApiDeps, unlock: Unlock): 
     response.json(unlock.status(device.id));
   });
 
-  router.post('/api/unlock/lock', (_request, response) => {
+  router.post('/api/unlock/change', async (request, response) => {
     const device = readDevice(response);
     if (device === undefined) {
       return;
     }
 
-    unlock.lock(device.id);
+    if (isRateLimited(device.id)) {
+      refuseRateLimited(response, device.id);
+      return;
+    }
+
+    const currentPassword = readPasswordField(request, response, device.id, 'currentPassword');
+    if (currentPassword === undefined) {
+      return;
+    }
+
+    const newPassword = readPasswordField(request, response, device.id, 'newPassword');
+    if (newPassword === undefined) {
+      return;
+    }
+
+    const result = await unlock.changePassword(device.id, currentPassword, newPassword);
+    if ('refusal' in result) {
+      if (result.refusal === 'wrong_password') {
+        recordFailure(device.id);
+      }
+
+      const status = result.refusal === 'password_too_short' || result.refusal === 'password_too_long' ? 400 : 403;
+      response.status(status).json({ error: result.refusal });
+      return;
+    }
+
+    failuresByDevice.delete(device.id);
     response.json(unlock.status(device.id));
+  });
+
+  router.post('/api/unlock/lock', (_request, response) => {
+    const device = readDevice(response);
+    if (device !== undefined) {
+      unlock.lock(device.id);
+      response.json(unlock.status(device.id));
+    }
   });
 }
 
@@ -333,6 +375,103 @@ function mountDataRoutes(router: Router, deps: PhoneApiDeps, data: PhoneDataDeps
     response.json({ theme: data.readTheme?.() ?? 'system' });
   });
 
+  if (data.readTerminalDefaults !== undefined) {
+    const readDefaults = data.readTerminalDefaults;
+    router.get('/api/terminals/defaults', async (_request, response) => {
+      const device = readDevice(response);
+      if (device === undefined) {
+        return;
+      }
+
+      if (!data.isUnlocked(device.id)) {
+        diagnostics.warn('remote_terminal_defaults_needs_unlock', { deviceId: device.id, meaning: 'reading new-chat defaults from a locked phone was refused', action: 'unlock the phone with its password first' });
+        response.status(403).json({ error: 'remote_terminal_needs_unlock' });
+        return;
+      }
+
+      response.json(await readDefaults());
+    });
+  }
+
+  if (data.createTerminal !== undefined) {
+    const createTerminal = data.createTerminal;
+    const launchesByDevice = new Map<string, { windowStartedAt: number; launches: number }>();
+
+    function isLaunchRateLimited(deviceId: string): boolean {
+      const now = deps.readNow();
+      const record = launchesByDevice.get(deviceId);
+      if (record === undefined || now - record.windowStartedAt >= remoteTerminalWindowMilliseconds) {
+        launchesByDevice.set(deviceId, { windowStartedAt: now, launches: 1 });
+        return false;
+      }
+
+      if (record.launches >= remoteTerminalsPerMinute) {
+        return true;
+      }
+
+      record.launches += 1;
+      return false;
+    }
+
+    router.post('/api/terminals', async (request, response) => {
+      const device = readDevice(response);
+      if (device === undefined) {
+        return;
+      }
+
+      if (!isPlainObject(request.body)) {
+        refuseBody(response, 'body_not_object', 'remote_terminal_refused', { deviceId: device.id }, 'send { cwd: string, tool?: string, shouldCreate?: boolean }');
+        return;
+      }
+
+      if (!data.isUnlocked(device.id)) {
+        diagnostics.warn('remote_terminal_needs_unlock', { deviceId: device.id, meaning: 'starting a new chat from a locked phone was refused; a chat runs commands on the desk machine', action: 'unlock the phone with its password first' });
+        response.status(403).json({ error: 'remote_terminal_needs_unlock' });
+        return;
+      }
+
+      const rawCwd = request.body.cwd;
+      if (typeof rawCwd !== 'string') {
+        refuseBody(response, 'cwd_not_string', 'remote_terminal_refused', { deviceId: device.id, cwdType: typeof rawCwd }, 'send an absolute folder path in cwd');
+        return;
+      }
+
+      const cwd = rawCwd.trim();
+      if (!isSafeAbsoluteFolderPath(cwd)) {
+        refuseBody(response, 'cwd_not_absolute', 'remote_terminal_refused', { deviceId: device.id, cwdLength: cwd.length }, 'send a local absolute folder path in cwd');
+        return;
+      }
+
+      const requestedTool = request.body.tool;
+      if (requestedTool !== undefined && typeof requestedTool !== 'string') {
+        refuseBody(response, 'tool_not_string', 'remote_terminal_refused', { deviceId: device.id, toolType: typeof requestedTool }, 'send tool as claude or agy');
+        return;
+      }
+
+      const requestedShouldCreate = request.body.shouldCreate;
+      if (requestedShouldCreate !== undefined && typeof requestedShouldCreate !== 'boolean') {
+        refuseBody(response, 'should_create_not_boolean', 'remote_terminal_refused', { deviceId: device.id, shouldCreateType: typeof requestedShouldCreate }, 'send shouldCreate as a boolean');
+        return;
+      }
+
+      if (isLaunchRateLimited(device.id)) {
+        diagnostics.warn('remote_terminal_rate_limited', { deviceId: device.id, limit: remoteTerminalsPerMinute, windowMilliseconds: remoteTerminalWindowMilliseconds, meaning: 'this phone asked to start too many chats in one minute, so the request was refused', action: 'wait a minute before starting another chat' });
+        response.status(429).json({ error: 'rate_limited' });
+        return;
+      }
+
+      const result = await createTerminal({ cwd, tool: requestedTool, shouldCreate: requestedShouldCreate === true, canProceed: () => data.isUnlocked(device.id) });
+      if ('error' in result) {
+        diagnostics.warn('remote_terminal_refused', { deviceId: device.id, status: result.status, reason: result.error, meaning: 'the new chat request was refused', action: 'check the folder path and tool name' });
+        response.status(result.status).json({ error: result.error });
+        return;
+      }
+
+      diagnostics.log('remote_terminal_created', { deviceId: device.id, pid: result.pid, tool: result.tool, cwd: result.cwd, meaning: 'a paired unlocked phone started a new hosted chat' });
+      response.json({ pid: result.pid });
+    });
+  }
+
   router.post('/api/needs/seen', async (request, response) => {
     const device = readDevice(response);
     if (device === undefined) {
@@ -364,7 +503,7 @@ function mountDataRoutes(router: Router, deps: PhoneApiDeps, data: PhoneDataDeps
     }
 
     if (request.body.text !== undefined && !data.isUnlocked(device.id)) {
-      diagnostics.warn('remote_reply_needs_unlock', { deviceId: device.id, story: request.params.story, itemId: request.params.id, textType: typeof request.body.text, meaning: 'free text from a locked phone was refused; orchestrators read a reply as the user\'s own words', action: 'unlock the phone with a passkey, or answer with a numbered option' });
+      diagnostics.warn('remote_reply_needs_unlock', { deviceId: device.id, story: request.params.story, itemId: request.params.id, textType: typeof request.body.text, meaning: 'free text from a locked phone was refused; orchestrators read a reply as the user\'s own words', action: 'unlock the phone with its password, or answer with a numbered option' });
       response.status(403).json({ error: 'remote_reply_needs_unlock' });
       return;
     }
@@ -395,7 +534,7 @@ function mountDataRoutes(router: Router, deps: PhoneApiDeps, data: PhoneDataDeps
 
     const reason = request.body.reason;
     if (reason !== undefined && reason !== '' && !data.isUnlocked(device.id)) {
-      diagnostics.warn('remote_answer_text_needs_unlock', { deviceId: device.id, story: request.params.story, requestId: request.params.id, reasonType: typeof reason, meaning: 'an answer reason from a locked phone was refused; orchestrators read a reason as the user\'s own words', action: 'unlock the phone with a passkey, or use the bare approve or refuse buttons' });
+      diagnostics.warn('remote_answer_text_needs_unlock', { deviceId: device.id, story: request.params.story, requestId: request.params.id, reasonType: typeof reason, meaning: 'an answer reason from a locked phone was refused; orchestrators read a reason as the user\'s own words', action: 'unlock the phone with its password, or use the bare approve or refuse buttons' });
       response.status(403).json({ error: 'remote_answer_text_needs_unlock' });
       return;
     }

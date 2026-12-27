@@ -72,8 +72,8 @@ function buildInput(path: string, overrides: OutgoingHttpHeaders = {}) {
   return { method: 'GET', path, headers: headers as IncomingHttpHeaders, rawHeaders: toRawHeaders(headers), isUpgrade: true };
 }
 
-function decide(path: string, overrides: OutgoingHttpHeaders = {}, isClaudeChat: (pid: number) => boolean = pid => pid === 42) {
-  return decideRemoteAttach(buildInput(path, overrides), { settings, deviceStore, isClaudeChat });
+function decide(path: string, overrides: OutgoingHttpHeaders = {}, isChatTerminal: (pid: number) => boolean = pid => pid === 42) {
+  return decideRemoteAttach(buildInput(path, overrides), { settings, deviceStore, isChatTerminal, readTerminalKind: pid => (isChatTerminal(pid) ? 'claude' : undefined) });
 }
 
 async function waitFor(isDone: () => boolean, description: string): Promise<void> {
@@ -140,13 +140,13 @@ test('decideRemoteAttach_WrongLogin_Refused', () => {
 
 test('decideRemoteAttach_ShellPid_RefusedNotClaudeChat', () => {
   const decision = decide('/pty?pid=7');
-  assert.equal(decision.isAllowed === false && decision.reason, 'not_claude_chat');
+  assert.equal(decision.isAllowed === false && decision.reason, 'not_chat_terminal');
   assert.equal(decision.isAllowed === false && decision.pid, 7);
 });
 
 test('decideRemoteAttach_UnknownPid_Refused', () => {
-  const decision = decide('/pty?pid=99999999', {}, terminals.isClaudeChat);
-  assert.equal(decision.isAllowed === false && decision.reason, 'not_claude_chat');
+  const decision = decide('/pty?pid=99999999', {}, terminals.isChatTerminal);
+  assert.equal(decision.isAllowed === false && decision.reason, 'not_chat_terminal');
 });
 
 test('attach_CanWriteFalse_InputNotWrittenToPty', async () => {
@@ -200,7 +200,7 @@ test('attach_NoOptions_DeskBehaviourUnchanged', async () => {
     assert.equal(terminal.mirror.screen.cols, 50);
     desk.sendInput('x');
     await waitFor(() => desk.receivedText().includes('GOT:78'), 'the typed input to arrive');
-    assert.equal(terminals.isClaudeChat(terminal.pid), false);
+    assert.equal(terminals.isChatTerminal(terminal.pid), false);
   } finally {
     await stopChild(terminal);
   }
@@ -221,7 +221,7 @@ test('registerRemotePty_RevokedBeforeUpgradeCallback_SocketClosed', async () => 
   };
   const attachedPids: number[] = [];
   const server: Server = createServer();
-  registerRemotePty(server, { settings, deviceStore: revokingStore, isClaudeChat: () => true, attach: pid => { attachedPids.push(pid); }, isUnlocked: () => false });
+  registerRemotePty(server, { settings, deviceStore: revokingStore, isChatTerminal: () => true, readTerminalKind: () => 'claude', attach: pid => { attachedPids.push(pid); }, isUnlocked: () => false });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
   try {
@@ -249,7 +249,7 @@ async function startPtyServer(attach: (pid: number, socket: WebSocket, options: 
   const added = await ownStore.add({ tokenHash: hashToken(token), label: 'Own phone', lifetimeMilliseconds: 3600000 });
   assert.ok('device' in added);
   const server: Server = createServer();
-  registerRemotePty(server, { settings, deviceStore: ownStore, isClaudeChat: () => true, attach, isUnlocked: () => false });
+  registerRemotePty(server, { settings, deviceStore: ownStore, isChatTerminal: () => true, readTerminalKind: () => 'claude', attach, isUnlocked: () => false });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
   const client = new WebSocketClient(`ws://127.0.0.1:${port}/pty?pid=5`, { headers: buildServeHeaders('GET', { origin: `https://${testRemoteHost}`, cookie: `${deviceCookieName}=${token}` }) });

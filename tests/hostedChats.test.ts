@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { addChat, applyExit, bindSessions, buildChatExited, buildHostedChatRows, buildReadoptCommand, filterLoadedChats, markLiveAtShutdown, selectReadopt } from '../src/server/hostedChats.ts';
+import { addChat, applyExit, bindSessions, buildChatExited, buildHostedChatRows, buildReadoptArgs, buildReadoptCommand, filterLoadedChats, markLiveAtShutdown, selectReadopt } from '../src/server/hostedChats.ts';
 import type { HostedChat } from '../src/server/hostedChats.ts';
 
 const samplePid = 1001;
@@ -20,7 +20,7 @@ test('filterLoadedChats_BadSessionIdOrCwdOrStory_DropsThoseEntries', () => {
 
   const result = filterLoadedChats([goodEntry, badSessionEntry, badCwdEntry, badStoryEntry]);
 
-  assert.deepEqual(result.kept, [goodEntry]);
+  assert.deepEqual(result.kept, [{ ...goodEntry, tool: 'claude' }]);
   assert.deepEqual(result.dropped.map(drop => drop.entry.pid), [1002, 1003, 1004]);
 });
 
@@ -131,6 +131,34 @@ test('selectReadopt_LiveAtShutdownEntry_Resumes', () => {
   assert.deepEqual(selection.toLose, []);
 });
 
+test('selectReadopt_AgyEntryWithTranscript_Resumes', () => {
+  const entry: HostedChat = { ...liveChat(samplePid, '00000000-0000-4000-8000-000000000002'), state: 'live_at_shutdown', tool: 'agy' };
+
+  const selection = selectReadopt([entry], allPass);
+
+  assert.deepEqual(selection.toResume, [entry]);
+  assert.deepEqual(selection.toLose, []);
+});
+
+test('buildReadoptArgs_AgyWithPrompt_HasConversationAndInteractivePrompt', () => {
+  const args = buildReadoptArgs('agy', 'sample-session', true);
+
+  assert.deepEqual(args.slice(0, 4), ['--conversation', 'sample-session', '-i', args[3]]);
+  assert.equal(args.length, 4);
+});
+
+test('buildReadoptArgs_AgyNoPrompt_HasConversationOnly', () => {
+  assert.deepEqual(buildReadoptArgs('agy', 'sample-session', false), ['--conversation', 'sample-session']);
+});
+
+test('buildReadoptArgs_Claude_Unchanged', () => {
+  const withPrompt = buildReadoptArgs('claude', 'sample-session', true);
+
+  assert.deepEqual(withPrompt.slice(0, 2), ['--resume', 'sample-session']);
+  assert.equal(withPrompt.length, 3);
+  assert.deepEqual(buildReadoptArgs('claude', 'sample-session', false), ['--resume', 'sample-session']);
+});
+
 test('selectReadopt_LostEntry_NotResumed', () => {
   const lostEntry: HostedChat = { ...liveChat(samplePid, 'sample-session'), state: 'lost', lostReason: 'sample' };
 
@@ -190,6 +218,42 @@ test('buildHostedChatRows_LostEntryWithoutSessionId_ReturnsNoRow', () => {
   const rows = buildHostedChatRows([lostEntry], [], [], []);
 
   assert.deepEqual(rows, []);
+});
+
+test('filterLoadedChats_EntryWithoutTool_LoadsAsClaude', () => {
+  const result = filterLoadedChats([liveChat(samplePid)]);
+
+  assert.deepEqual(result.dropped, []);
+  assert.equal(result.kept[0].tool, 'claude');
+});
+
+test('filterLoadedChats_UnknownTool_DropsEntry', () => {
+  const unknownToolEntry = { ...liveChat(samplePid), tool: 'gpt' as unknown as 'claude' };
+
+  const result = filterLoadedChats([unknownToolEntry]);
+
+  assert.deepEqual(result.kept, []);
+  assert.equal(result.dropped[0].reason, 'the tool is not claude or agy');
+});
+
+test('bindSessions_AgyPtyPidMatches_SetsConversationId', () => {
+  const agyEntry: HostedChat = { ...liveChat(samplePid), tool: 'agy' };
+  const conversationId = '99999999-2222-3333-4444-555555555555';
+
+  const bound = bindSessions([agyEntry], [{ pid: samplePid, sessionId: conversationId }]);
+
+  assert.equal(bound.isChanged, true);
+  assert.equal(bound.entries[0].sessionId, conversationId);
+  assert.equal(bound.entries[0].tool, 'agy');
+});
+
+test('buildHostedChatRows_AgyEntry_RowHasToolAgy', () => {
+  const agyEntry: HostedChat = { ...liveChat(samplePid), tool: 'agy' };
+
+  const rows = buildHostedChatRows([agyEntry], [], [], []);
+
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].tool, 'agy');
 });
 
 test('buildReadoptCommand_SessionId_ArgsHaveResumeAndPrompt', () => {

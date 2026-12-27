@@ -10,9 +10,11 @@ import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { WebSocketServer } from 'ws';
-import { answerRun } from './answerRun.ts';
+import { answerRun, answerRunWithAgy } from './answerRun.ts';
+import { directConnectorRun, hasDirectConnectorCredentials } from './directConnectors.ts';
 import { readRequestedTool } from './chatTool.ts';
-import { agySource, agyTranscriptPath, findAgyTerminalPid, isAgyConversation, isConversationId, lookUpAgyExecutable, readConversationTranscript } from './sources/agySource.ts';
+import type { CreateTerminalInput, CreateTerminalResult, TerminalDefaults } from './phoneApi.ts';
+import { agyDirectCommand, agySource, agyTranscriptPath, findAgyTerminalPid, isAgyConversation, isConversationId, lookUpAgyExecutable, readConversationTranscript } from './sources/agySource.ts';
 import { claudeExecutablePath, claudeSource, findTranscriptPath, isPidAlive, listSessionsShared, resolveClaudeExecutable, sessionIdPattern } from './sources/claudeSource.ts';
 import { mapProgressByRowId, orchestratorName } from './agentComms.ts';
 import type { CommsItem, StoryRef } from './agentComms.ts';
@@ -54,7 +56,6 @@ import { startBriefScheduler } from './briefScheduler.ts';
 import * as slackSender from './slackSender.ts';
 import { fetchRunReadLimit } from './spendReport.ts';
 import { registerSpendRoutes } from './spendRoutes.ts';
-import { registerAgyQuotaRoutes } from './agyQuota.ts';
 import { registerSessionCostRoutes } from './sessionCostRoutes.ts';
 import { readSessionCost } from './sessionTranscript.ts';
 import { readAgentCost, readStoryCost } from './storyCost.ts';
@@ -487,6 +488,11 @@ if (hubStoreHolder.store !== undefined) {
         return connectorRun({ calls, runId, stage, cuts, executable: process.execPath, executableArgs: [fakeClaudePath] });
       }
 
+      const defaultTool = config.readDefaultChatTool((await config.readConfig()).config);
+      if (hasDirectConnectorCredentials() || defaultTool === 'agy') {
+        return directConnectorRun({ calls, runId, stage });
+      }
+
       let executable: string;
       try {
         executable = claudeExecutablePath();
@@ -519,9 +525,14 @@ if (hubStoreHolder.store !== undefined) {
         runId,
         seenAt: startedAt,
         retentionDays,
-        runSummary: prompt => {
+        runSummary: async prompt => {
           if (fakeClaudePath !== undefined && fakeSummaryFixturePath !== undefined) {
             return answerRun({ prompt, runId, executable: process.execPath, executableArgs: [fakeClaudePath], extraEnv: { AIHUB_FAKE_CLAUDE_FIXTURE: fakeSummaryFixturePath } });
+          }
+
+          const defaultTool = config.readDefaultChatTool((await config.readConfig()).config);
+          if (defaultTool === 'agy') {
+            return answerRunWithAgy({ prompt, runId, executable: agyDirectCommand([]).file });
           }
 
           return answerRun({ prompt, runId, executable: claudeExecutablePath() });
@@ -953,8 +964,6 @@ registerSpendRoutes(app, {
 
 registerSessionCostRoutes(app, { readPrices: async () => (await config.readConfig()).config.prices });
 
-registerAgyQuotaRoutes(app, { listStories: stories.listStories });
-
 const buildSessionsResponse = createSharedMemo('sessions', () => buildSessionsResponseFresh(), sharedReadMilliseconds);
 
 app.get('/api/sessions', async (_request, response) => {
@@ -1153,38 +1162,72 @@ app.get('/api/agents/:id/run', async (request, response) => {
   response.json(detail);
 });
 
-app.post('/api/terminals', async (request, response) => {
-  const cwd = request.body.cwd;
+async function readTerminalDefaults(): Promise<TerminalDefaults> {
+  const runningTerminals = terminals.list();
+  const runningShell = runningTerminals.find(terminal => terminal.kind === 'shell');
+  const { config: currentConfig } = await config.readConfig();
+  const defaultFolder = runningShell?.cwd ?? '';
+  const liveChatFolders = runningTerminals.filter(terminal => terminal.kind === 'claude' || terminal.kind === 'agy').map(terminal => terminal.cwd);
+  const folders = [...new Set([defaultFolder, ...liveChatFolders].filter(folder => folder !== ''))].slice(0, 8);
+  return { defaultFolder, defaultChatTool: config.readDefaultChatTool(currentConfig), folders };
+}
+
+async function launchChatTerminal(input: CreateTerminalInput): Promise<CreateTerminalResult> {
+  const cwd = input.cwd;
   if (typeof cwd !== 'string') {
-    response.status(400).json({ error: notDirectoryError });
-    return;
+    return { status: 400, error: notDirectoryError };
+  }
+
+  const requestedTool = input.tool ?? claudeSource.tool;
+  const source = typeof requestedTool === 'string' ? sources.find(candidate => candidate.tool === requestedTool) : undefined;
+  if (source === undefined) {
+    return { status: 400, error: 'unknown tool' };
   }
 
   if (!(await pathExists(cwd))) {
-    if (request.body.shouldCreate !== true) {
-      response.status(404).json({ error: missingFolderError });
-      return;
+    if (!input.shouldCreate) {
+      return { status: 404, error: missingFolderError };
+    }
+
+    if (input.canProceed !== undefined && !input.canProceed()) {
+      return { status: 403, error: 'remote_terminal_needs_unlock' };
     }
 
     await mkdir(cwd, { recursive: true });
   }
 
   if (!(await isDirectoryPath(cwd))) {
-    response.status(400).json({ error: notDirectoryError });
-    return;
+    return { status: 400, error: notDirectoryError };
   }
 
-  const requestedTool = request.body.tool ?? claudeSource.tool;
-  const source = sources.find(candidate => candidate.tool === requestedTool);
-  if (source === undefined) {
-    response.status(400).json({ error: `unknown tool ${String(requestedTool)}` });
-    return;
+  if (input.canProceed !== undefined && !input.canProceed()) {
+    return { status: 403, error: 'remote_terminal_needs_unlock' };
   }
 
   diagnostics.detail('new_chat_tool_chosen', { tool: source.tool, cwd, isHostedChat: true, meaning: 'claude and agy chats are both tracked as hosted chats' });
   const terminal = await terminals.launch(source.newChatCommand([]), cwd, source.tool, hostedChats.launchOptions());
   await hostedChats.track(terminal, {});
-  response.json({ pid: terminal.pid });
+  return { pid: terminal.pid, tool: source.tool, cwd };
+}
+
+app.get('/api/terminals/defaults', async (_request, response) => {
+  response.json(await readTerminalDefaults());
+});
+
+app.post('/api/terminals', async (request, response) => {
+  const body = typeof request.body === 'object' && request.body !== null && !Array.isArray(request.body) ? request.body as Record<string, unknown> : {};
+  if (typeof body.cwd !== 'string') {
+    response.status(400).json({ error: notDirectoryError });
+    return;
+  }
+
+  const result = await launchChatTerminal({ cwd: body.cwd, tool: body.tool, shouldCreate: body.shouldCreate === true });
+  if ('error' in result) {
+    response.status(result.status).json({ error: result.error });
+    return;
+  }
+
+  response.json({ pid: result.pid });
 });
 
 app.get('/api/shell', (_request, response) => {
@@ -1670,6 +1713,8 @@ const remoteListener = startRemoteListener({ config: remoteStartConfig, webMode,
   searchHandler: createSearchHandler(hubRoutesOptions),
   registerEventRoutes,
   readTheme: () => needsStore.readTheme(),
+  readTerminalDefaults,
+  createTerminal: launchChatTerminal,
 }, pty: { attach: terminals.attach, isChatTerminal: terminals.isChatTerminal, readTerminalKind: terminals.readTerminalKind } });
 if (remoteListener === undefined && remoteSettings !== undefined && webMode === 'dist') {
   remoteListenerState.reason = 'not_started';

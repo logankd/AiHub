@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as diagnostics from './diagnostics.ts';
-import { headlessBaseArgs, parseStream, runHeadlessClaude } from './headlessRun.ts';
+import { headlessBaseArgs, parseAgyJsonOutput, parseStream, runHeadlessAgy, runHeadlessClaude } from './headlessRun.ts';
 
 interface AnswerRunOptions {
   prompt: string;
@@ -92,6 +92,49 @@ export async function answerRun(options: AnswerRunOptions): Promise<AnswerRunRes
       invalidLineCount: parsedStream.invalidLineCount,
     });
     return { text, costUsd, durationMs, terminalReason, toolAttemptCount, mcpServerCount };
+  } finally {
+    rmSync(runFolder, { recursive: true, force: true });
+  }
+}
+
+export async function answerRunWithAgy(options: AnswerRunOptions & { model?: string; effort?: string }): Promise<AnswerRunResult> {
+  const timeoutMilliseconds = options.timeoutMilliseconds ?? answerTimeoutMilliseconds;
+  const runFolder = mkdtempSync(join(tmpdir(), answerFolderPrefix));
+  try {
+    diagnostics.log('answer_run_agy_spawn', {
+      runId: options.runId,
+      file: options.executable,
+      model: options.model ?? null,
+      effort: options.effort ?? 'low',
+      promptCharacters: options.prompt.length,
+      timeoutMilliseconds,
+    });
+    const startedAt = Date.now();
+    const runResult = await runHeadlessAgy({
+      executable: options.executable,
+      executableArgs: options.executableArgs,
+      prompt: options.prompt,
+      model: options.model,
+      effort: options.effort ?? 'low',
+      timeoutMilliseconds,
+      runFolder,
+      extraEnv: options.extraEnv,
+    });
+    const durationMs = Date.now() - startedAt;
+    const parsed = parseAgyJsonOutput(runResult.stdout);
+    const text = parsed?.response ?? '';
+    const terminalReason = runResult.isTimedOut ? 'timed_out' : (parsed?.status ?? (runResult.exitCode === 0 ? 'SUCCESS' : `exit_${runResult.exitCode}`));
+    diagnostics.log('answer_run_agy_exit', {
+      runId: options.runId,
+      exitCode: runResult.exitCode,
+      isTimedOut: runResult.isTimedOut,
+      terminalReason,
+      durationMs,
+      textCharacters: text.length,
+      stderrLength: runResult.stderr.length,
+      stdoutBytes: runResult.stdout.length,
+    });
+    return { text, costUsd: 0, durationMs, terminalReason, toolAttemptCount: 0, mcpServerCount: 0 };
   } finally {
     rmSync(runFolder, { recursive: true, force: true });
   }

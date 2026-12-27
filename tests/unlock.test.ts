@@ -6,39 +6,13 @@ import { after, before, test } from 'node:test';
 import { createDeviceStore } from '../src/server/deviceStore.ts';
 import type { PublicDevice } from '../src/server/deviceStore.ts';
 import { createUnlock } from '../src/server/unlock.ts';
-import type { UnlockVerifier } from '../src/server/unlock.ts';
 import { useTempLogFolder } from './helpers/tempLogFolder.ts';
 import type { TempLogFolder } from './helpers/tempLogFolder.ts';
 
 const minute = 60 * 1000;
-const goodResponse = { isGood: true };
-const badResponse = { isGood: false };
 let tempLogFolder: TempLogFolder;
 let workFolder: string;
 let folderCounter = 0;
-
-function buildFakeVerifier(): UnlockVerifier {
-  let challengeCounter = 0;
-  const issued = new Set<string>();
-  return {
-    registrationOptions: async () => {
-      challengeCounter += 1;
-      issued.add(`challenge-${challengeCounter}`);
-      return { challenge: `challenge-${challengeCounter}` };
-    },
-    verifyRegistration: async ({ response, challenge }) => {
-      return (response as { isGood: boolean }).isGood && issued.has(challenge) ? { id: 'credential-1', publicKey: 'cHVibGlj', counter: 0 } : undefined;
-    },
-    authenticationOptions: async () => {
-      challengeCounter += 1;
-      issued.add(`challenge-${challengeCounter}`);
-      return { challenge: `challenge-${challengeCounter}` };
-    },
-    verifyAuthentication: async ({ response, challenge, passkey }) => {
-      return (response as { isGood: boolean }).isGood && issued.has(challenge) ? { newCounter: passkey.counter + 1 } : undefined;
-    },
-  };
-}
 
 async function setUp() {
   const clock = { now: Date.parse('2026-12-21T10:00:00.000Z') };
@@ -47,20 +21,8 @@ async function setUp() {
   const added = await deviceStore.add({ tokenHash: 'a'.repeat(64), label: 'Test phone', lifetimeMilliseconds: 24 * 60 * minute });
   assert.ok('device' in added);
   const device: PublicDevice = added.device;
-  const unlock = createUnlock({ deviceStore, verifier: buildFakeVerifier(), now: () => clock.now, host: 'aihub.example.ts.net' });
+  const unlock = createUnlock({ deviceStore, now: () => clock.now });
   return { clock, deviceStore, device, unlock };
-}
-
-async function registerPasskey(unlock: ReturnType<typeof createUnlock>, deviceId: string): Promise<void> {
-  const options = await unlock.registrationOptions(deviceId);
-  assert.ok('value' in options);
-  const result = await unlock.verifyRegistration(deviceId, goodResponse);
-  assert.ok('value' in result);
-}
-
-async function openWindow(unlock: ReturnType<typeof createUnlock>, deviceId: string) {
-  await unlock.authenticationOptions(deviceId);
-  return await unlock.verifyAuthentication(deviceId, goodResponse);
 }
 
 before(async () => {
@@ -73,12 +35,32 @@ after(async () => {
   await tempLogFolder.restore();
 });
 
-test('verifyUnlock_GoodAssertion_OpensFifteenMinuteWindow', async () => {
+test('setPassword_ValidPassword_SavesAndOpensFifteenMinuteWindow', async () => {
   const { clock, device, unlock } = await setUp();
-  await registerPasskey(unlock, device.id);
+  assert.deepEqual(unlock.status(device.id), { hasPassword: false, isUnlocked: false, unlockedUntil: null });
+
+  const result = await unlock.setPassword(device.id, 'secret123');
+
+  assert.deepEqual(result, { value: { unlockedUntil: new Date(clock.now + 15 * minute).toISOString() } });
+  assert.equal(unlock.isUnlocked(device.id), true);
+  assert.equal(unlock.status(device.id).hasPassword, true);
+});
+
+test('setPassword_TooShortOrAlreadySet_Refused', async () => {
+  const { device, unlock } = await setUp();
+
+  assert.deepEqual(await unlock.setPassword(device.id, '123'), { refusal: 'password_too_short' });
+  assert.ok('value' in await unlock.setPassword(device.id, 'secret123'));
+  assert.deepEqual(await unlock.setPassword(device.id, 'other456'), { refusal: 'already_set' });
+});
+
+test('verifyPassword_GoodPassword_OpensFifteenMinuteWindow', async () => {
+  const { clock, device, unlock } = await setUp();
+  await unlock.setPassword(device.id, 'secret123');
+  unlock.lock(device.id);
   assert.equal(unlock.isUnlocked(device.id), false);
 
-  const result = await openWindow(unlock, device.id);
+  const result = await unlock.verifyPassword(device.id, 'secret123');
 
   assert.deepEqual(result, { value: { unlockedUntil: new Date(clock.now + 15 * minute).toISOString() } });
   assert.equal(unlock.isUnlocked(device.id), true);
@@ -87,8 +69,7 @@ test('verifyUnlock_GoodAssertion_OpensFifteenMinuteWindow', async () => {
 
 test('isUnlocked_AfterFifteenMinutes_False', async () => {
   const { clock, device, unlock } = await setUp();
-  await registerPasskey(unlock, device.id);
-  await openWindow(unlock, device.id);
+  await unlock.setPassword(device.id, 'secret123');
 
   clock.now += 15 * minute - 1;
   assert.equal(unlock.isUnlocked(device.id), true);
@@ -97,45 +78,32 @@ test('isUnlocked_AfterFifteenMinutes_False', async () => {
   assert.equal(unlock.isUnlocked(device.id), false);
 });
 
-test('verifyUnlock_BadAssertion_StaysLocked', async () => {
+test('verifyPassword_WrongPassword_StaysLocked', async () => {
   const { device, unlock } = await setUp();
-  await registerPasskey(unlock, device.id);
-  await unlock.authenticationOptions(device.id);
-
-  const result = await unlock.verifyAuthentication(device.id, badResponse);
-
-  assert.deepEqual(result, { refusal: 'bad_response' });
-  assert.equal(unlock.isUnlocked(device.id), false);
-});
-
-test('verifyUnlock_ChallengeReused_Refused', async () => {
-  const { device, unlock } = await setUp();
-  await registerPasskey(unlock, device.id);
-  await unlock.authenticationOptions(device.id);
-  const first = await unlock.verifyAuthentication(device.id, goodResponse);
+  await unlock.setPassword(device.id, 'secret123');
   unlock.lock(device.id);
 
-  const second = await unlock.verifyAuthentication(device.id, goodResponse);
+  const result = await unlock.verifyPassword(device.id, 'wrong-one');
 
-  assert.ok('value' in first);
-  assert.deepEqual(second, { refusal: 'no_challenge' });
+  assert.deepEqual(result, { refusal: 'wrong_password' });
   assert.equal(unlock.isUnlocked(device.id), false);
 });
 
-test('registerPasskey_ElevenMinutesAfterPairing_Refused', async () => {
-  const { clock, device, unlock } = await setUp();
-  clock.now += 11 * minute;
+test('changePassword_ValidCurrentPassword_UpdatesStoredPassword', async () => {
+  const { device, unlock } = await setUp();
+  await unlock.setPassword(device.id, 'secret123');
 
-  const options = await unlock.registrationOptions(device.id);
+  assert.deepEqual(await unlock.changePassword(device.id, 'wrong-one', 'newpass99'), { refusal: 'wrong_password' });
+  assert.deepEqual(await unlock.changePassword(device.id, 'secret123', 'newpass99'), { value: null });
 
-  assert.deepEqual(options, { refusal: 'enrol_window_closed' });
-  assert.equal(unlock.status(device.id).canEnrol, false);
+  unlock.lock(device.id);
+  assert.deepEqual(await unlock.verifyPassword(device.id, 'secret123'), { refusal: 'wrong_password' });
+  assert.ok('value' in await unlock.verifyPassword(device.id, 'newpass99'));
 });
 
 test('revokeDevice_Unlocked_WindowClosed', async () => {
   const { deviceStore, device, unlock } = await setUp();
-  await registerPasskey(unlock, device.id);
-  await openWindow(unlock, device.id);
+  await unlock.setPassword(device.id, 'secret123');
   assert.equal(unlock.isUnlocked(device.id), true);
 
   await deviceStore.revoke(device.id);

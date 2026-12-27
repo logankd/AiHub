@@ -670,6 +670,18 @@
     height: 100%;
   }
 
+  .terminal-fit .xterm .xterm-scrollable-element > .scrollbar,
+  .terminal-fit .xterm .xterm-scrollable-element > .scrollbar > .slider {
+    touch-action: none;
+  }
+
+  @media (pointer: coarse) {
+    .terminal-fit .xterm .xterm-scrollable-element > .scrollbar.vertical.invisible {
+      opacity: 0.55;
+      pointer-events: auto;
+    }
+  }
+
   .dismiss-button {
     padding: 6px 14px;
     border: 1px solid var(--border);

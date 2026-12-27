@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { classifyLastLine } from '../src/server/hostedChats.ts';
+import { classifyLastLine, describeLastLine } from '../src/server/hostedChats.ts';
 import { findLastAssistantText } from '../src/server/sources/claudeSource.ts';
 
 test('classifyLastLine_DoneLine_ReturnsDone', () => {
@@ -21,6 +21,18 @@ test('classifyLastLine_BoldDoneMarker_ReturnsDone', () => {
 
 test('classifyLastLine_BoldWaitingMarker_ReturnsWaiting', () => {
   assert.equal(classifyLastLine('Some summary.\n**WAITING:** sample gate needs an answer'), 'waiting');
+});
+
+test('describeLastLine_DoneMarker_ReturnsDone', () => {
+  assert.deepEqual(describeLastLine('Some summary.\nDONE: sample slice is applied'), { lastLine: 'done' });
+});
+
+test('describeLastLine_WaitingMarker_ReturnsWaitingWithText', () => {
+  assert.deepEqual(describeLastLine('Some summary.\nWAITING: sample gate needs an answer\n'), { lastLine: 'waiting', waitingText: 'WAITING: sample gate needs an answer' });
+});
+
+test('describeLastLine_NoMarker_ReturnsNothing', () => {
+  assert.deepEqual(describeLastLine('Just some closing line'), { lastLine: undefined });
 });
 
 test('findLastAssistantText_LastTurnToolUseOnly_ReturnsUndefined', () => {

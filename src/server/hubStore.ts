@@ -330,11 +330,11 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
   migrateHubDatabase(database);
 
   const upsertStatement = database.prepare(`INSERT INTO items (source, external_id, thread_id, title, sender, time, text, url, kind, fetched_at, end_at, details, first_seen_at)
-    VALUES (?1, ?2, ?3, ?4, ?5, COALESCE(?6, ?10), CASE WHEN ?11 IS NOT NULL AND COALESCE(?6, ?10) < ?11 THEN NULL ELSE ?7 END, ?8, ?9, ?10, ?12, ?13, ?10)
+    VALUES ($p1, $p2, $p3, $p4, $p5, COALESCE($p6, $p10), CASE WHEN $p11 IS NOT NULL AND COALESCE($p6, $p10) < $p11 THEN NULL ELSE $p7 END, $p8, $p9, $p10, $p12, $p13, $p10)
     ON CONFLICT (source, external_id) DO UPDATE SET
-      thread_id = excluded.thread_id, title = excluded.title, sender = excluded.sender, time = COALESCE(?6, items.time),
-      text = CASE WHEN ?11 IS NOT NULL AND COALESCE(?6, items.time) < ?11 THEN NULL ELSE excluded.text END,
-      summary = CASE WHEN ?11 IS NOT NULL AND COALESCE(?6, items.time) < ?11 THEN NULL ELSE items.summary END,
+      thread_id = excluded.thread_id, title = excluded.title, sender = excluded.sender, time = COALESCE($p6, items.time),
+      text = CASE WHEN $p11 IS NOT NULL AND COALESCE($p6, items.time) < $p11 THEN NULL ELSE excluded.text END,
+      summary = CASE WHEN $p11 IS NOT NULL AND COALESCE($p6, items.time) < $p11 THEN NULL ELSE items.summary END,
       url = excluded.url, kind = excluded.kind, fetched_at = excluded.fetched_at,
       end_at = excluded.end_at, details = excluded.details`);
   const listWindowItemsStatement = database.prepare('SELECT external_id FROM items WHERE source = ? AND time >= ? AND time < ?');
@@ -357,7 +357,7 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
   const patchItemStatement = database.prepare('UPDATE items SET state = ?, snooze_until = ?, kind_override = ? WHERE source = ? AND external_id = ?');
   const patchThreadStatement = database.prepare("UPDATE items SET state = ?, snooze_until = ? WHERE source = ? AND thread_id = ? AND time <= ? AND (? = 0 OR state <> 'done')");
   const countNewAsksStatement = database.prepare("SELECT source, COUNT(*) AS ask_count FROM items WHERE state = 'new' AND COALESCE(kind_override, kind) = 'ask' GROUP BY source ORDER BY source");
-  const countNewItemsStatement = database.prepare("SELECT COUNT(*) AS item_count FROM items WHERE source = ?1 AND state = 'new' AND (?2 IS NULL OR COALESCE(kind_override, kind) <> ?2)");
+  const countNewItemsStatement = database.prepare("SELECT COUNT(*) AS item_count FROM items WHERE source = $p1 AND state = 'new' AND ($p2 IS NULL OR COALESCE(kind_override, kind) <> $p2)");
   const countItemsSinceStatement = database.prepare('SELECT COUNT(*) AS item_count FROM items WHERE source = ? AND first_seen_at > ?');
   const countTasksSinceStatement = database.prepare('SELECT COUNT(*) AS task_count FROM tasks WHERE created_at > ?');
   const readChangeStampStatement = database.prepare('SELECT total_changes() AS changes');
@@ -368,28 +368,28 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
   const listItemsWithoutDetailsStatement = database.prepare(`SELECT * FROM items
     WHERE source = ? AND details IS NULL AND fetched_at >= ?
     ORDER BY fetched_at DESC, first_seen_at DESC, length(external_id) DESC, external_id DESC LIMIT ?`);
-  const setThreadDetailsStatement = database.prepare(`UPDATE items SET time = COALESCE(?1, time),
-      text = CASE WHEN ?2 IS NOT NULL AND COALESCE(?1, time) < ?2 THEN NULL ELSE ?3 END, details = ?4
-    WHERE source = ?5 AND external_id = ?6`);
+  const setThreadDetailsStatement = database.prepare(`UPDATE items SET time = COALESCE($p1, time),
+      text = CASE WHEN $p2 IS NOT NULL AND COALESCE($p1, time) < $p2 THEN NULL ELSE $p3 END, details = $p4
+    WHERE source = $p5 AND external_id = $p6`);
   const listUnsummarisedStatement = database.prepare(`SELECT * FROM items
     WHERE source = ? AND state = 'new' AND summary IS NULL AND ${eligibleKindsSql} AND time >= ?
     ORDER BY time DESC LIMIT ?`);
   const listUnsummarisedSlackStatement = database.prepare(`SELECT * FROM items AS candidate
-    WHERE candidate.source = ?1 AND candidate.state = 'new' AND candidate.time >= ?2
+    WHERE candidate.source = $p1 AND candidate.state = 'new' AND candidate.time >= $p2
       AND COALESCE(candidate.kind_override, candidate.kind) IN ('ask', 'meeting', 'fyi')
       AND NOT EXISTS (SELECT 1 FROM items AS sibling
         WHERE sibling.source = candidate.source AND COALESCE(sibling.thread_id, sibling.external_id) = COALESCE(candidate.thread_id, candidate.external_id) AND sibling.summary IS NOT NULL)
       AND NOT EXISTS (SELECT 1 FROM items AS newer
         WHERE newer.source = candidate.source AND COALESCE(newer.thread_id, newer.external_id) = COALESCE(candidate.thread_id, candidate.external_id)
-          AND newer.state = 'new' AND newer.time >= ?2 AND COALESCE(newer.kind_override, newer.kind) IN ('ask', 'meeting', 'fyi')
+          AND newer.state = 'new' AND newer.time >= $p2 AND COALESCE(newer.kind_override, newer.kind) IN ('ask', 'meeting', 'fyi')
           AND (newer.time > candidate.time OR (newer.time = candidate.time AND newer.external_id > candidate.external_id)))
-    ORDER BY candidate.time DESC LIMIT ?3`);
+    ORDER BY candidate.time DESC LIMIT $p3`);
   const listThreadTextsStatement = database.prepare(`SELECT * FROM items
     WHERE source = ? AND COALESCE(thread_id, external_id) = ?
     ORDER BY time DESC, external_id DESC LIMIT ?`);
-  const applySummaryStatement = database.prepare(`UPDATE items SET summary = ?1,
-      kind_override = CASE WHEN ?2 <> kind THEN COALESCE(kind_override, ?2) ELSE kind_override END
-    WHERE source = ?3 AND external_id = ?4 AND summary IS NULL AND time >= ?5`);
+  const applySummaryStatement = database.prepare(`UPDATE items SET summary = $p1,
+      kind_override = CASE WHEN $p2 <> kind THEN COALESCE(kind_override, $p2) ELSE kind_override END
+    WHERE source = $p3 AND external_id = $p4 AND summary IS NULL AND time >= $p5`);
   const insertTaskStatement = database.prepare('INSERT INTO tasks (id, text, due, state, origin, source, external_id, profile, created_at) VALUES (?, ?, ?, \'open\', \'model\', ?, ?, NULL, ?)');
   const insertLinkStatement = database.prepare('INSERT OR IGNORE INTO links (source, external_id, target_kind, target_id, origin, status, rule, created_at) VALUES (?, ?, ?, ?, \'model\', \'suggested\', NULL, ?)');
   const upsertRuleLinkStatement = database.prepare(`INSERT INTO links (source, external_id, target_kind, target_id, origin, status, rule, created_at)
@@ -540,21 +540,21 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
       const cutoff = retention === undefined ? null : new Date(retention.now.getTime() - retention.retentionDays * millisecondsPerDay).toISOString();
       return runInTransaction(() => {
         for (const item of items) {
-          upsertStatement.run(
-            item.source,
-            item.externalId,
-            item.threadId ?? null,
-            item.title,
-            item.sender ?? null,
-            item.time ?? null,
-            item.text ?? null,
-            item.url ?? null,
-            item.kind,
-            item.fetchedAt,
-            cutoff,
-            item.endAt ?? null,
-            item.details === undefined ? null : JSON.stringify(item.details),
-          );
+          upsertStatement.run({
+            $p1: item.source,
+            $p2: item.externalId,
+            $p3: item.threadId ?? null,
+            $p4: item.title,
+            $p5: item.sender ?? null,
+            $p6: item.time ?? null,
+            $p7: item.text ?? null,
+            $p8: item.url ?? null,
+            $p9: item.kind,
+            $p10: item.fetchedAt,
+            $p11: cutoff,
+            $p12: item.endAt ?? null,
+            $p13: item.details === undefined ? null : JSON.stringify(item.details),
+          });
         }
 
         const derivedAt = (retention?.now ?? new Date()).toISOString();
@@ -652,7 +652,7 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
     },
 
     countNewItems(source, excludedKind) {
-      const row = countNewItemsStatement.get(source, excludedKind ?? null) as { item_count: number | bigint };
+      const row = countNewItemsStatement.get({ $p1: source, $p2: excludedKind ?? null }) as { item_count: number | bigint };
       return Number(row.item_count);
     },
 
@@ -697,7 +697,14 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
       return runInTransaction(() => {
         let changedCount = 0;
         for (const detail of details) {
-          const result = setThreadDetailsStatement.run(detail.time ?? null, cutoff, detail.text ?? null, detailsText, source, detail.externalId);
+          const result = setThreadDetailsStatement.run({
+            $p1: detail.time ?? null,
+            $p2: cutoff,
+            $p3: detail.text ?? null,
+            $p4: detailsText,
+            $p5: source,
+            $p6: detail.externalId,
+          });
           changedCount += Number(result.changes);
         }
 
@@ -712,7 +719,7 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
     },
 
     listUnsummarisedSlackThreads(query) {
-      const rows = listUnsummarisedSlackStatement.all(query.source, query.cutoff, query.limit) as Record<string, unknown>[];
+      const rows = listUnsummarisedSlackStatement.all({ $p1: query.source, $p2: query.cutoff, $p3: query.limit }) as Record<string, unknown>[];
       return rows.map(toItemRow);
     },
 
@@ -725,7 +732,13 @@ export function openHubStore(path: string, options: { isPidAlive: (pid: number) 
       return runInTransaction(() => {
         let appliedCount = 0;
         for (const thread of input.summaries) {
-          const result = applySummaryStatement.run(thread.summary, thread.kind, input.source, thread.externalId, input.cutoff);
+          const result = applySummaryStatement.run({
+            $p1: thread.summary,
+            $p2: thread.kind,
+            $p3: input.source,
+            $p4: thread.externalId,
+            $p5: input.cutoff,
+          });
           if (result.changes === 0) {
             continue;
           }

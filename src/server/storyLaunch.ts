@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import type { ToolName } from './sources/sessionSource.ts';
 import { isStoryId } from './stories.ts';
 
 const invalidIdReason = 'invalid-id';
@@ -73,13 +74,16 @@ export function prepareStory(options: {
   now: Date;
   sessionId: string;
   isStartAtPlanWhenSpecPresent?: boolean;
+  tool?: ToolName;
 }): PrepareResult {
   if (!isStoryId(options.storyId)) {
     return { isPrepared: false, reason: invalidIdReason, message: invalidStoryIdMessage(options.storyId) };
   }
 
   if (options.profile !== undefined) {
-    const profilesFolder = process.env.RUN_STORY_PROFILES_DIR ?? join(homedir(), '.claude', 'profiles');
+    const geminiProfiles = join(homedir(), '.gemini', 'config', 'profiles');
+    const claudeProfiles = join(homedir(), '.claude', 'profiles');
+    const profilesFolder = process.env.RUN_STORY_PROFILES_DIR ?? (existsSync(join(geminiProfiles, options.profile, 'profile.json')) ? geminiProfiles : claudeProfiles);
     if (!profileNamePattern.test(options.profile) || !existsSync(join(profilesFolder, options.profile, 'profile.json'))) {
       return { isPrepared: false, reason: invalidProfileReason, message: `profile "${options.profile}" has no profile.json under ${profilesFolder}` };
     }
@@ -115,6 +119,7 @@ export function prepareStory(options: {
     throw error;
   }
 
+  const launchArgs = options.tool === 'agy' ? ['-i', `/run-story ${options.storyId}`] : ['--session-id', options.sessionId, `/run-story ${options.storyId}`];
   return {
     isPrepared: true,
     prepared: {
@@ -123,19 +128,19 @@ export function prepareStory(options: {
       sessionId: options.sessionId,
       runId,
       cwd: dirname(options.storyRoot),
-      args: ['--session-id', options.sessionId, `/run-story ${options.storyId}`],
+      args: launchArgs,
     },
   };
 }
 
-export async function requestLaunch(prepared: PreparedStory, options: { port: number }): Promise<LaunchResult> {
+export async function requestLaunch(prepared: PreparedStory, options: { port: number; tool?: ToolName }): Promise<LaunchResult> {
   let response: Response;
   let responseText: string;
   try {
     response = await fetch(`http://127.0.0.1:${options.port}/api/launch`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ tool: 'claude', cwd: prepared.cwd, args: prepared.args }),
+      body: JSON.stringify({ tool: options.tool ?? 'claude', cwd: prepared.cwd, args: prepared.args }),
       signal: AbortSignal.timeout(launchTimeoutMilliseconds),
     });
     responseText = await response.text();

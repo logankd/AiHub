@@ -20,6 +20,7 @@ import {
   sha256Hex,
 } from './agentComms.ts';
 import type { AgentCommsStore, AgentIdentity, AppendResult, CommsItem, Cursor, ProgressRecord, RecentSend, StoryRef } from './agentComms.ts';
+import { pathExists } from './asyncFs.ts';
 import * as diagnostics from './diagnostics.ts';
 
 export interface FileStoreOptions {
@@ -91,7 +92,7 @@ async function assertJournalIsPlainFileInsideStoryRoot(storyFolder: string, jour
     throw new Error(`${storyFolder} resolves to ${realStoryFolder}, outside the story root ${storyRoot}. Remove the junction or symlink at ${storyFolder} so messages stay inside the story root.`);
   }
 
-  if (existsSync(journalPath)) {
+  if (await pathExists(journalPath)) {
     const journalStats = await lstat(journalPath);
     if (journalStats.isSymbolicLink() || journalStats.nlink > 1) {
       throw new Error(`${journalPath} is a link (symbolic link: ${journalStats.isSymbolicLink()}, hard links: ${journalStats.nlink}), so reading or appending would go through it to another file. Remove the link so the journal is a plain file.`);
@@ -322,7 +323,7 @@ export function createFileStore({ dataFolder, port, now = Date.now, readDoneStor
 
   async function readJournal(storyFolder: string): Promise<CommsItem[]> {
     const journalPath = join(storyFolder, journalFileName);
-    if (!existsSync(journalPath)) {
+    if (!(await pathExists(journalPath))) {
       return [];
     }
 

@@ -1,7 +1,8 @@
 import { Terminal } from '@xterm/xterm';
 import { createElement } from '../shared/dom.ts';
+import { attachTerminalTouchScroll, type TerminalTouchScrollController } from '../terminalTouchScroll.ts';
 import { createKeyRow } from './keyRow.ts';
-import { getUnlockState, onUnlockChange, unlockWithPasskey } from './unlockClient.ts';
+import { getUnlockState, onUnlockChange, unlockWithPassword } from './unlockClient.ts';
 
 const terminalFontFamily = "'JetBrains Mono', Consolas, monospace";
 const minimumFontSize = 11;
@@ -67,15 +68,36 @@ function waitForFont(): Promise<string> {
 export function openPhoneTerminal(panelElement: HTMLElement, pid: number): () => void {
   watchThemeChanges();
   const bannerElement = createElement('div', 'phone-terminal-banner');
-  const bannerText = createElement('span', 'phone-terminal-banner-text', 'Read-only. Unlock to type.');
+  const bannerText = createElement('span', 'phone-terminal-banner-text', 'Read-only. Enter password to type.');
+  const unlockForm = createElement('form', 'phone-terminal-unlock-form') as HTMLFormElement;
+  const passwordInput = document.createElement('input');
+  passwordInput.type = 'password';
+  passwordInput.className = 'phone-password-input';
+  passwordInput.placeholder = 'Password';
+  passwordInput.autocomplete = 'current-password';
+  passwordInput.required = true;
   const unlockButton = createElement('button', 'phone-terminal-unlock pill-button is-primary', 'Unlock') as HTMLButtonElement;
-  unlockButton.type = 'button';
-  bannerElement.append(bannerText, unlockButton);
+  unlockButton.type = 'submit';
+  unlockForm.append(passwordInput, unlockButton);
+  const setupLink = createElement('a', 'phone-terminal-setup pill-button is-primary', 'Set password') as HTMLAnchorElement;
+  setupLink.href = '#/more';
+  bannerElement.append(bannerText, unlockForm, setupLink);
+  const stageElement = createElement('div', 'phone-terminal-stage');
   const scrollElement = createElement('div', 'phone-terminal-scroll');
   const screenElement = createElement('div', 'phone-terminal-screen');
   scrollElement.append(screenElement);
+  const scrollbarElement = createElement('div', 'phone-terminal-scrollbar');
+  scrollbarElement.setAttribute('role', 'scrollbar');
+  scrollbarElement.setAttribute('aria-orientation', 'vertical');
+  scrollbarElement.setAttribute('aria-label', 'Session scroll');
+  scrollbarElement.setAttribute('aria-valuemin', '0');
+  scrollbarElement.setAttribute('aria-valuemax', '100');
+  scrollbarElement.setAttribute('aria-valuenow', '100');
+  const thumbElement = createElement('div', 'phone-terminal-scrollbar-thumb');
+  scrollbarElement.append(thumbElement);
+  stageElement.append(scrollElement, scrollbarElement);
   const keyRow = createKeyRow(sendInput);
-  panelElement.append(bannerElement, scrollElement, keyRow.element);
+  panelElement.append(bannerElement, stageElement, keyRow.element);
 
   const terminal = new Terminal({
     fontFamily: terminalFontFamily,
@@ -87,6 +109,7 @@ export function openPhoneTerminal(panelElement: HTMLElement, pid: number): () =>
   });
   openTerminals.add(terminal);
   let socket: WebSocket | undefined;
+  let touchScroll: TerminalTouchScrollController | undefined;
   let isDisposed = false;
   let isOpened = false;
   let isFirstMessage = true;
@@ -104,13 +127,21 @@ export function openPhoneTerminal(panelElement: HTMLElement, pid: number): () =>
     const fittedSize = Math.floor(availableWidth / (cols * cellWidthRatio));
     const fontSize = Math.max(minimumFontSize, Math.min(maximumFontSize, fittedSize));
     terminal.options.fontSize = fontSize;
+    touchScroll?.sync();
     console.debug('AiHub phone terminal: font fitted', { pid, cols, availableWidth, fittedSize, fontSize, scrollsSideways: fittedSize < minimumFontSize, meaning: 'the font is sized so all columns of the pty fit; below 11 px the screen scrolls sideways instead' });
   }
 
   function applyUnlockState(): void {
-    const isUnlocked = getUnlockState().isUnlocked;
+    const state = getUnlockState();
+    const isUnlocked = state.isUnlocked;
     terminal.options.disableStdin = !isUnlocked;
     bannerElement.hidden = isUnlocked;
+    unlockForm.hidden = !state.hasPassword;
+    setupLink.hidden = state.hasPassword;
+    if (!isUnlocked) {
+      bannerText.textContent = state.hasPassword ? 'Read-only. Unlock to type.' : 'Read-only. Set a password in More to unlock.';
+    }
+
     keyRow.element.hidden = !isUnlocked;
     panelElement.dataset.unlocked = isUnlocked ? '1' : '0';
   }
@@ -129,12 +160,22 @@ export function openPhoneTerminal(panelElement: HTMLElement, pid: number): () =>
           terminal.reset();
           terminal.resize(snapshot.cols, snapshot.rows);
           fitFont(snapshot.cols);
-          terminal.write(snapshot.data);
+          terminal.write(snapshot.data, () => {
+            touchScroll?.scrollToBottom();
+            touchScroll?.sync();
+          });
           return;
         }
       }
 
-      terminal.write(data);
+      const wasAtBottom = touchScroll?.isAtBottom() ?? true;
+      terminal.write(data, () => {
+        if (wasAtBottom) {
+          touchScroll?.scrollToBottom();
+        } else {
+          touchScroll?.sync();
+        }
+      });
     });
     nextSocket.addEventListener('close', () => {
       console.info('AiHub phone terminal: the connection closed', { pid, isDisposed, meaning: 'the terminal reconnects when the page becomes visible again' });
@@ -152,10 +193,13 @@ export function openPhoneTerminal(panelElement: HTMLElement, pid: number): () =>
     }
   }
 
-  unlockButton.addEventListener('click', () => {
+  unlockForm.addEventListener('submit', event => {
+    event.preventDefault();
+    const password = passwordInput.value;
     unlockButton.disabled = true;
-    bannerText.textContent = 'Waiting for the passkey...';
-    void unlockWithPasskey().then(message => {
+    passwordInput.value = '';
+    bannerText.textContent = 'Checking password...';
+    void unlockWithPassword(password).then(message => {
       unlockButton.disabled = false;
       bannerText.textContent = message === '' ? 'Read-only. Unlock to type.' : message;
     });
@@ -172,6 +216,15 @@ export function openPhoneTerminal(panelElement: HTMLElement, pid: number): () =>
     console.debug('AiHub phone terminal: opening', { pid, fontState, noAutofocus: 'the keyboard must not pop up on open', neverSendsResize: 'the phone never changes the size of the pty' });
     terminal.open(screenElement);
     isOpened = true;
+    touchScroll = attachTerminalTouchScroll({
+      terminal,
+      touchTarget: scrollElement,
+      scrollElement,
+      screenElement,
+      scrollbarElement,
+      thumbElement,
+      handleWheel: true,
+    });
     fitFont(terminal.cols);
     connect();
   });
@@ -181,6 +234,7 @@ export function openPhoneTerminal(panelElement: HTMLElement, pid: number): () =>
     stopListening();
     document.removeEventListener('visibilitychange', reconnectWhenVisible);
     socket?.close();
+    touchScroll?.dispose();
     openTerminals.delete(terminal);
     if (isOpened) {
       terminal.dispose();

@@ -1,8 +1,7 @@
-import type { AgyQuota } from '../../../server/agyQuota.ts';
 import { fetchJsonIfAvailable } from '../../shared/api.ts';
-import { agyQuotaRoute, maximumSessionCostIds } from '../../shared/routes.ts';
+import { maximumSessionCostIds } from '../../shared/routes.ts';
 import type { SessionCostEntry, SessionCostsResponse, SessionView } from '../../shared/types.ts';
-import { describeAgyQuota, describeAgyQuotaTitle, describeChatCost } from './format.ts';
+import { describeChatCost } from './format.ts';
 import { refresh } from './refresh.ts';
 import { agentsState } from './state.ts';
 
@@ -55,7 +54,6 @@ function createPoller<TAnswer>(options: PollerOptions<TAnswer>): Poller {
 }
 
 const costEntryBySessionId = new Map<string, SessionCostEntry>();
-let agyQuota: AgyQuota | undefined;
 
 function describeAllShownCosts(): string {
   return JSON.stringify([...costEntryBySessionId].map(([sessionId, entry]) => [sessionId, describeChatCost(entry)]));
@@ -68,17 +66,6 @@ const costPoller = createPoller<SessionCostsResponse>({
     for (const [sessionId, entry] of Object.entries(answer.costs)) {
       costEntryBySessionId.set(sessionId, entry);
     }
-  },
-});
-
-const quotaPoller = createPoller<AgyQuota>({
-  missingMessage: `AiHub agy quota: ${agyQuotaRoute} is not available (a server started before this version), so agy tabs show no quota chip.`,
-  describeShown: () => describeAgyQuota(agyQuota, new Date()) ?? '',
-  apply: answer => {
-    agyQuota = answer;
-  },
-  logChange: (from, to, answer) => {
-    console.debug('AiHub agy quota: shown text changed', { from, to, quota: answer });
   },
 });
 
@@ -113,24 +100,4 @@ export function scheduleChatCosts(sessions: SessionView[]): void {
   }
 
   void costPoller.poll(`/api/session-costs?ids=${ids.join(',')}`);
-}
-
-export function readAgyQuotaText(now: Date): string | undefined {
-  return describeAgyQuota(agyQuota, now);
-}
-
-export function readAgyQuotaTitle(now: Date): string | undefined {
-  return describeAgyQuotaTitle(agyQuota, now);
-}
-
-export function scheduleAgyQuota(sessions: SessionView[]): void {
-  if (!quotaPoller.isDue()) {
-    return;
-  }
-
-  if (!sessions.some(session => session.tool === 'agy')) {
-    return;
-  }
-
-  void quotaPoller.poll(agyQuotaRoute);
 }

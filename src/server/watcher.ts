@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { listRecords } from './agents.ts';
@@ -229,7 +228,13 @@ async function tick(phaseTimings: TickPhaseTimings): Promise<number> {
         }
 
         diagnostics.clearRepeating(`watcher_agent_skipped:${agent.agentId}`);
-        const lastActivityMilliseconds = existsSync(transcriptPath) ? (await stat(transcriptPath)).mtimeMs : agent.startedAt;
+        let lastActivityMilliseconds = agent.startedAt;
+        try {
+          lastActivityMilliseconds = (await stat(transcriptPath)).mtimeMs;
+        } catch {
+          // No transcript file yet (or it cannot be read): the agent's start time stands in, as before.
+        }
+
         if (!agent.isFinished && (!isLoggedFinished || isResumedAfterFinish(lastEvent, agent.isFinished, lastActivityMilliseconds))) {
           runningAgentIds.add(agent.agentId);
           if (markSilenceAlert(silenceStartByAgentId, agent.agentId, lastActivityMilliseconds, Date.now())) {

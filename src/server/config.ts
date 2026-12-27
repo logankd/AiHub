@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import type { Stats } from 'node:fs';
 import { readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, win32 } from 'node:path';
 import * as diagnostics from './diagnostics.ts';
+import type { ToolName } from './sources/sessionSource.ts';
 import { clearSharedStories } from './stories.ts';
 
 export interface ModelPrice {
@@ -80,6 +81,7 @@ export interface AiHubConfig {
   slack?: SlackSettings;
   hub?: HubSettings;
   remote?: RemoteSettings;
+  defaultChatTool?: ToolName;
 }
 
 export interface ConfigReadResult {
@@ -354,6 +356,10 @@ export function isConfig(value: unknown): value is AiHubConfig {
     return false;
   }
 
+  if (value.defaultChatTool !== undefined && value.defaultChatTool !== 'claude' && value.defaultChatTool !== 'agy') {
+    return false;
+  }
+
   return Object.values(value.prices).every(
     price => isRecord(price) && priceFields.every(field => typeof price[field] === 'number' && Number.isFinite(price[field]) && price[field] >= 0),
   );
@@ -366,6 +372,10 @@ export function readSlackSettings(config: AiHubConfig): SlackSettings {
 export function readHubSettings(config: AiHubConfig): HubSettings {
   const hub = config.hub ?? defaultHubSettings;
   return { ...hub, brief: config.hub?.brief ?? defaultHubBrief, slack: readHubSlackSettings(hub) };
+}
+
+export function readDefaultChatTool(config: AiHubConfig): ToolName {
+  return config.defaultChatTool ?? 'claude';
 }
 
 const remoteHostPattern = /^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$/;
@@ -405,7 +415,7 @@ export function readRemoteSettings(config: AiHubConfig, deskPort: number): Remot
 
 export function mergeConfigForSave(body: AiHubConfig, diskConfig: AiHubConfig): AiHubConfig {
   const hub = body.hub === undefined ? diskConfig.hub : { ...body.hub, brief: body.hub.brief ?? diskConfig.hub?.brief, slack: body.hub.slack ?? diskConfig.hub?.slack, ledgerFolder: body.hub.ledgerFolder ?? diskConfig.hub?.ledgerFolder, links: body.hub.links ?? diskConfig.hub?.links, connectorCuts: body.hub.connectorCuts ?? diskConfig.hub?.connectorCuts };
-  return { ...body, slack: body.slack ?? diskConfig.slack, hub, remote: diskConfig.remote };
+  return { ...body, slack: body.slack ?? diskConfig.slack, hub, remote: diskConfig.remote, defaultChatTool: body.defaultChatTool ?? diskConfig.defaultChatTool };
 }
 
 let lastInvalidConnectorCuts: string | undefined;
@@ -461,13 +471,21 @@ function logConfigReadWhenChanged(level: 'log' | 'warn', result: string, details
 }
 
 export async function readConfig(): Promise<ConfigReadResult> {
-  if (!existsSync(configPath)) {
+  let configStats: Stats;
+  try {
+    configStats = await stat(configPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+      throw error;
+    }
+
     stopOnExplicitConfigProblem('missing file', {});
     logConfigReadWhenChanged('log', 'missing file, using defaults', {});
     return { config: defaultConfig, isInvalid: false };
   }
 
-  const { mtimeMs, size } = await stat(configPath);
+  const { mtimeMs, size } = configStats;
   if (cachedConfigRead !== undefined && cachedConfigRead.mtimeMs === mtimeMs && cachedConfigRead.size === size) {
     return cachedConfigRead.result;
   }
@@ -530,9 +548,9 @@ export async function writeConfig(config: AiHubConfig): Promise<void> {
               : { accountAlias: hub.inbox.accountAlias, addressCount: hub.inbox.addresses?.length, trackerSenderCount: hub.inbox.trackerSenders?.length, peopleCount: hub.inbox.people?.length },
           slack: hub.slack === undefined ? undefined : { workspaceAlias: hub.slack.workspaceAlias, channelCount: hub.slack.channels?.length },
         };
-  await writeFile(temporaryPath, JSON.stringify({ storyRoots: config.storyRoots, prices: config.prices, slack, hub, remote: config.remote }, null, 2));
+  await writeFile(temporaryPath, JSON.stringify({ storyRoots: config.storyRoots, prices: config.prices, slack, hub, remote: config.remote, defaultChatTool: config.defaultChatTool }, null, 2));
   await rename(temporaryPath, configPath);
   cachedConfigRead = undefined;
   clearSharedStories();
-  diagnostics.log('config_write', { configPath, temporaryPath, storyRoots: config.storyRoots, priceModels: Object.keys(config.prices), slack, hub: hubLog });
+  diagnostics.log('config_write', { configPath, temporaryPath, storyRoots: config.storyRoots, priceModels: Object.keys(config.prices), slack, hub: hubLog, defaultChatTool: config.defaultChatTool ?? null });
 }

@@ -74,3 +74,63 @@ test('checkRemoteRequest_TwoLoginHeaders_RefusedLoginMismatch', () => {
 test('checkRemoteRequest_CspPostWithoutOriginOrWriteHeader_Allowed', () => {
   assert.deepEqual(checkRemoteRequest(buildInput('POST', '/api/csp', getPairs), settings), { isAllowed: true });
 });
+
+test('checkRemoteRequest_CrossSiteTopLevelNavigationToPage_Allowed', () => {
+  const pairs: [string, string][] = [
+    ...withoutHeader(getPairs, 'Sec-Fetch-Site'),
+    ['Sec-Fetch-Site', 'cross-site'],
+    ['Sec-Fetch-Mode', 'navigate'],
+    ['Sec-Fetch-Dest', 'document'],
+  ];
+  assert.deepEqual(checkRemoteRequest(buildInput('GET', '/', pairs), settings), { isAllowed: true });
+});
+
+test('checkRemoteRequest_CrossSiteNavigationToApi_RefusedFetchSite', () => {
+  const pairs: [string, string][] = [
+    ...withoutHeader(getPairs, 'Sec-Fetch-Site'),
+    ['Sec-Fetch-Site', 'cross-site'],
+    ['Sec-Fetch-Mode', 'navigate'],
+    ['Sec-Fetch-Dest', 'document'],
+  ];
+  assert.deepEqual(checkRemoteRequest(buildInput('GET', '/api/needs', pairs), settings), { isAllowed: false, status: 403, reason: 'fetch_site' });
+});
+
+test('checkRemoteRequest_CrossSiteIframeToPage_RefusedFetchSite', () => {
+  const pairs: [string, string][] = [
+    ...withoutHeader(getPairs, 'Sec-Fetch-Site'),
+    ['Sec-Fetch-Site', 'cross-site'],
+    ['Sec-Fetch-Mode', 'navigate'],
+    ['Sec-Fetch-Dest', 'iframe'],
+  ];
+  assert.deepEqual(checkRemoteRequest(buildInput('GET', '/', pairs), settings), { isAllowed: false, status: 403, reason: 'fetch_site' });
+});
+
+test('checkRemoteRequest_CrossSiteServiceWorkerShellRead_Allowed', () => {
+  const pairs: [string, string][] = [
+    ...withoutHeader(getPairs, 'Sec-Fetch-Site'),
+    ['Sec-Fetch-Site', 'cross-site'],
+    ['Sec-Fetch-Mode', 'cors'],
+    ['Sec-Fetch-Dest', 'empty'],
+  ];
+  assert.deepEqual(checkRemoteRequest(buildInput('GET', '/', pairs), settings), { isAllowed: true });
+});
+
+test('checkRemoteRequest_CrossSiteFetchToApi_RefusedFetchSite', () => {
+  const pairs: [string, string][] = [
+    ...withoutHeader(getPairs, 'Sec-Fetch-Site'),
+    ['Sec-Fetch-Site', 'cross-site'],
+    ['Sec-Fetch-Mode', 'cors'],
+    ['Sec-Fetch-Dest', 'empty'],
+  ];
+  assert.deepEqual(checkRemoteRequest(buildInput('GET', '/api/pair', pairs), settings), { isAllowed: false, status: 403, reason: 'fetch_site' });
+});
+
+test('checkRemoteRequest_CrossSitePostToPage_RefusedFetchSite', () => {
+  const pairs: [string, string][] = [
+    ...withoutHeader(postPairs, 'Sec-Fetch-Site'),
+    ['Sec-Fetch-Site', 'cross-site'],
+    ['Sec-Fetch-Mode', 'cors'],
+    ['Sec-Fetch-Dest', 'empty'],
+  ];
+  assert.deepEqual(checkRemoteRequest(buildInput('POST', '/', pairs), settings), { isAllowed: false, status: 403, reason: 'fetch_site' });
+});

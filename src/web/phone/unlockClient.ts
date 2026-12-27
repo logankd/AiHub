@@ -2,15 +2,14 @@ import { postJson } from '../shared/api.ts';
 import { isPhonePreview, isPreviewLocked, setPreviewLocked } from './remoteMode.ts';
 
 export interface UnlockState {
-  hasPasskey: boolean;
-  canEnrol: boolean;
+  hasPassword: boolean;
   isUnlocked: boolean;
   unlockedUntil: string | null;
 }
 
 type UnlockListener = (state: UnlockState) => void;
 
-const lockedState: UnlockState = { hasPasskey: false, canEnrol: false, isUnlocked: false, unlockedUntil: null };
+const lockedState: UnlockState = { hasPassword: false, isUnlocked: false, unlockedUntil: null };
 const listeners: UnlockListener[] = [];
 let currentState: UnlockState = lockedState;
 let expiryTimer: number | undefined;
@@ -51,7 +50,7 @@ function applyState(nextState: UnlockState): void {
     return;
   }
 
-  console.info('AiHub phone unlock: state changed', { isUnlocked: nextState.isUnlocked, hasPasskey: nextState.hasPasskey, canEnrol: nextState.canEnrol, unlockedUntil: nextState.unlockedUntil });
+  console.info('AiHub phone unlock: state changed', { isUnlocked: nextState.isUnlocked, hasPassword: nextState.hasPassword, unlockedUntil: nextState.unlockedUntil });
   for (const listener of listeners) {
     try {
       listener(nextState);
@@ -63,7 +62,7 @@ function applyState(nextState: UnlockState): void {
 
 export async function refreshUnlock(): Promise<UnlockState> {
   if (isPhonePreview()) {
-    applyState({ hasPasskey: true, canEnrol: false, isUnlocked: !isPreviewLocked(), unlockedUntil: null });
+    applyState({ hasPassword: true, isUnlocked: !isPreviewLocked(), unlockedUntil: null });
     return currentState;
   }
 
@@ -83,62 +82,101 @@ export async function refreshUnlock(): Promise<UnlockState> {
   return currentState;
 }
 
-async function readOptions(url: string): Promise<{ optionsJSON?: unknown; message?: string }> {
-  const response = await postJson(url, {});
-  if (!response.ok) {
-    return { message: `The server refused (${response.status}).` };
-  }
-
-  return { optionsJSON: await response.json() };
-}
-
-async function sendResult(url: string, result: unknown): Promise<string> {
-  const response = await postJson(url, { response: result });
-  if (response.status === 429) {
-    return 'Too many tries. Wait a minute, then try again.';
-  }
-
-  if (!response.ok) {
-    return `The server refused the passkey (${response.status}).`;
-  }
-
-  applyState(await response.json() as UnlockState);
-  return '';
-}
-
-export async function enrolPasskey(): Promise<string> {
+async function readErrorCode(response: Response): Promise<string> {
   try {
-    const options = await readOptions('/api/unlock/register/options');
-    if (options.optionsJSON === undefined) {
-      return options.message ?? 'No options.';
-    }
-
-    const { startRegistration } = await import('@simplewebauthn/browser');
-    const result = await startRegistration({ optionsJSON: options.optionsJSON as Parameters<typeof startRegistration>[0]['optionsJSON'] });
-    return await sendResult('/api/unlock/register/verify', result);
-  } catch (error) {
-    console.warn(`AiHub phone unlock: enrolling the passkey failed: ${String(error)}`);
-    return `The passkey could not be registered: ${String(error)}`;
+    const body = await response.json() as { error?: unknown };
+    return typeof body.error === 'string' ? body.error : '';
+  } catch {
+    return '';
   }
 }
 
-export async function unlockWithPasskey(): Promise<string> {
+function describeError(status: number, code: string): string {
+  if (status === 429 || code === 'rate_limited') {
+    return 'Too many wrong passwords. Wait 5 minutes, then try again.';
+  }
+
+  if (code === 'wrong_password') {
+    return 'Wrong password.';
+  }
+
+  if (code === 'password_too_short') {
+    return 'Password must be at least 4 characters.';
+  }
+
+  if (code === 'password_too_long') {
+    return 'Password must be 128 characters or fewer.';
+  }
+
+  if (code === 'already_set') {
+    return 'A password is already set on this device.';
+  }
+
+  if (code === 'no_password') {
+    return 'No password is set yet. Set one in More first.';
+  }
+
+  return `The server refused (${status}).`;
+}
+
+export async function setupPassword(password: string): Promise<string> {
   if (isPhonePreview()) {
-    return 'Preview mode has no passkey. Set aihub-phone-preview-locked to 1 to see the locked layout.';
+    setPreviewLocked(false);
+    await refreshUnlock();
+    return '';
   }
 
   try {
-    const options = await readOptions('/api/unlock/options');
-    if (options.optionsJSON === undefined) {
-      return options.message ?? 'No options.';
+    const response = await postJson('/api/unlock/setup', { password });
+    if (!response.ok) {
+      return describeError(response.status, await readErrorCode(response));
     }
 
-    const { startAuthentication } = await import('@simplewebauthn/browser');
-    const result = await startAuthentication({ optionsJSON: options.optionsJSON as Parameters<typeof startAuthentication>[0]['optionsJSON'] });
-    return await sendResult('/api/unlock/verify', result);
+    applyState(await response.json() as UnlockState);
+    return '';
+  } catch (error) {
+    console.warn(`AiHub phone unlock: setting the password failed: ${String(error)}`);
+    return `Could not set the password: ${String(error)}`;
+  }
+}
+
+export async function unlockWithPassword(password: string): Promise<string> {
+  if (isPhonePreview()) {
+    setPreviewLocked(false);
+    await refreshUnlock();
+    return '';
+  }
+
+  try {
+    const response = await postJson('/api/unlock/verify', { password });
+    if (!response.ok) {
+      return describeError(response.status, await readErrorCode(response));
+    }
+
+    applyState(await response.json() as UnlockState);
+    return '';
   } catch (error) {
     console.warn(`AiHub phone unlock: unlocking failed: ${String(error)}`);
-    return `The phone could not be unlocked: ${String(error)}`;
+    return `Could not unlock: ${String(error)}`;
+  }
+}
+
+export async function changePassword(currentPassword: string, newPassword: string): Promise<string> {
+  if (isPhonePreview()) {
+    return 'Preview mode has no password to change.';
+  }
+
+  try {
+    const response = await postJson('/api/unlock/change', { currentPassword, newPassword });
+    if (!response.ok) {
+      return describeError(response.status, await readErrorCode(response));
+    }
+
+    applyState(await response.json() as UnlockState);
+    return 'Password updated.';
+  } catch (error) {
+    console.warn(`AiHub phone unlock: changing the password failed: ${String(error)}`);
+    return `Could not change the password: ${String(error)}`;
   }
 }
 
@@ -166,7 +204,7 @@ export async function lockNow(): Promise<void> {
 
 export function describeCountdown(state: UnlockState): string {
   if (!state.isUnlocked) {
-    return 'Locked (read-only)';
+    return state.hasPassword ? 'Locked (read-only)' : 'Locked (no password set yet)';
   }
 
   if (state.unlockedUntil === null) {

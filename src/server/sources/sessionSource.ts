@@ -42,6 +42,7 @@ export interface TranscriptView {
 export interface LaunchCommand {
   file: string;
   args: string[];
+  agyLogPath?: string;
 }
 
 export interface SessionSource {

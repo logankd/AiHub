@@ -88,6 +88,99 @@ export function parseStream(stdout: string): ParsedStream {
   return parsedStream;
 }
 
+export interface HeadlessAgyOptions {
+  executable: string;
+  executableArgs?: string[];
+  prompt: string;
+  model?: string;
+  effort?: string;
+  timeoutMilliseconds: number;
+  runFolder: string;
+  extraEnv?: Record<string, string>;
+}
+
+export interface ParsedAgyJsonOutput {
+  response: string;
+  status: string;
+  conversationId?: string;
+  durationSeconds?: number;
+  numTurns?: number;
+}
+
+export function parseAgyJsonOutput(stdout: string): ParsedAgyJsonOutput | undefined {
+  const lines = stdout.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith('{'));
+  for (let index = lines.length - 1; index >= 0; index--) {
+    try {
+      const parsed = JSON.parse(lines[index]) as Record<string, unknown>;
+      if (typeof parsed.response === 'string' || typeof parsed.status === 'string') {
+        return {
+          response: typeof parsed.response === 'string' ? parsed.response : '',
+          status: typeof parsed.status === 'string' ? parsed.status : 'UNKNOWN',
+          conversationId: typeof parsed.conversation_id === 'string' ? parsed.conversation_id : undefined,
+          durationSeconds: typeof parsed.duration_seconds === 'number' ? parsed.duration_seconds : undefined,
+          numTurns: typeof parsed.num_turns === 'number' ? parsed.num_turns : undefined,
+        };
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  return undefined;
+}
+
+export async function runHeadlessAgy(options: HeadlessAgyOptions): Promise<HeadlessRunResult> {
+  const childEnv: Record<string, string> = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (value !== undefined) {
+      childEnv[name] = value;
+    }
+  }
+
+  Object.assign(childEnv, options.extraEnv);
+  const args = [
+    ...(options.executableArgs ?? []),
+    '--output-format',
+    'json',
+    '--disable-slash-commands',
+    '--effort',
+    options.effort ?? 'low',
+    ...(options.model !== undefined ? ['--model', options.model] : []),
+    '-p',
+    options.prompt,
+  ];
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const child = spawn(options.executable, args, { cwd: options.runFolder, env: childEnv, shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    liveChildren.add(child);
+    child.once('close', () => {
+      liveChildren.delete(child);
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', chunk => {
+      stderr += chunk;
+    });
+
+    let isTimedOut = false;
+    timer = setTimeout(() => {
+      isTimedOut = true;
+      child.kill();
+    }, options.timeoutMilliseconds);
+    const exitCode = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', code => resolve(code));
+    });
+
+    return { stdout, stderr, exitCode, isTimedOut };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function runHeadlessClaude(options: HeadlessRunOptions): Promise<HeadlessRunResult> {
   const settingsPath = join(options.runFolder, 'settings.json');
   writeFileSync(settingsPath, JSON.stringify(options.settings));

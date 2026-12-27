@@ -1,5 +1,17 @@
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
+import {
+  buildSingleLineDeleteSequence,
+  computeSelectionRange,
+  deleteWordBackwardSequence,
+  isPrintableKey,
+  isSelectionMoveKey,
+  isWordDeleteBackwardShortcut,
+  type KeyboardSelection,
+  moveSelectionFocus,
+} from './terminalKeys.ts';
+import { createTerminalLinkHandler, createTerminalLinkProvider } from './terminalLinks.ts';
+import { attachTerminalTouchScroll, type TerminalTouchScrollController } from './terminalTouchScroll.ts';
 // xterm's own CSS is imported by styles.css into the "vendor" cascade layer, so it sits under the app's components and views.
 
 interface TerminalColours {
@@ -112,7 +124,9 @@ export function openTerminal(container: HTMLElement, pid: number, chatTool: Term
     lineHeight: 1.2,
     scrollback: terminalScrollback,
     theme: readTerminalTheme(),
+    linkHandler: createTerminalLinkHandler(),
   });
+  terminal.registerLinkProvider(createTerminalLinkProvider(terminal));
   openTerminals.add(terminal);
   const fitElement = document.createElement('div');
   fitElement.className = 'terminal-fit';
@@ -126,6 +140,19 @@ export function openTerminal(container: HTMLElement, pid: number, chatTool: Term
   let sentCols = 0;
   let sentRows = 0;
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+  let keyboardSelection: KeyboardSelection | undefined;
+  let touchScroll: TerminalTouchScrollController | undefined;
+
+  function sendInput(data: string): void {
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: 'input', data }));
+    }
+  }
+
+  function clearKeyboardSelection(): void {
+    keyboardSelection = undefined;
+    terminal.clearSelection();
+  }
 
   const socketScheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const socket = new WebSocket(`${socketScheme}//${location.host}/pty?pid=${pid}`);
@@ -189,9 +216,7 @@ export function openTerminal(container: HTMLElement, pid: number, chatTool: Term
     terminal.write(data);
   });
   terminal.onData(data => {
-    if (socket.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify({ type: 'input', data }));
-    }
+    sendInput(data);
   });
   terminal.attachCustomKeyEventHandler(keyboardEvent => {
     const isKeyDown = keyboardEvent.type === 'keydown';
@@ -211,7 +236,23 @@ export function openTerminal(container: HTMLElement, pid: number, chatTool: Term
     const isCopyShortcut = keyboardEvent.ctrlKey && !keyboardEvent.altKey && key === 'c';
     if (isCopyShortcut && terminal.hasSelection()) {
       if (isKeyDown) {
+        keyboardSelection = undefined;
         copySelection(terminal);
+      }
+
+      return false;
+    }
+
+    // Ctrl+X copies the selection and, for a single-line keyboard selection, deletes it from the prompt.
+    const isCutShortcut = keyboardEvent.ctrlKey && !keyboardEvent.altKey && !keyboardEvent.shiftKey && !keyboardEvent.metaKey && key === 'x';
+    if (isCutShortcut && terminal.hasSelection()) {
+      if (isKeyDown) {
+        const deleteSequence = keyboardSelection === undefined ? undefined : buildSingleLineDeleteSequence(keyboardSelection);
+        keyboardSelection = undefined;
+        copySelection(terminal);
+        if (deleteSequence !== undefined) {
+          sendInput(deleteSequence);
+        }
       }
 
       return false;
@@ -220,18 +261,110 @@ export function openTerminal(container: HTMLElement, pid: number, chatTool: Term
     // Ctrl+V: let the browser fire its native paste event, which xterm turns into input.
     const isPasteShortcut = keyboardEvent.ctrlKey && !keyboardEvent.altKey && key === 'v';
     if (isPasteShortcut) {
+      if (isKeyDown && keyboardSelection !== undefined) {
+        const deleteSequence = buildSingleLineDeleteSequence(keyboardSelection);
+        clearKeyboardSelection();
+        if (deleteSequence !== undefined) {
+          sendInput(deleteSequence);
+        }
+      }
+
       return false;
     }
 
+    // Shift+Arrow / Shift+Home / Shift+End / Ctrl+Shift+Arrow: select text from the cursor like a search bar.
+    if (isSelectionMoveKey(keyboardEvent)) {
+      if (isKeyDown) {
+        keyboardEvent.preventDefault();
+        const buffer = terminal.buffer.active;
+        const cursor = { col: buffer.cursorX, row: buffer.baseY + buffer.cursorY };
+        const current = keyboardSelection ?? { anchor: cursor, focus: cursor };
+        const nextFocus = moveSelectionFocus(current.focus, keyboardEvent.key, keyboardEvent.ctrlKey, {
+          cols: terminal.cols,
+          lineCount: buffer.length,
+          getLineText: row => buffer.getLine(row)?.translateToString(false) ?? '',
+        });
+        const nextSelection: KeyboardSelection = { anchor: current.anchor, focus: nextFocus };
+        const range = computeSelectionRange(nextSelection, terminal.cols);
+        if (range === undefined) {
+          clearKeyboardSelection();
+        } else {
+          keyboardSelection = nextSelection;
+          terminal.select(range.column, range.row, range.length);
+        }
+      }
+
+      return false;
+    }
+
+    // Ctrl+Backspace deletes the previous word (xterm defaults to \x08, which only deletes one character).
+    if (isWordDeleteBackwardShortcut(keyboardEvent)) {
+      if (isKeyDown) {
+        keyboardEvent.preventDefault();
+        if (keyboardSelection !== undefined && terminal.hasSelection()) {
+          const deleteSequence = buildSingleLineDeleteSequence(keyboardSelection);
+          clearKeyboardSelection();
+          if (deleteSequence !== undefined) {
+            sendInput(deleteSequence);
+            return false;
+          }
+        }
+
+        sendInput(deleteWordBackwardSequence);
+      }
+
+      return false;
+    }
+
+    // Backspace / Delete deletes an active single-line keyboard selection.
+    if ((keyboardEvent.key === 'Backspace' || keyboardEvent.key === 'Delete') && !keyboardEvent.ctrlKey && !keyboardEvent.altKey && !keyboardEvent.metaKey && keyboardSelection !== undefined && terminal.hasSelection()) {
+      if (isKeyDown) {
+        const deleteSequence = buildSingleLineDeleteSequence(keyboardSelection);
+        clearKeyboardSelection();
+        if (deleteSequence !== undefined) {
+          keyboardEvent.preventDefault();
+          sendInput(deleteSequence);
+          return false;
+        }
+      } else {
+        return false;
+      }
+    }
+
+    if (keyboardEvent.key === 'Escape' && keyboardSelection !== undefined && terminal.hasSelection()) {
+      if (isKeyDown) {
+        keyboardEvent.preventDefault();
+        clearKeyboardSelection();
+      }
+
+      return false;
+    }
+
+    if (keyboardSelection !== undefined && isKeyDown) {
+      if (isPrintableKey(keyboardEvent) && terminal.hasSelection()) {
+        const deleteSequence = buildSingleLineDeleteSequence(keyboardSelection);
+        clearKeyboardSelection();
+        if (deleteSequence !== undefined) {
+          sendInput(deleteSequence);
+        }
+      } else if (keyboardEvent.key !== 'Shift' && keyboardEvent.key !== 'Control' && keyboardEvent.key !== 'Alt' && keyboardEvent.key !== 'Meta') {
+        clearKeyboardSelection();
+      }
+    }
+
     if (newlineSequence !== undefined && keyboardEvent.key === 'Enter' && keyboardEvent.shiftKey) {
-      if (isKeyDown && socket.readyState === WebSocket.OPEN) {
-        socket.send(JSON.stringify({ type: 'input', data: newlineSequence }));
+      if (isKeyDown) {
+        sendInput(newlineSequence);
       }
 
       return false;
     }
 
     return true;
+  });
+
+  container.addEventListener('mousedown', () => {
+    keyboardSelection = undefined;
   });
 
   // Right-click copies the selection, or pastes when nothing is selected.
@@ -260,6 +393,11 @@ export function openTerminal(container: HTMLElement, pid: number, chatTool: Term
     console.debug('AiHub terminal: opening', { pid, fontState, fontFamily: terminalFontFamily });
     terminal.open(fitElement);
     isOpened = true;
+    touchScroll = attachTerminalTouchScroll({
+      terminal,
+      touchTarget: fitElement,
+      screenElement: fitElement,
+    });
     resizeObserver.observe(fitElement);
     window.addEventListener('focus', onFocus);
     sendSize('opened');
@@ -272,6 +410,7 @@ export function openTerminal(container: HTMLElement, pid: number, chatTool: Term
     resizeObserver.disconnect();
     window.removeEventListener('focus', onFocus);
     socket.close();
+    touchScroll?.dispose();
     openTerminals.delete(terminal);
     terminal.dispose();
   };

@@ -4,6 +4,8 @@ import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { assertRealPathUnder, isUnder } from './agentProfiles.ts';
 import { listAgentStatuses } from './agents.ts';
+import { chooseChatTool, claudeOnlyReasons, logChatToolChoice } from './chatTool.ts';
+import { readConfig, readDefaultChatTool } from './config.ts';
 import * as diagnostics from './diagnostics.ts';
 import * as hostedChats from './hostedChats.ts';
 import { logEvidence, logRunEvent } from './runLog.ts';
@@ -129,6 +131,8 @@ async function openHandoff({ request, purpose, story, storyFolder, realCwd, hand
   const oldSession = (await listSessionsShared()).find(candidate => candidate.sessionId === request.sessionId);
   const oldTerminal = oldSession === undefined ? undefined : terminals.list().find(candidate => candidate.pid === oldSession.pid);
   const newSessionId = randomUUID();
+  const toolChoice = chooseChatTool({ defaultTool: readDefaultChatTool((await readConfig()).config), claudeOnlyReason: purpose === 'resume' ? claudeOnlyReasons.handoffResume : claudeOnlyReasons.handoffWrapUp });
+  logChatToolChoice(`handoff_${purpose}`, toolChoice, { handoffId, story: story.id, retryCount: 0 });
   const claudeArgs = purpose === 'resume' ? ['--session-id', newSessionId, `/run-story ${story.id}`] : ['--session-id', newSessionId];
   const command = claudeSource.newChatCommand(claudeArgs);
   const newTerminal = await terminals.launch(command, realCwd, 'claude', hostedChats.launchOptions());
@@ -324,6 +328,8 @@ async function finishHandoff(work: FinishHandoff): Promise<void> {
       }
 
       const retrySessionId = randomUUID();
+      const retryToolChoice = chooseChatTool({ defaultTool: readDefaultChatTool((await readConfig()).config), claudeOnlyReason: work.purpose === 'resume' ? claudeOnlyReasons.handoffResume : claudeOnlyReasons.handoffWrapUp });
+      logChatToolChoice(`handoff_${work.purpose}`, retryToolChoice, { handoffId: work.handoffId, story: work.story, retryCount: retryCount + 1 });
       const retryArgs = work.purpose === 'resume' ? ['--session-id', retrySessionId, `/run-story ${work.story}`] : ['--session-id', retrySessionId];
       const retryCommand = claudeSource.newChatCommand(retryArgs);
       const retryTerminal = await terminals.launch(retryCommand, work.cwd, 'claude', hostedChats.launchOptions());

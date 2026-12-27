@@ -15,10 +15,6 @@ const lagWarningMilliseconds = 2000;
 // only reports a stall once it is over; a stall that never ends (a hung AiHub, D1) would leave no trace.
 const watchdogCheckMilliseconds = 1000;
 const watchdogStallMilliseconds = 5000;
-// Stack capture: on a stall the watchdog connects to the main thread's inspector (127.0.0.1 only), sends
-// Debugger.pause, logs the call frames and resumes. V8 delivers the pause at the next JS statement, so a stall in
-// JS is caught in the act (within ~100 ms), while a stall inside one native call (a sync syscall, ConPTY teardown,
-// execFileSync) is caught the moment that call returns: the frames then name the JS that made the native call.
 const stackNativeHintMilliseconds = 3000;
 const stackGiveUpMilliseconds = 15 * 60 * 1000;
 const stackFrameLimit = 40;
@@ -29,8 +25,6 @@ const { join } = require('node:path');
 const heartbeat = new Float64Array(workerData.heartbeatBuffer);
 let stallStartedAt = 0;
 let activeCapture = null;
-// Async and chained (order kept): a write held by a volume snapshot must not stop this thread from handling
-// the inspector messages of a stack capture. The line's time is when it was written here, not when it landed.
 let writeChain = Promise.resolve();
 function write(level, event, details) {
   const now = new Date();
@@ -164,8 +158,6 @@ setInterval(() => {
   if (silentMilliseconds > workerData.stallMilliseconds) {
     if (stallStartedAt === 0) {
       stallStartedAt = lastBeat;
-      // Ask for the stack first: on 2026-12-21 the stall line's own write was held 35 s by a volume snapshot,
-      // so a capture started after it only paused the main thread once the stall was over.
       captureStack(lastBeat);
       write('warn', 'event_loop_stalled', { silentMilliseconds, lastHeartbeat: new Date(lastBeat).toISOString(), stackCapture: workerData.inspectorUrl ? 'requested; see event_loop_stall_stack' : 'off (inspector not open)', meaning: 'the main thread has not run for this long; HTTP, MCP and terminals are not answering' });
     }
@@ -217,9 +209,6 @@ function startWatchdog(): void {
   }
 }
 
-// The watchdog's stack capture needs the main thread's inspector. It listens on 127.0.0.1 only, on a free port.
-// Any local process running as this user can attach to it (as with --inspect); AiHub is single-user, so that
-// adds nothing a local process could not already do. If AiHub was started with --inspect, that inspector is reused.
 function openStallInspector(): string | undefined {
   try {
     const existingUrl = inspector.url();
@@ -362,11 +351,6 @@ function writeToDayFile(level: string, event: string, details: Record<string, un
   dayState.bytes += lineBytes;
 }
 
-// The server's main thread never writes log lines itself: a held write (SentinelOne's volume snapshots hold
-// writes to C: for up to ~90 s) froze every HTTP, MCP and terminal answer while it lasted. Lines go to a queue
-// that one fs.promises.appendFile at a time drains, so a held write delays logging, not AiHub, and uses one
-// libuv pool thread. Order is kept. Scripts and hooks (no start() call) still write synchronously, so a
-// short-lived process loses nothing on exit; the server's queue is written synchronously at exit.
 const maxQueuedLogBytes = 20 * 1024 * 1024;
 const slowLogWriteMilliseconds = 2000;
 let queuedLines: { path: string; line: string; bytes: number }[] = [];

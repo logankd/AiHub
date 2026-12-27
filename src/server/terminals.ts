@@ -47,6 +47,7 @@ export interface HostedTerminal {
   pendingClients: Set<PendingClient>;
   agentId?: string;
   parentSessionId?: string;
+  agyLogPath?: string;
 }
 
 export interface TerminalExit {
@@ -120,7 +121,7 @@ function startTerminal(command: LaunchCommand, cwd: string, kind: TerminalKind, 
   const pty = nodePty.spawn(command.file, command.args, ptyOptions);
 
   const mirror = createScreenMirror();
-  const terminal: HostedTerminal = { pid: 0, kind, cwd, startedAt: Date.now(), pty, mirror, replay: '', receivedCharacters: 0, clients: new Set(), pendingClients: new Set(), agentId: options.agentId, parentSessionId: options.parentSessionId };
+  const terminal: HostedTerminal = { pid: 0, kind, cwd, startedAt: Date.now(), pty, mirror, replay: '', receivedCharacters: 0, clients: new Set(), pendingClients: new Set(), agentId: options.agentId, parentSessionId: options.parentSessionId, agyLogPath: command.agyLogPath };
 
   pty.onData(data => {
     options.onData?.();

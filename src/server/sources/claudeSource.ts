@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { pathExists } from '../asyncFs.ts';
 import * as diagnostics from '../diagnostics.ts';
 import { capInsertionOrder, dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from '../idleCaches.ts';
 import type { AgentSummary, SessionSource, SessionSummary, TranscriptEntry, TranscriptView } from './sessionSource.ts';
@@ -61,13 +62,18 @@ const sharedSessionsMilliseconds = 1000;
 let sharedSessions: { takenAt: number; promise: Promise<SessionSummary[]> } | undefined;
 let claudeExecutable: string | undefined;
 
-export async function resolveClaudeExecutable(reason: string): Promise<string> {
+export async function resolveClaudeExecutable(reason: string): Promise<string | undefined> {
   const startedAt = performance.now();
-  const { stdout } = await execFileAsync('where.exe', [toolName], { encoding: 'utf8' });
-  const previousPath = claudeExecutable;
-  claudeExecutable = stdout.split(/\r?\n/)[0];
-  diagnostics.log('executable_resolved', { tool: toolName, path: claudeExecutable, previousPath: previousPath ?? null, reason, lookupMilliseconds: Math.round(performance.now() - startedAt) });
-  return claudeExecutable;
+  try {
+    const { stdout } = await execFileAsync('where.exe', [toolName], { encoding: 'utf8' });
+    const previousPath = claudeExecutable;
+    claudeExecutable = stdout.split(/\r?\n/)[0];
+    diagnostics.log('executable_resolved', { tool: toolName, path: claudeExecutable, previousPath: previousPath ?? null, reason, lookupMilliseconds: Math.round(performance.now() - startedAt) });
+    return claudeExecutable;
+  } catch (error) {
+    diagnostics.warn('executable_lookup_failed', { tool: toolName, cachedPath: claudeExecutable ?? null, reason, failure: String(error), lookupMilliseconds: Math.round(performance.now() - startedAt), action: 'claude launches are refused until claude is on PATH; agy continues working' });
+    return undefined;
+  }
 }
 
 export function claudeExecutablePath(): string {
@@ -346,7 +352,7 @@ export async function findTranscriptPath(sessionId: string): Promise<string | un
   }
 
   const knownPath = transcriptPaths.get(sessionId);
-  if (knownPath && existsSync(knownPath)) {
+  if (knownPath && await pathExists(knownPath)) {
     return knownPath;
   }
 
@@ -357,7 +363,7 @@ export async function findTranscriptPath(sessionId: string): Promise<string | un
 
   for (const projectFolder of await readdir(projectsFolder)) {
     const candidatePath = join(projectsFolder, projectFolder, `${sessionId}.jsonl`);
-    if (existsSync(candidatePath)) {
+    if (await pathExists(candidatePath)) {
       transcriptPaths.set(sessionId, candidatePath);
       lastMissingScans.delete(sessionId);
       return candidatePath;
@@ -717,7 +723,7 @@ export const claudeSource: SessionSource = {
 
       if (transcriptPath) {
         const subagentsFolder = join(dirname(transcriptPath), sessionFile.sessionId, subagentsFolderName);
-        const subagentFileNames = existsSync(subagentsFolder) ? await readdir(subagentsFolder) : [];
+        const subagentFileNames = await pathExists(subagentsFolder) ? await readdir(subagentsFolder) : [];
         for (const subagentFileName of subagentFileNames) {
           if (!subagentFileName.endsWith(agentMetaSuffix)) {
             continue;

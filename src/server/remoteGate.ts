@@ -38,6 +38,17 @@ function isHostMatching(headers: IncomingHttpHeaders, settings: RemoteSettings):
   return host === settings.host || host === `${settings.host}:443`;
 }
 
+const framedFetchDests = ['iframe', 'frame', 'embed', 'object'];
+
+function isPublicShellRead(input: RemoteRequestInput, path: string): boolean {
+  if ((input.method !== 'GET' && input.method !== 'HEAD') || input.isUpgrade || guardedPathPattern.test(path)) {
+    return false;
+  }
+
+  const fetchDest = String(input.headers['sec-fetch-dest'] ?? '').toLowerCase();
+  return !framedFetchDests.includes(fetchDest);
+}
+
 export function checkRemoteRequest(input: RemoteRequestInput, settings: RemoteSettings): RemoteDecision {
   if (!allowedMethods.includes(input.method)) {
     return refuse(405, 'method');
@@ -69,7 +80,7 @@ export function checkRemoteRequest(input: RemoteRequestInput, settings: RemoteSe
   }
 
   const fetchSite = input.headers['sec-fetch-site'];
-  if (fetchSite !== undefined && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+  if (fetchSite !== undefined && fetchSite !== 'same-origin' && fetchSite !== 'none' && !isPublicShellRead(input, path)) {
     return refuse(403, 'fetch_site');
   }
 
@@ -103,6 +114,9 @@ function describeRefusalForLog(input: RemoteRequestInput, settings: RemoteSettin
     hasDeviceCookie: cookie.includes(`${deviceCookieName}=`),
     hostMatches: isHostMatching(input.headers, settings),
     isUpgrade: input.isUpgrade,
+    fetchSite: typeof input.headers['sec-fetch-site'] === 'string' ? input.headers['sec-fetch-site'].slice(0, 40) : undefined,
+    fetchMode: typeof input.headers['sec-fetch-mode'] === 'string' ? input.headers['sec-fetch-mode'].slice(0, 40) : undefined,
+    fetchDest: typeof input.headers['sec-fetch-dest'] === 'string' ? input.headers['sec-fetch-dest'].slice(0, 40) : undefined,
     meaning: 'a request that did not come through tailscale serve with the configured host and login, or broke a write rule, was refused before any route ran',
     action: 'none needed when the reason is a probe or a forged header; when it is your own phone, check the serve command, the host and login in config.remote and that the page is opened over https',
   };

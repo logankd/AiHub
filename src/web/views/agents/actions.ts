@@ -24,7 +24,7 @@ export async function resumeInAiHub(session: SessionView): Promise<void> {
     return;
   }
 
-  const response = await postJson('/api/terminals/resume', { sessionId: session.sessionId, pid: session.pid, cwd: session.cwd });
+  const response = await postJson('/api/terminals/resume', { sessionId: session.sessionId, pid: session.pid, cwd: session.cwd, tool: session.tool });
   if (response.status === 409) {
     agentsState.pendingResumes.set(session.pid, session);
     await showAlert('Close the original chat; AiHub will resume it when it exits.');
@@ -55,7 +55,7 @@ async function resumePendingChats(): Promise<boolean> {
 
     agentsState.pendingResumes.delete(pendingSession.pid);
     try {
-      const response = await postJson('/api/terminals/resume', { sessionId: pendingSession.sessionId, pid: pendingSession.pid, cwd: pendingSession.cwd });
+      const response = await postJson('/api/terminals/resume', { sessionId: pendingSession.sessionId, pid: pendingSession.pid, cwd: pendingSession.cwd, tool: pendingSession.tool });
       if (response.status === 409) {
         agentsState.pendingResumes.set(pendingSession.pid, pendingSession);
         continue;

@@ -2,6 +2,7 @@ import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
 import type { HostedChatRow, View } from '../shared/types.ts';
 import { loadFeeds, onPhoneTopic } from './live.ts';
+import { startPhoneNewChat } from './phoneNewChat.ts';
 import { openPhoneTerminal } from './phoneTerminal.ts';
 
 let chats: HostedChatRow[] = [];
@@ -35,11 +36,25 @@ function closeTerminal(): void {
   disposeTerminal = undefined;
 }
 
+function createListHeader(): HTMLElement {
+  const headerElement = createElement('div', 'phone-agents-header');
+  const newChatButton = createElement('button', 'pill-button is-primary phone-new-chat', '+ New chat') as HTMLButtonElement;
+  newChatButton.type = 'button';
+  newChatButton.addEventListener('click', () => {
+    void startPhoneNewChat(chats);
+  });
+  headerElement.append(createElement('h1', 'phone-heading', 'Agents'), newChatButton);
+  return headerElement;
+}
+
 function renderList(): void {
   closeTerminal();
   const liveChats = chats.filter(chat => chat.state === 'live');
   if (liveChats.length === 0) {
-    contentElement?.replaceChildren(createEmptyState({ title: hasLoaded ? 'No live chats' : 'Loading chats', text: hasLoaded ? 'Claude and agy chats hosted by AiHub show here while they run.' : 'Reading the hosted chats.' }));
+    contentElement?.replaceChildren(
+      createListHeader(),
+      createEmptyState({ title: hasLoaded ? 'No live chats' : 'Loading chats', text: hasLoaded ? 'Claude and agy chats hosted by AiHub show here while they run.' : 'Reading the hosted chats.' }),
+    );
     return;
   }
 
@@ -50,7 +65,7 @@ function renderList(): void {
     rowElement.append(createElement('span', 'phone-chat-title', `Chat ${chat.pid}`), createElement('span', 'phone-chat-line', describeChat(chat)));
     return rowElement;
   });
-  contentElement?.replaceChildren(createElement('h1', 'phone-heading', 'Agents'), ...rows);
+  contentElement?.replaceChildren(createListHeader(), ...rows);
 }
 
 function renderTerminal(chat: HostedChatRow): void {

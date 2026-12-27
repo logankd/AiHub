@@ -1,6 +1,6 @@
-import { existsSync } from 'node:fs';
 import { appendFile, lstat, mkdir, open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
+import { pathExists } from './asyncFs.ts';
 import * as diagnostics from './diagnostics.ts';
 import { dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from './idleCaches.ts';
 import { parseState } from './stories.ts';
@@ -201,7 +201,7 @@ export async function appendRunEvent(storyFolder: string, event: RunEvent): Prom
     throw new Error(`${runsFolder} resolves to ${realRunsFolder}, outside the story root ${storyRoot}. Remove the junction or symlink at ${runsFolder} so run events stay inside the story root.`);
   }
 
-  if (existsSync(path)) {
+  if (await pathExists(path)) {
     const runLogStats = await lstat(path);
     if (runLogStats.isSymbolicLink() || runLogStats.nlink > 1) {
       throw new Error(`${path} is a link (symbolic link: ${runLogStats.isSymbolicLink()}, hard links: ${runLogStats.nlink}), so appending would write through it to another file. Remove the link so the run log is a plain file.`);
@@ -246,7 +246,7 @@ export async function logEvidence(storyFolder: string, story: string, kind: (typ
 export async function readRunEvents(storyFolder: string): Promise<RunView[]> {
   const runsFolder = join(storyFolder, runsFolderName);
   const runs: RunView[] = [];
-  if (!existsSync(runsFolder)) {
+  if (!(await pathExists(runsFolder))) {
     return runs;
   }
 
@@ -267,7 +267,7 @@ export async function readRunEvents(storyFolder: string): Promise<RunView[]> {
 
 export async function readRun(storyFolder: string, runId: string): Promise<RunView | undefined> {
   const path = runLogPath(storyFolder, runId);
-  if (!existsSync(path)) {
+  if (!(await pathExists(path))) {
     return undefined;
   }
 

@@ -5,11 +5,9 @@ import { dirname } from 'node:path';
 import * as diagnostics from './diagnostics.ts';
 import { closeDeviceSockets } from './remoteSockets.ts';
 
-export interface StoredPasskey {
-  id: string;
-  publicKey: string;
-  counter: number;
-  transports?: string[];
+export interface StoredPassword {
+  salt: string;
+  hash: string;
 }
 
 interface StoredDevice {
@@ -19,10 +17,11 @@ interface StoredDevice {
   createdAt: string;
   expiresAt: string;
   lastSeenAt: string;
-  passkey?: StoredPasskey;
+  password?: StoredPassword;
+  passkey?: unknown;
 }
 
-export type PublicDevice = Omit<StoredDevice, 'tokenHash' | 'passkey'>;
+export type PublicDevice = Omit<StoredDevice, 'tokenHash' | 'password' | 'passkey'>;
 
 type AddDeviceResult = { device: PublicDevice } | { refusal: 'device_limit' };
 
@@ -32,9 +31,8 @@ export interface DeviceStore {
   touch: (deviceId: string) => Promise<void>;
   list: () => PublicDevice[];
   revoke: (deviceId: string) => Promise<boolean>;
-  findPasskey: (deviceId: string) => StoredPasskey | undefined;
-  savePasskey: (deviceId: string, passkey: StoredPasskey) => Promise<boolean>;
-  updatePasskeyCounter: (deviceId: string, counter: number) => Promise<void>;
+  findPassword: (deviceId: string) => StoredPassword | undefined;
+  savePassword: (deviceId: string, password: StoredPassword) => Promise<boolean>;
 }
 
 interface DeviceStoreOptions {
@@ -51,7 +49,7 @@ export function hashToken(token: string): string {
 }
 
 function toPublicDevice(device: StoredDevice): PublicDevice {
-  const { tokenHash: _tokenHash, passkey: _passkey, ...publicDevice } = device;
+  const { tokenHash: _tokenHash, password: _password, passkey: _passkey, ...publicDevice } = device;
   return publicDevice;
 }
 
@@ -172,27 +170,19 @@ export function createDeviceStore(filePath: string, options: DeviceStoreOptions 
       pruneExpired();
       return devices.map(toPublicDevice);
     },
-    findPasskey(deviceId) {
-      return devices.find(device => device.id === deviceId)?.passkey;
+    findPassword(deviceId) {
+      return devices.find(device => device.id === deviceId)?.password;
     },
-    async savePasskey(deviceId, passkey) {
+    async savePassword(deviceId, password) {
       const device = devices.find(candidate => candidate.id === deviceId);
       if (device === undefined) {
         return false;
       }
 
-      device.passkey = passkey;
-      await writeDevices('save_passkey');
+      device.password = password;
+      delete device.passkey;
+      await writeDevices('save_password');
       return true;
-    },
-    async updatePasskeyCounter(deviceId, counter) {
-      const device = devices.find(candidate => candidate.id === deviceId);
-      if (device?.passkey === undefined) {
-        return;
-      }
-
-      device.passkey = { ...device.passkey, counter };
-      await writeDevices('update_passkey_counter');
     },
     async revoke(deviceId) {
       const remaining = devices.filter(device => device.id !== deviceId);

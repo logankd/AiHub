@@ -1,8 +1,11 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { chooseChatTool, claudeOnlyReasons, logChatToolChoice } from './chatTool.ts';
 import * as diagnostics from './diagnostics.ts';
 import * as hostedChats from './hostedChats.ts';
+import { agySource } from './sources/agySource.ts';
 import { claudeExecutablePath, claudeSource } from './sources/claudeSource.ts';
+import type { ToolName } from './sources/sessionSource.ts';
 import * as terminals from './terminals.ts';
 
 export interface SeededLaunchRequest {
@@ -23,7 +26,7 @@ export interface HubLaunchers {
   launchStoryChat: (request: StoryLaunchRequest) => Promise<number>;
 }
 
-export function createHubLaunchers(options: { fakeLaunchPath: string | undefined }): HubLaunchers {
+export function createHubLaunchers(options: { fakeLaunchPath: string | undefined; readDefaultChatTool: () => Promise<ToolName> }): HubLaunchers {
   function stub(kind: string, cwd: string, args: string[]): number {
     const fakeLaunchPath = options.fakeLaunchPath as string;
     mkdirSync(dirname(fakeLaunchPath), { recursive: true });
@@ -34,6 +37,8 @@ export function createHubLaunchers(options: { fakeLaunchPath: string | undefined
 
   return {
     async launchSeededChat(request) {
+      const toolChoice = chooseChatTool({ defaultTool: await options.readDefaultChatTool(), claudeOnlyReason: claudeOnlyReasons.seededChat });
+      logChatToolChoice('seeded_chat', toolChoice, { cwd: request.cwd, argCount: request.args.length });
       if (options.fakeLaunchPath !== undefined) {
         return stub('seeded', request.cwd, request.args);
       }
@@ -49,8 +54,19 @@ export function createHubLaunchers(options: { fakeLaunchPath: string | undefined
     },
 
     async launchStoryChat(request) {
+      const toolChoice = chooseChatTool({ defaultTool: await options.readDefaultChatTool() });
+      logChatToolChoice('story_launch', toolChoice, { cwd: request.cwd, story: request.story, sessionId: request.sessionId });
       if (options.fakeLaunchPath !== undefined) {
-        return stub('story', request.cwd, request.args);
+        const launchArgs = toolChoice.tool === 'agy' ? ['-i', `/run-story ${request.story}`] : request.args;
+        return stub('story', request.cwd, launchArgs);
+      }
+
+      if (toolChoice.tool === 'agy') {
+        const agyArgs = ['-i', `/run-story ${request.story}`];
+        const terminal = await terminals.launch(agySource.newChatCommand(agyArgs), request.cwd, 'agy', hostedChats.launchOptions());
+        await hostedChats.track(terminal, { story: request.story });
+        terminals.requestFocus(terminal.pid);
+        return terminal.pid;
       }
 
       const terminal = await terminals.launch(claudeSource.newChatCommand(request.args), request.cwd, 'claude', hostedChats.launchOptions());

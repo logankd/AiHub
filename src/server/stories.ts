@@ -1,6 +1,6 @@
-import { existsSync } from 'node:fs';
 import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join, sep } from 'node:path';
+import { pathExists } from './asyncFs.ts';
 import * as config from './config.ts';
 import { dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from './idleCaches.ts';
 
@@ -101,18 +101,24 @@ async function readStories(): Promise<StoryState[]> {
   const stories: StoryState[] = [];
 
   for (const storyRoot of currentConfig.storyRoots) {
-    if (!existsSync(storyRoot)) {
+    if (!(await pathExists(storyRoot))) {
       continue;
     }
 
     const entries = await readdir(storyRoot, { withFileTypes: true });
     for (const entry of entries) {
       const statePath = join(storyRoot, entry.name, 'state.md');
-      if (!isStoryId(entry.name) || !entry.isDirectory() || !existsSync(statePath)) {
+      if (!isStoryId(entry.name) || !entry.isDirectory()) {
         continue;
       }
 
-      const { mtimeMs } = await stat(statePath);
+      let mtimeMs: number;
+      try {
+        ({ mtimeMs } = await stat(statePath));
+      } catch {
+        continue;
+      }
+
       let cached = parsedStateByPath.get(statePath);
       if (cached === undefined || cached.mtimeMs !== mtimeMs) {
         cached = { mtimeMs, parsedState: parseState(await readFile(statePath, 'utf8')), lastSeenAt: 0 };
@@ -130,7 +136,7 @@ async function readStories(): Promise<StoryState[]> {
         id: entry.name,
         root: storyRoot,
         isDone: /^done\b/i.test(cached.parsedState.phase),
-        hasFindings: existsSync(join(storyRoot, entry.name, 'findings.md')),
+        hasFindings: await pathExists(join(storyRoot, entry.name, 'findings.md')),
       });
     }
   }
@@ -142,7 +148,7 @@ export async function readFindings(storyId: string): Promise<string | undefined>
   const { config: currentConfig } = await config.readConfig();
   for (const storyRoot of currentConfig.storyRoots) {
     const findingsPath = join(storyRoot, storyId, 'findings.md');
-    if (existsSync(findingsPath)) {
+    if (await pathExists(findingsPath)) {
       if (!(await realpath(findingsPath)).startsWith(`${await realpath(storyRoot)}${sep}`)) {
         continue;
       }

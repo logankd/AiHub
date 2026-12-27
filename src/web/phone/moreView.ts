@@ -5,7 +5,7 @@ import { readLiveMode } from './live.ts';
 import { disablePush, enablePush, listenForNeedOpens, readPushStatus } from './pushClient.ts';
 import type { PushStatus } from './pushClient.ts';
 import { isPhonePreview } from './remoteMode.ts';
-import { describeCountdown, enrolPasskey, getUnlockState, lockNow, onUnlockChange, refreshUnlock, unlockWithPasskey } from './unlockClient.ts';
+import { changePassword, describeCountdown, getUnlockState, lockNow, onUnlockChange, refreshUnlock, setupPassword, unlockWithPassword } from './unlockClient.ts';
 
 interface PairInfo {
   device: { label: string; expiresAt: string };
@@ -18,6 +18,16 @@ function createButton(className: string, label: string, onClick: () => void): HT
   button.type = 'button';
   button.addEventListener('click', onClick);
   return button;
+}
+
+function createPasswordInput(placeholder: string, autocomplete: AutoFill): HTMLInputElement {
+  const input = document.createElement('input');
+  input.type = 'password';
+  input.className = 'phone-password-input';
+  input.placeholder = placeholder;
+  input.autocomplete = autocomplete;
+  input.required = true;
+  return input;
 }
 
 async function readDeviceText(): Promise<string> {
@@ -47,6 +57,86 @@ export function createMoreView(onForgotten: () => void): View {
   let deviceText = '';
   let pushStatus: PushStatus | undefined;
 
+  function buildSetupForm(): HTMLFormElement {
+    const form = createElement('form', 'phone-unlock-form') as HTMLFormElement;
+    const passwordInput = createPasswordInput('New password (4+ characters)', 'new-password');
+    const confirmInput = createPasswordInput('Confirm password', 'new-password');
+    const submitButton = createElement('button', 'phone-enrol pill-button is-primary', 'Set password') as HTMLButtonElement;
+    submitButton.type = 'submit';
+    form.append(passwordInput, confirmInput, submitButton);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const password = passwordInput.value;
+      const confirm = confirmInput.value;
+      if (password !== confirm) {
+        showMessage('Passwords do not match.');
+        return;
+      }
+
+      submitButton.disabled = true;
+      passwordInput.value = '';
+      confirmInput.value = '';
+      void setupPassword(password).then(message => {
+        submitButton.disabled = false;
+        showMessage(message);
+      });
+    });
+    return form;
+  }
+
+  function buildUnlockForm(): HTMLFormElement {
+    const form = createElement('form', 'phone-unlock-form') as HTMLFormElement;
+    const passwordInput = createPasswordInput('Password', 'current-password');
+    const submitButton = createElement('button', 'phone-unlock pill-button is-primary', 'Unlock') as HTMLButtonElement;
+    submitButton.type = 'submit';
+    form.append(passwordInput, submitButton);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const password = passwordInput.value;
+      submitButton.disabled = true;
+      passwordInput.value = '';
+      void unlockWithPassword(password).then(message => {
+        submitButton.disabled = false;
+        showMessage(message);
+      });
+    });
+    return form;
+  }
+
+  function buildChangePasswordDetails(): HTMLDetailsElement {
+    const details = document.createElement('details');
+    details.className = 'phone-change-password';
+    details.append(createElement('summary', '', 'Change password'));
+    const form = createElement('form', 'phone-unlock-form') as HTMLFormElement;
+    const currentInput = createPasswordInput('Current password', 'current-password');
+    const nextInput = createPasswordInput('New password (4+ characters)', 'new-password');
+    const confirmInput = createPasswordInput('Confirm new password', 'new-password');
+    const submitButton = createElement('button', 'pill-button', 'Update password') as HTMLButtonElement;
+    submitButton.type = 'submit';
+    form.append(currentInput, nextInput, confirmInput, submitButton);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      const current = currentInput.value;
+      const next = nextInput.value;
+      const confirm = confirmInput.value;
+      if (next !== confirm) {
+        showMessage('New passwords do not match.');
+        return;
+      }
+
+      submitButton.disabled = true;
+      currentInput.value = '';
+      nextInput.value = '';
+      confirmInput.value = '';
+      void changePassword(current, next).then(message => {
+        submitButton.disabled = false;
+        showMessage(message);
+      });
+    });
+    details.append(form);
+    return details;
+  }
+
   function render(): void {
     if (contentElement === undefined) {
       return;
@@ -57,12 +147,13 @@ export function createMoreView(onForgotten: () => void): View {
     unlockElement.append(createElement('h2', 'phone-subheading', 'Unlock'), createElement('p', 'phone-unlock-state', describeCountdown(state)));
     if (state.isUnlocked) {
       unlockElement.append(createButton('phone-lock-now pill-button', 'Lock now', () => void lockNow()));
-    } else if (state.hasPasskey) {
-      unlockElement.append(createButton('phone-unlock pill-button', 'Unlock', () => void unlockWithPasskey().then(showMessage)));
-    } else if (state.canEnrol) {
-      unlockElement.append(createButton('phone-enrol pill-button', 'Register a passkey', () => void enrolPasskey().then(showMessage)));
+      if (state.hasPassword) {
+        unlockElement.append(buildChangePasswordDetails());
+      }
+    } else if (state.hasPassword) {
+      unlockElement.append(buildUnlockForm());
     } else {
-      unlockElement.append(createElement('p', 'phone-more-note', 'No passkey is registered and the 10 minute window after pairing has passed. Pair the phone again to register one.'));
+      unlockElement.append(buildSetupForm());
     }
 
     if (messageText !== '') {

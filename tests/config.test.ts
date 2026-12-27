@@ -84,6 +84,28 @@ test('mergeConfigForSave_BodyWithRemote_KeepsDiskRemote', async () => {
   assert.deepEqual(mergeConfigForSave(body, diskConfig).remote, diskRemote);
 });
 
+test('mergeConfigForSave_BodyWithoutDefaultChatTool_KeepsDiskValue', async () => {
+  const { mergeConfigForSave } = await import('../src/server/config.ts');
+  const diskConfig = { storyRoots: ['C:\\Sample\\roots\\first'], prices: {}, defaultChatTool: 'agy' as const };
+  const body = { storyRoots: ['C:\\Sample\\roots\\first'], prices: {} };
+
+  assert.equal(mergeConfigForSave(body, diskConfig).defaultChatTool, 'agy');
+});
+
+test('isConfig_DefaultChatToolNotATool_ReturnsFalse', async () => {
+  const { isConfig } = await import('../src/server/config.ts');
+  const baseConfig = { storyRoots: ['C:\\Sample\\roots\\first'], prices: {} };
+
+  assert.equal(isConfig({ ...baseConfig, defaultChatTool: 'gemini' }), false);
+  assert.equal(isConfig({ ...baseConfig, defaultChatTool: 'agy' }), true);
+});
+
+test('readDefaultChatTool_KeyMissing_ReturnsClaude', async () => {
+  const { readDefaultChatTool } = await import('../src/server/config.ts');
+
+  assert.equal(readDefaultChatTool({ storyRoots: [], prices: {} }), 'claude');
+});
+
 test('readConfig_BadRemoteBlock_RestOfConfigLoads', async () => {
   const { readRemoteSettings } = await import('../src/server/config.ts');
   const slack = { isEnabled: true, target: 'U0AAAAAAAA', delaySeconds: 30 };

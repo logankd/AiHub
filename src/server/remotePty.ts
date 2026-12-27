@@ -77,7 +77,7 @@ function createRefusedInputLog(deviceId: string, pid: number): { record: () => v
   let timer: NodeJS.Timeout | undefined;
 
   function logRefused(count: number, isFirst: boolean): void {
-    diagnostics.warn('remote_pty_input_refused', { deviceId, pid, count, isFirst, windowMilliseconds: refusedInputWindowMilliseconds, meaning: isFirst ? 'the phone sent typed input to a terminal while it was locked; none of it reached the terminal and the typed bytes are never logged' : 'more typed input from the locked phone was refused in the same minute; count is the extra messages since the first line', action: 'none needed; unlock the phone with its passkey to type' });
+    diagnostics.warn('remote_pty_input_refused', { deviceId, pid, count, isFirst, windowMilliseconds: refusedInputWindowMilliseconds, meaning: isFirst ? 'the phone sent typed input to a terminal while it was locked; none of it reached the terminal and the typed bytes are never logged' : 'more typed input from the locked phone was refused in the same minute; count is the extra messages since the first line', action: 'none needed; unlock the phone with its password to type' });
   }
 
   function flush(): void {

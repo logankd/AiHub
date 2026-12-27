@@ -140,7 +140,7 @@ export function startRemoteListener(options: RemoteListenerOptions): RemoteListe
 
   const swAssets = buildSwAssetsScript(files);
   diagnostics.log('remote_sw_assets_built', { port: settings.port, version: swAssets.version, fileCount: swAssets.fileCount, meaning: 'the offline shell list was built in memory from the built files; it is never written to the dist folder' });
-  const unlock = createUnlock({ deviceStore: options.deviceStore, host: settings.host });
+  const unlock = createUnlock({ deviceStore: options.deviceStore });
   const data = options.data === undefined ? undefined : { ...options.data, isUnlocked: unlock.isUnlocked };
   const app = express();
   app.disable('x-powered-by');
