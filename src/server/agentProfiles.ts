@@ -92,16 +92,28 @@ export const toolProfiles: Record<ToolName, ToolProfile> = {
 
 export const roleProfiles: Record<string, RoleProfile> = {
   reviewer: {
-    models: { claude: ['sonnet', 'haiku', 'opus'], agy: ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-low'] },
+    models: { claude: ['opus', 'sonnet', 'haiku'], agy: ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-low'] },
     claudeTools: 'Read,Grep,Glob',
     agyMode: 'plan',
     sentinel: 'REVIEW COMPLETE',
   },
   planner: {
-    models: { claude: ['sonnet', 'haiku', 'opus'], agy: ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-low'] },
+    models: { claude: ['opus', 'sonnet', 'haiku'], agy: ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-low'] },
     claudeTools: 'Read,Grep,Glob',
     agyMode: 'plan',
     sentinel: 'PLAN COMPLETE',
+  },
+  challenger: {
+    models: { claude: ['opus', 'sonnet'], agy: ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-low'] },
+    claudeTools: 'Read,Grep,Glob',
+    agyMode: 'plan',
+    sentinel: 'CHALLENGE COMPLETE',
+  },
+  security: {
+    models: { claude: ['opus', 'sonnet'], agy: ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-low'] },
+    claudeTools: 'Read,Grep,Glob',
+    agyMode: 'plan',
+    sentinel: 'SECURITY COMPLETE',
   },
   scout: {
     models: { claude: ['haiku', 'sonnet'], agy: ['gemini-4-hydrogen-low'] },

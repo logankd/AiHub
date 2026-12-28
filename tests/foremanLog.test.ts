@@ -21,8 +21,8 @@ import type { LiveStatus } from '../src/server/agentIdentity.ts';
 import { createDeviceStore } from '../src/server/deviceStore.ts';
 import { createForemanLogStore, gateEscalationKind, questionEscalationKind } from '../src/server/foremanLog.ts';
 import { createAgentMcpServer } from '../src/server/mcpAgent.ts';
-import { buildClaudeStartArgs, createSessionInboxHandler, registerForemanTools } from '../src/server/foremanTools.ts';
-import type { ForemanLaunchInput } from '../src/server/foremanTools.ts';
+import { buildClaudeStartArgs, chooseBalancedSessionTool, createSessionInboxHandler, foremanSessionModels, registerForemanTools, validateSessionModel } from '../src/server/foremanTools.ts';
+import type { ForemanLaunchInput, ForemanLaunchResult } from '../src/server/foremanTools.ts';
 import { buildHostedChatRows, filterLoadedChats, isHostedTerminalVisibleInSessions } from '../src/server/hostedChats.ts';
 import type { HostedChat } from '../src/server/hostedChats.ts';
 import { createPairing, deviceCookieName } from '../src/server/pairing.ts';
@@ -174,6 +174,7 @@ function createFakeSocket(): { socket: WebSocket; sentMessages: string[]; emitMe
 
 async function createConnectedForemanClient(options: {
   foremanLog: ReturnType<typeof createForemanLogStore>;
+  readDefaultChatTool?: () => Promise<'claude' | 'agy'>;
   stories?: StoryState[];
   listStories?: () => Promise<StoryState[]>;
   sessions?: SessionSummary[];
@@ -184,7 +185,7 @@ async function createConnectedForemanClient(options: {
   listRequests?: () => Promise<RequestView[]>;
   onDecide?: (decision: Decision) => void;
   onLaunch?: (input: ForemanLaunchInput) => void;
-  launchSession?: (input: ForemanLaunchInput) => Promise<{ pid: number; sessionId?: string; tool: ForemanLaunchInput['tool']; cwd: string }>;
+  launchSession?: (input: ForemanLaunchInput) => Promise<ForemanLaunchResult>;
   checkLiveProcess?: (pid: number) => Promise<{ isLive: boolean; processName?: string; reason?: string }>;
   killTerminal?: typeof terminals.killTerminalVerified;
   probeStartTime?: (pid: number) => Promise<ProcessProbe>;
@@ -196,6 +197,7 @@ async function createConnectedForemanClient(options: {
   registerForemanTools(server, {
     foremanLog: options.foremanLog,
     readStoryRoots: async () => [storyRootFolder],
+    readDefaultChatTool: options.readDefaultChatTool,
     listStories: options.listStories ?? (async () => options.stories ?? [makeStoryState()]),
     listSessions: options.listSessions ?? (async () => options.sessions ?? []),
     listHostedChats: () => options.hostedChats ?? [],
@@ -217,7 +219,7 @@ async function createConnectedForemanClient(options: {
     logStoryEvent: async () => undefined,
     launchSession: options.launchSession ?? (async input => {
       options.onLaunch?.(input);
-      return { pid: 55501, sessionId: childSessionOne, tool: input.tool, cwd: input.cwd };
+      return { pid: 55501, sessionId: childSessionOne, tool: input.tool, cwd: input.cwd, ...(input.model === undefined ? {} : { model: input.model }) };
     }),
     checkLiveProcess: options.checkLiveProcess,
     killTerminal: options.killTerminal,
@@ -1568,6 +1570,282 @@ test('startSession_CleanupWithNoMatchingChildTerminal_RefusesToKill', async () =
     });
     assert.equal(pinnedResult.isError, true);
     assert.equal(capturedExpectedTerminal, pinnedTerminal);
+  } finally {
+    await close();
+  }
+});
+
+test('buildClaudeStartArgs_WithModel_PrependsModelFlag', () => {
+  assert.deepEqual(buildClaudeStartArgs(childSessionOne, undefined, 'opus'), ['--model', 'opus', '--session-id', childSessionOne]);
+  assert.deepEqual(buildClaudeStartArgs(childSessionOne, 'Inspect slice 1', 'sonnet'), ['--model', 'sonnet', '--session-id', childSessionOne, '--', 'Inspect slice 1']);
+});
+
+test('chooseBalancedSessionTool_CountsAndTieBreak_SpreadsLoadAcrossTools', () => {
+  const foremanAgyChat = makeHostedChat(sessionOne, 40001, { tool: 'agy', isForeman: true });
+  const foremanClaudeChat = makeHostedChat(sessionTwo, 40002, { tool: 'claude', isForeman: true });
+  const claudeChildOne = makeHostedChat(childSessionOne, 40011, { tool: 'claude', parentSessionId: sessionOne });
+  const claudeChildTerminal = { pid: 40011, kind: 'claude', parentSessionId: sessionOne } as HostedTerminal;
+  const agyChildOne = makeHostedChat(parentSessionOne, 40012, { tool: 'agy', parentSessionId: sessionTwo });
+  const agyChildTerminal = { pid: 40012, kind: 'agy', parentSessionId: sessionTwo } as HostedTerminal;
+  const lostAgyChild = makeHostedChat(undefined, 40013, { tool: 'agy', state: 'lost', parentSessionId: sessionOne });
+  const shellTerminal = { pid: 40014, kind: 'shell', parentSessionId: sessionOne } as HostedTerminal;
+  const visibleAgentTerminal = { pid: 40015, kind: 'agy', agentId: 'agent-1', parentSessionId: sessionOne } as HostedTerminal;
+
+  assert.equal(
+    chooseBalancedSessionTool([foremanAgyChat, lostAgyChild], [shellTerminal, visibleAgentTerminal], [makeSessionSummary(sessionOne, 40001, { tool: 'agy' })], sessionOne, 'agy'),
+    'claude',
+  );
+  assert.equal(
+    chooseBalancedSessionTool([foremanClaudeChat], [], [makeSessionSummary(sessionTwo, 40002, { tool: 'claude' })], sessionTwo, 'claude'),
+    'agy',
+  );
+  assert.equal(
+    chooseBalancedSessionTool([foremanAgyChat, claudeChildOne], [claudeChildTerminal], [makeSessionSummary(sessionOne, 40001, { tool: 'agy' })], sessionOne, 'claude'),
+    'agy',
+  );
+  assert.equal(
+    chooseBalancedSessionTool([foremanClaudeChat, agyChildOne], [agyChildTerminal], [makeSessionSummary(sessionTwo, 40002, { tool: 'claude' })], sessionTwo, 'agy'),
+    'claude',
+  );
+  assert.equal(
+    chooseBalancedSessionTool([], [], [], sessionOne, 'agy'),
+    'agy',
+  );
+  assert.equal(
+    chooseBalancedSessionTool([], [], [], sessionOne, 'claude'),
+    'claude',
+  );
+});
+
+test('startSession_AutoToolAndModelAllowList_BalancesAndRefusesInvalidModel', async () => {
+  assert.deepEqual(foremanSessionModels.claude, ['opus', 'sonnet', 'haiku']);
+  assert.deepEqual(foremanSessionModels.agy, ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-low', 'gemini-3.8-flash-high', 'gemini-3.8-flash-low']);
+  validateSessionModel('claude', 'opus');
+  validateSessionModel('agy', 'gemini-4-hydrogen-high');
+  assert.throws(() => validateSessionModel('claude', '--dangerously-skip-permissions'), CommsRefusedError);
+  assert.throws(() => validateSessionModel('agy', 'opus'), CommsRefusedError);
+
+  const foremanLog = createForemanLogStore({ dataFolder, port: 4430, now: () => clockMilliseconds });
+  const hostedChats: HostedChat[] = [
+    makeHostedChat(sessionOne, 45001, { tool: 'agy', isForeman: true }),
+    makeHostedChat(childSessionOne, 45002, { tool: 'claude', parentSessionId: sessionOne }),
+    makeHostedChat(undefined, 45003, { tool: 'agy', state: 'lost', parentSessionId: sessionOne }),
+  ];
+  const terminalList: HostedTerminal[] = [
+    { pid: 45001, kind: 'agy' } as HostedTerminal,
+    { pid: 45002, kind: 'claude', parentSessionId: sessionOne } as HostedTerminal,
+  ];
+  const sessions: SessionSummary[] = [
+    makeSessionSummary(sessionOne, 45001, { tool: 'agy' }),
+    makeSessionSummary(childSessionOne, 45002, { tool: 'claude' }),
+  ];
+  const launchedInputs: ForemanLaunchInput[] = [];
+  let nextPid = 46000;
+  const { client, close } = await createConnectedForemanClient({
+    foremanLog,
+    hostedChats,
+    terminalList,
+    sessions,
+    readDefaultChatTool: async () => 'claude',
+    launchSession: async input => {
+      launchedInputs.push(input);
+      nextPid += 1;
+      hostedChats.push(makeHostedChat(undefined, nextPid, { tool: input.tool, parentSessionId: input.parentSessionId }));
+      terminalList.push({ pid: nextPid, kind: input.tool, parentSessionId: input.parentSessionId } as HostedTerminal);
+      return { pid: nextPid, tool: input.tool, cwd: input.cwd, ...(input.model === undefined ? {} : { model: input.model }) };
+    },
+  });
+
+  try {
+    const claimed = await callJsonTool<{ foremanToken: string; leaseEpoch: number }>(client, 'claim_foreman', { sessionId: sessionOne });
+    const auth = { foremanToken: claimed.parsed!.foremanToken, leaseEpoch: claimed.parsed!.leaseEpoch };
+
+    const listed = await callJsonTool<{ activeChildCounts: { claude: number; agy: number } }>(client, 'list_sessions', {});
+    assert.equal(listed.isError, false);
+    assert.deepEqual(listed.parsed!.activeChildCounts, { claude: 1, agy: 0 });
+
+    const autoInvalidModel = await callJsonTool(client, 'start_session', { ...auth, tool: 'auto', cwd: repoWorkspaceFolder, model: 'opus' });
+    assert.equal(autoInvalidModel.isError, true);
+
+    const autoInvalidPrompt = await callJsonTool(client, 'start_session', { ...auth, tool: 'auto', cwd: repoWorkspaceFolder, prompt: '/run-story sample-story' });
+    assert.equal(autoInvalidPrompt.isError, true);
+
+    const flagLikeModel = await callJsonTool(client, 'start_session', { ...auth, tool: 'claude', cwd: repoWorkspaceFolder, model: '--dangerously-skip-permissions' });
+    assert.equal(flagLikeModel.isError, true);
+
+    const firstAuto = await callJsonTool<{ tool: string; model?: string }>(client, 'start_session', { ...auth, tool: 'auto', cwd: repoWorkspaceFolder, model: 'gemini-4-hydrogen-high' });
+    assert.equal(firstAuto.isError, false);
+    assert.equal(firstAuto.parsed!.tool, 'agy');
+    assert.equal(firstAuto.parsed!.model, 'gemini-4-hydrogen-high');
+
+    const secondAuto = await callJsonTool<{ tool: string; model?: string }>(client, 'start_session', { ...auth, tool: 'auto', cwd: repoWorkspaceFolder, model: 'opus' });
+    assert.equal(secondAuto.isError, false);
+    assert.equal(secondAuto.parsed!.tool, 'claude');
+    assert.equal(secondAuto.parsed!.model, 'opus');
+
+    const listedAfter = await callJsonTool<{ activeChildCounts: { claude: number; agy: number } }>(client, 'list_sessions', {});
+    assert.equal(listedAfter.isError, false);
+    assert.deepEqual(listedAfter.parsed!.activeChildCounts, { claude: 2, agy: 1 });
+    assert.deepEqual(launchedInputs.map(input => ({ tool: input.tool, model: input.model })), [
+      { tool: 'agy', model: 'gemini-4-hydrogen-high' },
+      { tool: 'claude', model: 'opus' },
+    ]);
+  } finally {
+    await close();
+  }
+});
+
+test('chooseBalancedSessionTool_StandaloneOrDeadHostedChats_ExcludedFromCountsAndAutoPick', async () => {
+  const foremanLog = createForemanLogStore({ dataFolder, port: 4431, now: () => clockMilliseconds });
+  const hostedChats: HostedChat[] = [
+    makeHostedChat(undefined, 47001, { tool: 'agy', parentSessionId: sessionTwo }),
+    makeHostedChat(sessionTwo, 47002, { tool: 'claude', parentSessionId: undefined }),
+    makeHostedChat(childSessionOne, 47003, { tool: 'claude', state: 'live', parentSessionId: sessionOne }),
+  ];
+  const terminalList: HostedTerminal[] = [
+    { pid: 47001, kind: 'agy', parentSessionId: sessionTwo } as HostedTerminal,
+    { pid: 47002, kind: 'claude' } as HostedTerminal,
+  ];
+  const sessions: SessionSummary[] = [
+    makeSessionSummary(sessionOne, 47001, { tool: 'agy' }),
+    makeSessionSummary(sessionTwo, 47002, { tool: 'claude' }),
+  ];
+
+  assert.equal(
+    chooseBalancedSessionTool(hostedChats, terminalList, sessions, sessionOne, 'agy'),
+    'claude',
+  );
+
+  const launchedInputs: ForemanLaunchInput[] = [];
+  const { client, close } = await createConnectedForemanClient({
+    foremanLog,
+    hostedChats,
+    terminalList,
+    sessions,
+    readDefaultChatTool: async () => 'agy',
+    onLaunch: input => launchedInputs.push(input),
+  });
+  try {
+    const claimed = await callJsonTool<{ foremanToken: string; leaseEpoch: number }>(client, 'claim_foreman', { sessionId: sessionOne });
+    const listed = await callJsonTool<{ activeChildCounts: { claude: number; agy: number } }>(client, 'list_sessions', {});
+    assert.equal(listed.isError, false);
+    assert.deepEqual(listed.parsed!.activeChildCounts, { claude: 0, agy: 0 });
+
+    const launched = await callJsonTool<{ tool: string }>(client, 'start_session', {
+      foremanToken: claimed.parsed!.foremanToken,
+      leaseEpoch: claimed.parsed!.leaseEpoch,
+      tool: 'auto',
+      cwd: repoWorkspaceFolder,
+    });
+    assert.equal(launched.isError, false);
+    assert.equal(launched.parsed!.tool, 'claude');
+    assert.equal(launchedInputs.length, 1);
+    assert.equal(launchedInputs[0].tool, 'claude');
+  } finally {
+    await close();
+  }
+});
+
+test('startSession_ConcurrentAutoCalls_SplitAcrossClaudeAndAgy', async () => {
+  const foremanLog = createForemanLogStore({ dataFolder, port: 4432, now: () => clockMilliseconds });
+  const hostedChats: HostedChat[] = [
+    makeHostedChat(sessionOne, 48001, { tool: 'agy', isForeman: true }),
+  ];
+  const terminalList: HostedTerminal[] = [
+    { pid: 48001, kind: 'agy' } as HostedTerminal,
+  ];
+  const sessions: SessionSummary[] = [
+    makeSessionSummary(sessionOne, 48001, { tool: 'agy' }),
+  ];
+  const launchResolvers: Array<() => void> = [];
+  let nextPid = 48100;
+  let shouldFailLaunch = false;
+  const { client, close } = await createConnectedForemanClient({
+    foremanLog,
+    hostedChats,
+    terminalList,
+    sessions,
+    readDefaultChatTool: async () => 'agy',
+    launchSession: async input => {
+      if (shouldFailLaunch) {
+        throw new Error('simulated launch failure');
+      }
+
+      await new Promise<void>(resolveLaunch => {
+        launchResolvers.push(resolveLaunch);
+        if (launchResolvers.length === 2) {
+          for (const release of launchResolvers) {
+            release();
+          }
+        }
+      });
+      nextPid += 1;
+      hostedChats.push(makeHostedChat(undefined, nextPid, { tool: input.tool, parentSessionId: input.parentSessionId }));
+      terminalList.push({ pid: nextPid, kind: input.tool, parentSessionId: input.parentSessionId } as HostedTerminal);
+      return { pid: nextPid, tool: input.tool, cwd: input.cwd };
+    },
+  });
+
+  try {
+    const claimed = await callJsonTool<{ foremanToken: string; leaseEpoch: number }>(client, 'claim_foreman', { sessionId: sessionOne });
+    const auth = { foremanToken: claimed.parsed!.foremanToken, leaseEpoch: claimed.parsed!.leaseEpoch };
+
+    const [firstResult, secondResult] = await Promise.all([
+      callJsonTool<{ tool: string }>(client, 'start_session', { ...auth, tool: 'auto', cwd: repoWorkspaceFolder }),
+      callJsonTool<{ tool: string }>(client, 'start_session', { ...auth, tool: 'auto', cwd: repoWorkspaceFolder }),
+    ]);
+    assert.equal(firstResult.isError, false);
+    assert.equal(secondResult.isError, false);
+    assert.deepEqual([firstResult.parsed!.tool, secondResult.parsed!.tool].sort(), ['agy', 'claude']);
+
+    shouldFailLaunch = true;
+    const failedResult = await callJsonTool(client, 'start_session', { ...auth, tool: 'auto', cwd: repoWorkspaceFolder });
+    assert.equal(failedResult.isError, true);
+
+    shouldFailLaunch = false;
+    launchResolvers.length = 0;
+    const [thirdResult, fourthResult] = await Promise.all([
+      callJsonTool<{ tool: string }>(client, 'start_session', { ...auth, tool: 'auto', cwd: repoWorkspaceFolder }),
+      callJsonTool<{ tool: string }>(client, 'start_session', { ...auth, tool: 'auto', cwd: repoWorkspaceFolder }),
+    ]);
+    assert.equal(thirdResult.isError, false);
+    assert.equal(fourthResult.isError, false);
+    assert.deepEqual([thirdResult.parsed!.tool, fourthResult.parsed!.tool].sort(), ['agy', 'claude']);
+  } finally {
+    await close();
+  }
+});
+
+test('startSession_OversizedModel_RefusedAndTruncated', async () => {
+  const oversizedModel = `${'a'.repeat(100)}\x1b[31m`;
+  assert.throws(
+    () => validateSessionModel('claude', oversizedModel),
+    error => {
+      assert.ok(error instanceof CommsRefusedError);
+      assert.equal(error.message.includes('a'.repeat(65)), false);
+      assert.equal(error.message.includes('\x1b'), false);
+      assert.equal(error.message.includes('a'.repeat(64)), true);
+      return true;
+    },
+  );
+
+  const foremanLog = createForemanLogStore({ dataFolder, port: 4433, now: () => clockMilliseconds });
+  const launchedInputs: ForemanLaunchInput[] = [];
+  const { client, close } = await createConnectedForemanClient({
+    foremanLog,
+    onLaunch: input => launchedInputs.push(input),
+  });
+  try {
+    const claimed = await callJsonTool<{ foremanToken: string; leaseEpoch: number }>(client, 'claim_foreman', { sessionId: sessionOne });
+    const rejected = await callJsonTool(client, 'start_session', {
+      foremanToken: claimed.parsed!.foremanToken,
+      leaseEpoch: claimed.parsed!.leaseEpoch,
+      tool: 'claude',
+      cwd: repoWorkspaceFolder,
+      model: 'm'.repeat(65),
+    });
+    assert.equal(rejected.isError, true);
+    assert.equal(launchedInputs.length, 0);
   } finally {
     await close();
   }

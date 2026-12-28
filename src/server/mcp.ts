@@ -156,18 +156,20 @@ async function launchForemanSession(input: ForemanLaunchInput): Promise<ForemanL
   const launchOptions = { ...hostedChats.launchOptions(), parentSessionId: input.parentSessionId };
   if (input.tool === 'claude') {
     const sessionId = randomUUID();
-    const claudeArgs = buildClaudeStartArgs(sessionId, input.prompt);
+    const claudeArgs = buildClaudeStartArgs(sessionId, input.prompt, input.model);
     const terminal = await terminals.launch(claudeSource.newChatCommand(claudeArgs), input.cwd, 'claude', launchOptions);
     await hostedChats.track(terminal, { sessionId, story: input.story, parentSessionId: input.parentSessionId, isForeman: false });
     terminals.requestFocus(terminal.pid);
-    return { pid: terminal.pid, sessionId, tool: 'claude', cwd: input.cwd, terminal };
+    return { pid: terminal.pid, sessionId, tool: 'claude', cwd: input.cwd, ...(input.model === undefined ? {} : { model: input.model }), terminal };
   }
 
-  const agyArgs = input.prompt !== undefined && input.prompt !== '' ? ['-i', input.prompt] : [];
+  const agyModelArgs = input.model === undefined ? [] : ['--model', input.model];
+  const agyPromptArgs = input.prompt !== undefined && input.prompt !== '' ? ['-i', input.prompt] : [];
+  const agyArgs = [...agyModelArgs, ...agyPromptArgs];
   const terminal = await terminals.launch(agySource.newChatCommand(agyArgs), input.cwd, 'agy', launchOptions);
   await hostedChats.track(terminal, { story: input.story, parentSessionId: input.parentSessionId, isForeman: false });
   terminals.requestFocus(terminal.pid);
-  return { pid: terminal.pid, tool: 'agy', cwd: input.cwd, terminal };
+  return { pid: terminal.pid, tool: 'agy', cwd: input.cwd, ...(input.model === undefined ? {} : { model: input.model }), terminal };
 }
 
 export async function reconcileStoryWaitEdges(storyRef: StoryRef): Promise<void> {
@@ -307,7 +309,7 @@ function createMcpServer(context: McpCallContext = {}): McpServer {
         story: z.string().describe('Story id'),
         sessionId: z.string().describe('Session id of the calling orchestrator'),
         tool: z.enum(toolNames),
-        role: z.string().describe('Role profile: reviewer, planner or scout'),
+        role: z.string().describe('Role profile: reviewer, planner, challenger, security or scout'),
         cwd: z.string().describe('Working folder, under the parent of a configured story root'),
         argsFile: z.string().describe('File holding the prompt, under the parent of a configured story root'),
         outputPath: z.string().describe('Existing folder inside the story folder (<storyRoot>\\<story>\\) plus a file name ending in .md; no segment below the story folder may start with "." or contain ":", and the name may not be CLAUDE.md, CLAUDE.local.md or AGENTS.md'),
@@ -421,6 +423,7 @@ function createMcpServer(context: McpCallContext = {}): McpServer {
   registerForemanTools(server, {
     foremanLog: foremanLogStore,
     readStoryRoots: async () => (await config.readConfig()).config.storyRoots,
+    readDefaultChatTool: async () => config.readDefaultChatTool((await config.readConfig()).config),
     listStories: () => listStories(),
     listSessions: listAllLiveSessions,
     listHostedChats: () => hostedChats.listEntries(),

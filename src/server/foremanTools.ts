@@ -31,6 +31,7 @@ const positivePidPattern = /^\d{1,10}$/;
 const instructionFileNames = ['claude.md', 'claude.local.md', 'agents.md'];
 const maxSnippetCharacters = 400;
 const maxTerminalTailCharacters = 2000;
+const maxModelCharacters = 64;
 const defaultTailLines = 15;
 const maxTailLines = 40;
 const maxSessionInboxGlobal = 50;
@@ -50,11 +51,19 @@ const readForemanInboxToolName = 'read_foreman_inbox';
 const readSessionInboxToolName = 'read_session_inbox';
 const answerForemanEscalationToolName = 'answer_foreman_escalation';
 
+export const foremanSessionModels: Record<ToolName, readonly string[]> = {
+  claude: ['opus', 'sonnet', 'haiku'],
+  agy: ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-low', 'gemini-3.8-flash-high', 'gemini-3.8-flash-low'],
+};
+
+const startSessionTools = [...toolNames, 'auto'] as const;
+
 export interface ForemanLaunchInput {
   tool: ToolName;
   cwd: string;
   story?: string;
   prompt?: string;
+  model?: string;
   parentSessionId: string;
 }
 
@@ -63,12 +72,14 @@ export interface ForemanLaunchResult {
   sessionId?: string;
   tool: ToolName;
   cwd: string;
+  model?: string;
   terminal?: HostedTerminal;
 }
 
 interface ForemanToolDeps {
   foremanLog: ForemanLogStore;
   readStoryRoots: () => Promise<string[]>;
+  readDefaultChatTool?: () => Promise<ToolName>;
   listStories: () => Promise<StoryState[]>;
   listSessions: () => Promise<SessionSummary[]>;
   listHostedChats: () => HostedChat[];
@@ -222,10 +233,152 @@ function readBoundedTerminalTail(terminal: HostedTerminal | undefined, tailLines
   return tailText.slice(-maxTerminalTailCharacters);
 }
 
-export function buildClaudeStartArgs(sessionId: string, prompt: string | undefined): string[] {
+export function buildClaudeStartArgs(sessionId: string, prompt: string | undefined, model?: string): string[] {
+  const modelArgs = model === undefined ? [] : ['--model', model];
   return prompt !== undefined && prompt !== ''
-    ? ['--session-id', sessionId, '--', prompt]
-    : ['--session-id', sessionId];
+    ? [...modelArgs, '--session-id', sessionId, '--', prompt]
+    : [...modelArgs, '--session-id', sessionId];
+}
+
+function countActiveChildSessionsByTool(
+  hostedChats: HostedChat[],
+  terminalList: HostedTerminal[],
+  liveSessions: SessionSummary[],
+  activeForemanSessionId: string | undefined,
+): Record<ToolName, number> {
+  const counts: Record<ToolName, number> = { claude: 0, agy: 0 };
+  const terminalByPid = new Map(terminalList.map(terminal => [terminal.pid, terminal]));
+  const liveTerminalPids = new Set(terminalList.map(terminal => terminal.pid));
+  const liveSessionByPid = new Map(liveSessions.map(session => [session.pid, session]));
+  const countedPids = new Set<number>();
+  const foremanPids = new Set<number>();
+  const activeForemanPid = activeForemanSessionId === undefined
+    ? undefined
+    : liveSessions.find(session => session.sessionId === activeForemanSessionId)?.pid;
+  if (activeForemanPid !== undefined) {
+    foremanPids.add(activeForemanPid);
+  }
+
+  for (const hostedChat of hostedChats) {
+    const isForemanChat = hostedChat.isForeman === true
+      || (activeForemanSessionId !== undefined && hostedChat.sessionId === activeForemanSessionId)
+      || (activeForemanPid !== undefined && hostedChat.pid === activeForemanPid);
+    if (isForemanChat) {
+      foremanPids.add(hostedChat.pid);
+      continue;
+    }
+
+    if (hostedChat.state !== 'live' || hostedChat.parentSessionId === undefined || !liveTerminalPids.has(hostedChat.pid)) {
+      continue;
+    }
+
+    const matchedTerminal = terminalByPid.get(hostedChat.pid);
+    if (matchedTerminal === undefined || matchedTerminal.kind === 'shell' || matchedTerminal.agentId !== undefined) {
+      continue;
+    }
+
+    const resolvedTool = hostedChat.tool ?? matchedTerminal.kind;
+    counts[resolvedTool] += 1;
+    countedPids.add(hostedChat.pid);
+  }
+
+  for (const terminal of terminalList) {
+    if (countedPids.has(terminal.pid) || foremanPids.has(terminal.pid)) {
+      continue;
+    }
+
+    if (terminal.kind === 'shell' || terminal.agentId !== undefined || terminal.parentSessionId === undefined) {
+      continue;
+    }
+
+    const matchedSession = liveSessionByPid.get(terminal.pid);
+    if (activeForemanSessionId !== undefined && matchedSession?.sessionId === activeForemanSessionId) {
+      continue;
+    }
+
+    counts[terminal.kind] += 1;
+    countedPids.add(terminal.pid);
+  }
+
+  return counts;
+}
+
+function findForemanTool(
+  hostedChats: HostedChat[],
+  terminalList: HostedTerminal[],
+  liveSessions: SessionSummary[],
+  activeForemanSessionId: string | undefined,
+): ToolName | undefined {
+  if (activeForemanSessionId === undefined) {
+    return undefined;
+  }
+
+  const liveForemanSession = liveSessions.find(session => session.sessionId === activeForemanSessionId);
+  if (liveForemanSession !== undefined) {
+    return liveForemanSession.tool;
+  }
+
+  const hostedForemanChat = hostedChats.find(entry => entry.sessionId === activeForemanSessionId);
+  if (hostedForemanChat === undefined) {
+    return undefined;
+  }
+
+  if (hostedForemanChat.tool !== undefined) {
+    return hostedForemanChat.tool;
+  }
+
+  const foremanTerminal = terminalList.find(terminal => terminal.pid === hostedForemanChat.pid);
+  if (foremanTerminal !== undefined && foremanTerminal.kind !== 'shell') {
+    return foremanTerminal.kind;
+  }
+
+  return undefined;
+}
+
+export function chooseBalancedSessionTool(
+  hostedChats: HostedChat[],
+  terminalList: HostedTerminal[],
+  liveSessions: SessionSummary[],
+  activeForemanSessionId: string | undefined,
+  defaultTool: ToolName,
+  pendingCounts?: Record<ToolName, number>,
+): ToolName {
+  const counts = countActiveChildSessionsByTool(hostedChats, terminalList, liveSessions, activeForemanSessionId);
+  const claudeCount = counts.claude + (pendingCounts?.claude ?? 0);
+  const agyCount = counts.agy + (pendingCounts?.agy ?? 0);
+  if (claudeCount < agyCount) {
+    return 'claude';
+  }
+
+  if (agyCount < claudeCount) {
+    return 'agy';
+  }
+
+  const foremanTool = findForemanTool(hostedChats, terminalList, liveSessions, activeForemanSessionId);
+  if (foremanTool === 'claude') {
+    return 'agy';
+  }
+
+  if (foremanTool === 'agy') {
+    return 'claude';
+  }
+
+  return defaultTool;
+}
+
+function sanitizeModelText(model: string): string {
+  return terminals.stripTerminalControlSequences(model.slice(0, maxModelCharacters));
+}
+
+export function validateSessionModel(tool: ToolName, model: string | undefined): void {
+  if (model === undefined) {
+    return;
+  }
+
+  const allowedModels = foremanSessionModels[tool];
+  if (model.length > maxModelCharacters || !allowedModels.includes(model)) {
+    throw new CommsRefusedError(`Refused: model "${sanitizeModelText(model)}" is not allowed for ${tool}; allowed: ${allowedModels.join(', ')}.`);
+  }
 }
 
 function validatePrompt(tool: ToolName, prompt: string | undefined): void {
@@ -263,6 +416,7 @@ export function registerForemanTools(server: McpServer, deps: ForemanToolDeps): 
   const killManagedTerminal = deps.killTerminal ?? terminals.killTerminalVerified;
   const checkLiveProcess = deps.checkLiveProcess ?? terminals.isLiveChatProcess;
   const selfPid = deps.selfPid ?? process.pid;
+  const pendingAutoCounts: Record<ToolName, number> = { claude: 0, agy: 0 };
 
   server.registerTool(
     claimForemanToolName,
@@ -324,6 +478,7 @@ export function registerForemanTools(server: McpServer, deps: ForemanToolDeps): 
           deps.foremanLog.readSnapshot(),
         ]);
         const hostedChats = deps.listHostedChats();
+        const activeChildCounts = countActiveChildSessionsByTool(hostedChats, deps.listTerminals(), liveSessions, snapshot.activeForeman?.sessionId);
         const storyBySession = new Map(stories.map(candidate => [candidate.session, candidate]));
         const chatBySession = new Map(hostedChats.filter(entry => entry.sessionId !== undefined).map(entry => [entry.sessionId as string, entry]));
         const childLinkBySession = new Map(snapshot.childLinks.map(link => [link.childSessionId, link]));
@@ -348,73 +503,118 @@ export function registerForemanTools(server: McpServer, deps: ForemanToolDeps): 
             };
           })
           .filter(session => story === undefined || session.story === story);
-        return { activeForeman: snapshot.activeForeman ?? null, leaseEpoch: snapshot.leaseEpoch, isReadFileDelegated: snapshot.isReadFileDelegated, sessions };
+        return { activeForeman: snapshot.activeForeman ?? null, leaseEpoch: snapshot.leaseEpoch, isReadFileDelegated: snapshot.isReadFileDelegated, activeChildCounts, sessions };
       }),
   );
 
   server.registerTool(
     startSessionToolName,
     {
-      description: 'run-story desk-only: starts a hosted claude or agy child chat linked to the active Foreman. Enforces realpath cwd containment under dirname(storyRoot), rejects cwd inside storyRoot or instruction files, and caps prompts at 16,000 characters.',
+      description: 'run-story desk-only: starts a hosted claude or agy child chat linked to the active Foreman. Supports tool: "auto" to balance active children across claude and agy, optional model allow-list selection, realpath cwd containment under dirname(storyRoot), rejects cwd inside storyRoot or instruction files, and caps prompts at 16,000 characters.',
       inputSchema: {
         foremanToken: z.string().describe(tokenDescription),
         leaseEpoch: z.number().int().positive().describe(epochDescription),
-        tool: z.enum(toolNames).describe('Tool to launch: claude or agy'),
+        tool: z.enum(startSessionTools).describe('Tool to launch: claude, agy, or auto'),
         cwd: z.string().describe('Absolute repository folder under dirname(storyRoot), outside storyRoot'),
         story: z.string().optional().describe('Optional story id to bind the child session to'),
         prompt: z.string().optional().describe('Optional initial prompt, at most 16,000 characters'),
+        model: z.string().max(maxModelCharacters).optional().describe('Optional model from the resolved tool allow-list'),
       },
     },
-    ({ foremanToken, leaseEpoch, tool, cwd, story, prompt }) =>
-      runTool(startSessionToolName, { leaseEpoch, tool, cwd, ...(story === undefined ? {} : { story }), promptLength: prompt?.length ?? 0 }, async () => {
-        const auth = { foremanToken, leaseEpoch };
-        await deps.foremanLog.verifyAuth(auth);
-        validatePrompt(tool, prompt);
-        const realCwd = await resolveLaunchCwd(cwd, story, deps);
-        const active = await deps.foremanLog.verifyAuth(auth);
-        const launched = await deps.launchSession({
+    ({ foremanToken, leaseEpoch, tool, cwd, story, prompt, model }) =>
+      runTool(
+        startSessionToolName,
+        {
+          leaseEpoch,
           tool,
-          cwd: realCwd,
+          cwd,
           ...(story === undefined ? {} : { story }),
-          ...(prompt === undefined ? {} : { prompt }),
-          parentSessionId: active.sessionId,
-        });
-        const childSessionId = launched.sessionId ?? `pending-pid-${launched.pid}`;
-        try {
-          await deps.foremanLog.linkChild({
-            childSessionId,
-            parentSessionId: active.sessionId,
-            pid: launched.pid,
-            tool: launched.tool,
-            cwd: launched.cwd,
-            ...(story === undefined ? {} : { story }),
-          }, auth);
-        } catch (error) {
-          if (error instanceof CommsRefusedError) {
-            const candidateTerminal = launched.terminal ?? deps.listTerminals().find(terminal => terminal.pid === launched.pid);
-            const expectedTerminal = candidateTerminal !== undefined
-              && candidateTerminal.kind !== 'shell'
-              && candidateTerminal.pid !== selfPid
-              && candidateTerminal.parentSessionId === active.sessionId
-              ? candidateTerminal
-              : undefined;
-            if (expectedTerminal === undefined) {
-              throw new CommsRefusedError(`${error.message} Orphaned child tab pid ${launched.pid} could not be stopped: no matching child terminal found.`);
-            }
-
-            const outcome = await killManagedTerminal(launched.pid, 'foreman start_session linkChild refused', 'user_close', {
-              expectedTerminal,
-              ...(deps.probeStartTime === undefined ? {} : { probeStartTime: deps.probeStartTime }),
-            });
-            if (!outcome.isKilled) {
-              throw new CommsRefusedError(`${error.message} Orphaned child tab pid ${launched.pid} could not be stopped: ${outcome.detail}`);
-            }
+          ...(model === undefined ? {} : { model: sanitizeModelText(model) }),
+          promptLength: prompt?.length ?? 0,
+        },
+        async () => {
+          const auth = { foremanToken, leaseEpoch };
+          const initialActive = await deps.foremanLog.verifyAuth(auth);
+          let resolvedTool: ToolName;
+          if (tool === 'auto') {
+            const [liveSessions, defaultTool] = await Promise.all([
+              deps.listSessions(),
+              deps.readDefaultChatTool === undefined ? Promise.resolve<ToolName>('claude') : deps.readDefaultChatTool(),
+            ]);
+            resolvedTool = chooseBalancedSessionTool(deps.listHostedChats(), deps.listTerminals(), liveSessions, initialActive.sessionId, defaultTool, pendingAutoCounts);
+          } else {
+            resolvedTool = tool;
           }
 
-          throw error;
-        }
-        return { pid: launched.pid, sessionId: launched.sessionId ?? null, tool: launched.tool, cwd: launched.cwd, parentSessionId: active.sessionId };
-      }),
+          validateSessionModel(resolvedTool, model);
+          validatePrompt(resolvedTool, prompt);
+          const isPendingAuto = tool === 'auto';
+          if (isPendingAuto) {
+            pendingAutoCounts[resolvedTool] += 1;
+          }
+
+          try {
+            const realCwd = await resolveLaunchCwd(cwd, story, deps);
+            const active = await deps.foremanLog.verifyAuth(auth);
+            const launched = await deps.launchSession({
+              tool: resolvedTool,
+              cwd: realCwd,
+              ...(story === undefined ? {} : { story }),
+              ...(prompt === undefined ? {} : { prompt }),
+              ...(model === undefined ? {} : { model }),
+              parentSessionId: active.sessionId,
+            });
+            const childSessionId = launched.sessionId ?? `pending-pid-${launched.pid}`;
+            try {
+              await deps.foremanLog.linkChild({
+                childSessionId,
+                parentSessionId: active.sessionId,
+                pid: launched.pid,
+                tool: launched.tool,
+                cwd: launched.cwd,
+                ...(story === undefined ? {} : { story }),
+              }, auth);
+            } catch (error) {
+              if (error instanceof CommsRefusedError) {
+                const candidateTerminal = launched.terminal ?? deps.listTerminals().find(terminal => terminal.pid === launched.pid);
+                const expectedTerminal = candidateTerminal !== undefined
+                  && candidateTerminal.kind !== 'shell'
+                  && candidateTerminal.pid !== selfPid
+                  && candidateTerminal.parentSessionId === active.sessionId
+                  ? candidateTerminal
+                  : undefined;
+                if (expectedTerminal === undefined) {
+                  throw new CommsRefusedError(`${error.message} Orphaned child tab pid ${launched.pid} could not be stopped: no matching child terminal found.`);
+                }
+
+                const outcome = await killManagedTerminal(launched.pid, 'foreman start_session linkChild refused', 'user_close', {
+                  expectedTerminal,
+                  ...(deps.probeStartTime === undefined ? {} : { probeStartTime: deps.probeStartTime }),
+                });
+                if (!outcome.isKilled) {
+                  throw new CommsRefusedError(`${error.message} Orphaned child tab pid ${launched.pid} could not be stopped: ${outcome.detail}`);
+                }
+              }
+
+              throw error;
+            }
+
+            const resolvedModel = launched.model ?? model;
+            return {
+              pid: launched.pid,
+              sessionId: launched.sessionId ?? null,
+              tool: launched.tool,
+              cwd: launched.cwd,
+              ...(resolvedModel === undefined ? {} : { model: resolvedModel }),
+              parentSessionId: active.sessionId,
+            };
+          } finally {
+            if (isPendingAuto) {
+              pendingAutoCounts[resolvedTool] -= 1;
+            }
+          }
+        },
+      ),
   );
 
   server.registerTool(
