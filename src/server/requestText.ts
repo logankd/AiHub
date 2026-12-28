@@ -2,6 +2,7 @@ const whatPrefixPattern = /^what:\s*/;
 const whySeparator = '\nwhy: ';
 const optionLinePattern = /^\s*(\d+)[.)]\s+(.+)$/;
 const questionPrefixPattern = /^question:/i;
+const blockerLinePattern = /^(?:blocked(?:\s*:|\s+(?:by|on|in)\b)|blocker\s*:)/i;
 
 export function readWhatLine(text: string): string {
   return text.split('\n')[0].replace(whatPrefixPattern, '');
@@ -37,4 +38,8 @@ export function isQuestionText(text: string): boolean {
     const trimmedLine = line.trim();
     return questionPrefixPattern.test(trimmedLine) || trimmedLine.endsWith('?');
   });
+}
+
+export function isBlockerText(text: string): boolean {
+  return text.split('\n').some(line => blockerLinePattern.test(line.trim()));
 }

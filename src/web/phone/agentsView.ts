@@ -1,6 +1,8 @@
 import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
+import { getFactoryOverview, onFactoryChange } from '../shared/factoryState.ts';
 import type { HostedChatRow, View } from '../shared/types.ts';
+import { createPhoneFactoryBadges, groupSessionsByForeman, summarizePhoneFactoryStatus } from '../views/agents/factoryBadges.ts';
 import { loadFeeds, onPhoneTopic } from './live.ts';
 import { startPhoneNewChat } from './phoneNewChat.ts';
 import { openPhoneTerminal } from './phoneTerminal.ts';
@@ -58,11 +60,32 @@ function renderList(): void {
     return;
   }
 
-  const rows = liveChats.map(chat => {
-    const rowElement = createElement('a', 'phone-chat-row') as HTMLAnchorElement;
+  const factoryOverview = getFactoryOverview();
+  const groupedChats = groupSessionsByForeman(liveChats, factoryOverview);
+  const rows = groupedChats.map(entry => {
+    const chat = entry.session;
+    const rowClasses = ['phone-chat-row'];
+    if (entry.isForeman) {
+      rowClasses.push('is-foreman-chat');
+    }
+
+    if (entry.isChild) {
+      rowClasses.push('is-child-chat');
+    }
+
+    const rowElement = createElement('a', rowClasses.join(' ')) as HTMLAnchorElement;
     rowElement.href = `#/agents/${chat.pid}`;
     rowElement.dataset.pid = String(chat.pid);
+    if (entry.parentSessionId !== undefined) {
+      rowElement.dataset.parentSessionId = entry.parentSessionId;
+    }
+
     rowElement.append(createElement('span', 'phone-chat-title', `Chat ${chat.pid}`), createElement('span', 'phone-chat-line', describeChat(chat)));
+    const badgesElement = createPhoneFactoryBadges(summarizePhoneFactoryStatus(factoryOverview, chat.sessionId, chat.story?.id, chat.parentSessionId, chat.pid));
+    if (badgesElement !== undefined) {
+      rowElement.append(badgesElement);
+    }
+
     return rowElement;
   });
   contentElement?.replaceChildren(createListHeader(), ...rows);
@@ -119,6 +142,9 @@ export const phoneAgentsView: View = {
     contentElement = createElement('div', 'phone-agents');
     sectionElement.append(contentElement);
     onPhoneTopic('chats', applyChats);
+    onFactoryChange(() => {
+      render();
+    });
   },
   show(params) {
     isShown = true;

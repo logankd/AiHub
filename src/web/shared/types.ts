@@ -22,7 +22,7 @@ export interface SessionSummary {
   agents: AgentSummary[];
 }
 
-export type SessionView = SessionSummary & { isHosted: boolean };
+export type SessionView = SessionSummary & { isHosted: boolean; parentSessionId?: string };
 
 export interface RunCard {
   agentId: string;
@@ -170,6 +170,7 @@ export interface HostedChatRow {
   pid: number;
   cwd: string;
   state: string;
+  parentSessionId?: string;
   lostReason?: string;
   lastLine?: 'done' | 'waiting';
   story?: { id: string; phase: string; gate: string };
@@ -248,3 +249,16 @@ export interface SessionCostsResponse {
   costs: Record<string, SessionCostEntry>;
   generatedAt: string;
 }
+
+export type {
+  FactoryActiveForeman,
+  FactoryAlert,
+  FactoryChildLink,
+  FactoryGateFinding,
+  FactoryGateStatus,
+  FactoryGateSummary,
+  FactoryOverview,
+  FactoryQualityGateDetail,
+  FactoryQualityGateDetailGate,
+  FactoryQualityGateSummary,
+} from '../../server/factoryRoutes.ts';

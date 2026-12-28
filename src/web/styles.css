@@ -2133,4 +2133,210 @@
   .inbox-row {
     box-shadow: var(--shadow-1);
   }
+
+  .foreman-launch-button {
+    flex: none;
+    white-space: nowrap;
+  }
+
+  .tab.is-foreman-session {
+    border-color: var(--st-run);
+  }
+
+  .tab.is-child-session {
+    margin-left: var(--s3);
+    border-left: 2px solid var(--st-run);
+  }
+
+  .factory-role-badge.is-foreman {
+    background: color-mix(in srgb, var(--st-run) 20%, var(--surface));
+    color: var(--st-run);
+    font-weight: 600;
+  }
+
+  .factory-role-badge.is-child {
+    background: var(--surface-muted);
+    color: var(--fg-muted);
+  }
+
+  .factory-hierarchy-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s2);
+    padding: var(--s1) var(--s2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    font-size: var(--t-xs);
+  }
+
+  .factory-hierarchy-detail {
+    color: var(--fg-muted);
+    font-family: var(--font-mono);
+  }
+
+  .factory-wait-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s1);
+    margin-top: var(--s1);
+  }
+
+  .factory-wait-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px var(--s2);
+    border: 1px solid var(--st-wait);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--st-wait) 16%, var(--surface));
+    color: var(--st-wait);
+    font-family: var(--font-mono);
+    font-size: var(--t-2xs);
+  }
+
+  .factory-alert-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s1);
+    margin-top: var(--s1);
+  }
+
+  .factory-alert-banner {
+    padding: var(--s2) var(--s3);
+    border: 1px solid var(--st-fail);
+    border-left-width: 4px;
+    border-radius: var(--radius);
+    background: color-mix(in srgb, var(--st-fail) 14%, var(--surface));
+    color: var(--st-fail);
+    font-size: var(--t-xs);
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+
+  .story-strip-scorecard {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s1) var(--s2);
+  }
+
+  .quality-scorecard {
+    display: flex;
+    flex-direction: column;
+    gap: var(--s2);
+    margin: 0 0 var(--s2) var(--s4);
+    padding: var(--s2) var(--s3);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--st-run);
+    border-radius: var(--radius);
+    background: var(--surface);
+    font-size: var(--t-xs);
+  }
+
+  .quality-scorecard-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s2);
+  }
+
+  .quality-gate-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s1);
+  }
+
+  .gate-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px var(--s2);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-muted);
+    color: var(--fg-muted);
+    font-family: var(--font-mono);
+    font-size: var(--t-2xs);
+  }
+
+  .gate-pill.is-pass {
+    border-color: var(--st-ok);
+    background: color-mix(in srgb, var(--st-ok) 14%, var(--surface));
+    color: var(--st-ok);
+  }
+
+  .gate-pill.is-warn {
+    border-color: var(--st-wait);
+    background: color-mix(in srgb, var(--st-wait) 14%, var(--surface));
+    color: var(--st-wait);
+  }
+
+  .gate-pill.is-fail {
+    border-color: var(--st-fail);
+    background: color-mix(in srgb, var(--st-fail) 14%, var(--surface));
+    color: var(--st-fail);
+  }
+
+  .quality-scorecard-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s1) var(--s3);
+    font-family: var(--font-mono);
+  }
+
+  .quality-scorecard-metric.is-ok {
+    color: var(--st-ok);
+  }
+
+  .quality-scorecard-metric.is-warn {
+    color: var(--st-wait);
+  }
+
+  .quality-scorecard-metric.is-fail {
+    color: var(--st-fail);
+    font-weight: 600;
+  }
+
+  .quality-scorecard-summary {
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--fg);
+  }
+
+  .quality-finding-note {
+    margin-top: var(--s1);
+    color: var(--fg-muted);
+  }
+
+  .quality-finding-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--s1) var(--s2);
+    margin-top: var(--s1);
+    padding-top: var(--s1);
+    border-top: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: var(--t-2xs);
+  }
+
+  .quality-finding-severity.is-error {
+    color: var(--st-fail);
+    font-weight: 600;
+  }
+
+  .quality-finding-severity.is-warning {
+    color: var(--st-wait);
+    font-weight: 600;
+  }
+
+  .quality-finding-severity.is-info {
+    color: var(--st-run);
+  }
+
+  .quality-finding-message {
+    font-family: var(--font-body);
+    color: var(--fg);
+    overflow-wrap: anywhere;
+  }
 }

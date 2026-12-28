@@ -4,10 +4,15 @@ import { appendFile, lstat, mkdir, readFile, realpath, rename, stat, writeFile }
 import { dirname, join, sep } from 'node:path';
 import {
   CommsRefusedError,
+  accessRequestKind,
   checkTextSize,
+  contractReadyKind,
   countOpenRequests,
+  deadlockStatus,
+  escalatedStatus,
   findDuplicateSend,
   foldRequests,
+  isWaitBookkeepingKind,
   maxMessagesPerMinute,
   maxPendingRequests,
   maxProgressCharacters,
@@ -18,23 +23,107 @@ import {
   resolveCursorStart,
   routeRequest,
   sha256Hex,
+  targetEndedStatus,
+  waitClearedKind,
+  waitDeadlockKind,
+  waitRegisteredKind,
+  waitTargetEndedKind,
 } from './agentComms.ts';
-import type { AgentCommsStore, AgentIdentity, AppendResult, CommsItem, Cursor, ProgressRecord, RecentSend, StoryRef } from './agentComms.ts';
+import type { AgentCommsStore, AgentIdentity, AppendResult, CommsItem, Cursor, NewItem, ProgressRecord, RecentSend, StoryRef } from './agentComms.ts';
 import { pathExists } from './asyncFs.ts';
 import * as diagnostics from './diagnostics.ts';
+import {
+  checkPlanContractMutation,
+  computeThreadKey,
+  countPairThreads,
+  findWaitCycle,
+  foldPeerState,
+  maxActiveWaitsPerAgent,
+  maxHopThreadHistory,
+  maxPeerHops,
+  maxThreadsPerPair,
+  readThreadHopCount,
+  sanitizePeerExcerpt,
+  validateThreadId,
+} from './peerProtocol.ts';
+import type { PeerEscalation, PeerState, WaitEdge } from './peerProtocol.ts';
+import { createWaitBus, storyRecipientWaitKey } from './waitBus.ts';
+import type { WaitSubscription } from './waitBus.ts';
 
 export interface FileStoreOptions {
   dataFolder: string;
   port: number;
   now?: () => number;
   readDoneStoryIds?: () => Promise<Set<string>>;
+  onEscalation?: (escalation: PeerEscalation) => Promise<void>;
 }
 
 export type ItemWaitOutcome = 'item' | 'timeout' | 'aborted';
 
+interface RegisterWaitInput {
+  from: string;
+  to: string;
+  topic: string;
+  timeoutMs: number;
+  isTargetLive: (agentId: string) => Promise<boolean>;
+}
+
+type RegisterWaitResult =
+  | { status: 'waiting'; waitId: string; to: string; topic: string; timeoutMs: number; isDuplicate: boolean }
+  | { status: typeof deadlockStatus; waitId: string; to: string; topic: string; cycle: string[]; affectedWaitIds: string[]; outcomeItemId: string }
+  | { status: typeof targetEndedStatus; waitId: string; to: string; topic: string; reason: string; outcomeItemId: string };
+
+interface ClearWaitInput {
+  from: string;
+  waitId: string;
+  reason: string;
+}
+
+interface ClearWaitResult {
+  waitId: string;
+  isCleared: boolean;
+  reason?: string;
+}
+
+interface EmitContractReadyInput {
+  from: string;
+  to: string;
+  contract: string;
+  topic?: string;
+  slice?: number;
+  text: string;
+}
+
+interface SendPeerMessageInput {
+  from: string;
+  to: string;
+  text: string;
+  threadId?: string;
+}
+
+type SendPeerMessageResult =
+  | { status: 'sent'; item: CommsItem; isDuplicate: boolean; hop?: number; threadKey?: string }
+  | { status: typeof escalatedStatus; threadKey: string; usedHops: number; escalationItemId: string; untrustedPeerExcerpt: string; reason: string };
+
+interface ReconciledWaitOutcome {
+  waitId: string;
+  from: string;
+  to: string;
+  topic: string;
+  reason: string;
+  outcomeItemId: string;
+}
+
 export interface FileStore extends AgentCommsStore {
   waitForNewItem(story: string, timeoutMilliseconds: number, signal: AbortSignal): Promise<ItemWaitOutcome>;
+  subscribeRecipient(story: string, recipient: string): WaitSubscription;
   readLastReturnedItemId(story: string, reader: string): string | undefined;
+  readPeerState(storyRef: StoryRef): Promise<PeerState>;
+  registerWait(storyRef: StoryRef, input: RegisterWaitInput): Promise<RegisterWaitResult>;
+  clearWait(storyRef: StoryRef, input: ClearWaitInput): Promise<ClearWaitResult>;
+  emitContractReady(storyRef: StoryRef, input: EmitContractReadyInput): Promise<AppendResult>;
+  sendPeerMessage(storyRef: StoryRef, input: SendPeerMessageInput): Promise<SendPeerMessageResult>;
+  reconcileWaitEdges(storyRef: StoryRef, isAgentLive: (agentId: string) => Promise<boolean>): Promise<ReconciledWaitOutcome[]>;
   flushSidecar(trigger: string): Promise<void>;
   flushSidecarSync(trigger: string): void;
 }
@@ -64,7 +153,18 @@ const journalFileName = 'messages.jsonl';
 const sidecarWriteDebounceMilliseconds = 500;
 const staleStoryMilliseconds = 14 * 24 * 60 * 60 * 1000;
 const sidecarPruneEveryMilliseconds = 60 * 60 * 1000;
+const maxTargetEndedEscalationEntries = 500;
 const previousTokenLoggedAgentIds = new Set<string>();
+const aihubSenderName = 'aihub';
+const targetEndedReason = 'target agent ended';
+const messageKind = 'message';
+const messagesRateNoun = 'messages';
+const waitEventsRateNoun = 'wait events';
+const duplicateMessageEvent = 'agent_message_duplicate';
+const duplicateMessageAction = 'nothing was appended; the first item id is returned with isDuplicate';
+const duplicateItemMissingEvent = 'agent_message_duplicate_item_missing';
+const duplicateItemMissingAction = 'the first item is no longer in the journal, so the message is appended as new';
+const emptyPeerState: PeerState = { activeWaits: [], resolvedWaits: [], contracts: [], hopCountsByThread: {} };
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -100,13 +200,16 @@ async function assertJournalIsPlainFileInsideStoryRoot(storyFolder: string, jour
   }
 }
 
-export function createFileStore({ dataFolder, port, now = Date.now, readDoneStoryIds }: FileStoreOptions): FileStore {
+export function createFileStore({ dataFolder, port, now = Date.now, readDoneStoryIds, onEscalation }: FileStoreOptions): FileStore {
   const sidecarPath = join(dataFolder, `agent-comms-${port}.json`);
   const journalsByPath = new Map<string, { mtimeMs: number; size: number; items: CommsItem[] }>();
+  const peerStatesByPath = new Map<string, { mtimeMs: number; size: number; state: PeerState }>();
   const chainsByStory = new Map<string, Promise<unknown>>();
   const recentSendsByKey = new Map<string, RecentSend[]>();
   const sendTimesByKey = new Map<string, number[]>();
-  const itemWaitersByStory = new Map<string, Set<() => void>>();
+  const waitEventTimesByKey = new Map<string, number[]>();
+  const targetEndedEscalationsByKey = new Map<string, number>();
+  const waitBus = createWaitBus();
   let sidecarChain: Promise<unknown> = Promise.resolve();
   let pendingSidecarWrite: PendingSidecarWrite | undefined;
   let state: Sidecar = { agents: [], cursors: {}, progress: {} };
@@ -253,6 +356,13 @@ export function createFileStore({ dataFolder, port, now = Date.now, readDoneStor
   }
 
   async function pruneFinishedStories(trigger: string): Promise<void> {
+    const nowMilliseconds = now();
+    for (const [key, recordedAt] of [...targetEndedEscalationsByKey]) {
+      if (nowMilliseconds - recordedAt >= messageWindowMilliseconds) {
+        targetEndedEscalationsByKey.delete(key);
+      }
+    }
+
     const doneStoryIds = await readDoneStoryIdsSafely(trigger);
     const prunableStories = findPrunableStories(doneStoryIds);
     if (prunableStories.length === 0) {
@@ -281,41 +391,24 @@ export function createFileStore({ dataFolder, port, now = Date.now, readDoneStor
   }
 
   function notifyItemWaiters(story: string, item: CommsItem): void {
-    const waiters = itemWaitersByStory.get(story);
-    if (waiters === undefined || waiters.size === 0) {
-      return;
-    }
-
-    diagnostics.detail('story_inbox_waiters_woken', { story, itemId: item.id, kind: item.kind, from: item.from, to: item.to, waiterCount: waiters.size });
-    for (const wake of [...waiters]) {
-      wake();
+    const waiterCount = waitBus.notify(storyRecipientWaitKey(story, item.to));
+    if (waiterCount > 0) {
+      diagnostics.detail('story_inbox_waiters_woken', { story, itemId: item.id, kind: item.kind, from: item.from, to: item.to, waiterCount });
     }
   }
 
-  function waitForNewItem(story: string, timeoutMilliseconds: number, signal: AbortSignal): Promise<ItemWaitOutcome> {
-    if (signal.aborted) {
-      return Promise.resolve('aborted');
+  function subscribeRecipient(story: string, recipient: string): WaitSubscription {
+    return waitBus.subscribe(storyRecipientWaitKey(story, recipient));
+  }
+
+  async function waitForNewItem(story: string, timeoutMilliseconds: number, signal: AbortSignal): Promise<ItemWaitOutcome> {
+    const subscription = subscribeRecipient(story, orchestratorName);
+    try {
+      const outcome = await subscription.wait(timeoutMilliseconds, signal);
+      return outcome === 'woken' ? 'item' : outcome;
+    } finally {
+      subscription.close();
     }
-
-    return new Promise(resolve => {
-      const waiters = itemWaitersByStory.get(story) ?? new Set<() => void>();
-      itemWaitersByStory.set(story, waiters);
-      const finish = (outcome: ItemWaitOutcome) => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
-        waiters.delete(onItem);
-        if (waiters.size === 0) {
-          itemWaitersByStory.delete(story);
-        }
-
-        resolve(outcome);
-      };
-      const onItem = () => finish('item');
-      const onAbort = () => finish('aborted');
-      const timer = setTimeout(() => finish('timeout'), timeoutMilliseconds);
-      waiters.add(onItem);
-      signal.addEventListener('abort', onAbort, { once: true });
-    });
   }
 
   void pruneFinishedStories('load');
@@ -352,6 +445,169 @@ export function createFileStore({ dataFolder, port, now = Date.now, readDoneStor
     return items;
   }
 
+  async function readPeerState(storyRef: StoryRef): Promise<PeerState> {
+    const journalPath = join(storyRef.folder, journalFileName);
+    if (!(await pathExists(journalPath))) {
+      return emptyPeerState;
+    }
+
+    const items = await readJournal(storyRef.folder);
+    const cachedJournal = journalsByPath.get(journalPath);
+    if (cachedJournal !== undefined) {
+      const cachedState = peerStatesByPath.get(journalPath);
+      if (cachedState !== undefined && cachedState.mtimeMs === cachedJournal.mtimeMs && cachedState.size === cachedJournal.size) {
+        return cachedState.state;
+      }
+
+      const state = foldPeerState(items);
+      peerStatesByPath.set(journalPath, { mtimeMs: cachedJournal.mtimeMs, size: cachedJournal.size, state });
+      return state;
+    }
+
+    return foldPeerState(items);
+  }
+
+  function enforceRateLimit(bucket: Map<string, number[]>, senderKey: string, from: string, nowMilliseconds: number, noun: string): void {
+    if (from === orchestratorName) {
+      return;
+    }
+
+    const eventTimes = (bucket.get(senderKey) ?? []).filter(eventTime => nowMilliseconds - eventTime < messageWindowMilliseconds);
+    if (eventTimes.length >= maxMessagesPerMinute) {
+      throw new CommsRefusedError(`Refused: ${from} already sent ${maxMessagesPerMinute} ${noun} in the last minute. Wait before sending more.`);
+    }
+
+    bucket.set(senderKey, [...eventTimes, nowMilliseconds]);
+  }
+
+  function buildItemFromNewItem(newItem: NewItem, id: string, nowMilliseconds: number): CommsItem {
+    const ts = new Date(nowMilliseconds).toISOString();
+    if (newItem.kind === messageKind) {
+      return {
+        id,
+        ts,
+        from: newItem.from,
+        to: newItem.to,
+        kind: messageKind,
+        text: newItem.text,
+        ...(newItem.threadId === undefined ? {} : { threadId: newItem.threadId }),
+        ...(newItem.hop === undefined ? {} : { hop: newItem.hop }),
+      };
+    }
+
+    if (newItem.kind === accessRequestKind) {
+      return {
+        id,
+        ts,
+        from: newItem.from,
+        to: routeRequest(newItem.requestKind),
+        kind: accessRequestKind,
+        text: newItem.text,
+        requestId: id,
+        requestKind: newItem.requestKind,
+        ...(newItem.target === undefined ? {} : { target: newItem.target }),
+      };
+    }
+
+    if (newItem.kind === waitRegisteredKind) {
+      return {
+        id,
+        ts,
+        from: newItem.from,
+        to: newItem.to,
+        kind: waitRegisteredKind,
+        text: newItem.text,
+        waitId: newItem.waitId,
+        topic: newItem.topic,
+        timeoutMs: newItem.timeoutMs,
+      };
+    }
+
+    if (newItem.kind === waitClearedKind) {
+      return {
+        id,
+        ts,
+        from: newItem.from,
+        to: newItem.to,
+        kind: waitClearedKind,
+        text: newItem.text,
+        waitId: newItem.waitId,
+        reason: newItem.reason,
+      };
+    }
+
+    if (newItem.kind === contractReadyKind) {
+      return {
+        id,
+        ts,
+        from: newItem.from,
+        to: newItem.to,
+        kind: contractReadyKind,
+        text: newItem.text,
+        contract: newItem.contract,
+        ...(newItem.topic === undefined ? {} : { topic: newItem.topic }),
+        ...(newItem.slice === undefined ? {} : { slice: newItem.slice }),
+      };
+    }
+
+    if (newItem.kind === waitDeadlockKind) {
+      return {
+        id,
+        ts,
+        from: newItem.from,
+        to: newItem.to,
+        kind: waitDeadlockKind,
+        text: newItem.text,
+        waitId: newItem.waitId,
+        topic: newItem.topic,
+        cycle: newItem.cycle,
+      };
+    }
+
+    return {
+      id,
+      ts,
+      from: newItem.from,
+      to: newItem.to,
+      kind: waitTargetEndedKind,
+      text: newItem.text,
+      waitId: newItem.waitId,
+      topic: newItem.topic,
+      reason: newItem.reason,
+    };
+  }
+
+  async function appendEscalationMessage(storyRef: StoryRef, text: string, nowMilliseconds: number, threadId?: string): Promise<CommsItem> {
+    const item = buildItemFromNewItem(
+      { kind: messageKind, from: aihubSenderName, to: orchestratorName, text, ...(threadId === undefined ? {} : { threadId }) },
+      randomUUID(),
+      nowMilliseconds,
+    );
+    await appendJournalItem(storyRef.folder, item);
+    notifyItemWaiters(storyRef.story, item);
+    return item;
+  }
+
+  function findDuplicateActiveWait(activeWaits: WaitEdge[], from: string, to: string, topic: string): WaitEdge | undefined {
+    return activeWaits.find(edge => edge.from === from && edge.to === to && edge.topic === topic);
+  }
+
+  function assertActiveWaitCapacity(activeWaits: WaitEdge[], from: string): void {
+    const activeCount = activeWaits.filter(edge => edge.from === from).length;
+    if (activeCount >= maxActiveWaitsPerAgent) {
+      throw new CommsRefusedError(`Refused: ${from} already has ${activeCount} active waits; the limit is ${maxActiveWaitsPerAgent}. Clear finished waits first.`);
+    }
+  }
+
+  function collectCycleEdgeKeys(cycle: string[]): Set<string> {
+    const edgeKeys = new Set<string>();
+    for (let index = 0; index < cycle.length - 1; index += 1) {
+      edgeKeys.add(`${cycle[index]}|${cycle[index + 1]}`);
+    }
+
+    return edgeKeys;
+  }
+
   async function appendJournalItem(storyFolder: string, item: CommsItem): Promise<void> {
     const journalPath = join(storyFolder, journalFileName);
     await assertJournalIsPlainFileInsideStoryRoot(storyFolder, journalPath);
@@ -365,12 +621,29 @@ export function createFileStore({ dataFolder, port, now = Date.now, readDoneStor
     const items = await readJournal(storyRef.folder);
     const cursor = state.cursors[storyRef.story]?.[reader];
     const { startIndex, isCursorLost } = resolveCursorStart(items, cursor);
-    const unread = items.slice(startIndex).filter(item => item.to === reader);
+    const unread = items.slice(startIndex).filter(item => item.to === reader && !isWaitBookkeepingKind(item.kind));
     if (isCursorLost) {
       diagnostics.warn('agent_comms_cursor_reset', { story: storyRef.story, reader, journalItemCount: items.length, skippedUnreadCount: items.filter(item => item.to === reader).length, reason: `the cursor item ${cursor?.lastItemId} is not in the journal`, action: 'the reader continues from the end of the journal' });
     }
 
     return { items, unread };
+  }
+
+  async function findLiveDuplicate(storyRef: StoryRef, recentSends: RecentSend[], from: string, to: string, textHash: string, nowMilliseconds: number): Promise<CommsItem | undefined> {
+    const duplicate = findDuplicateSend(recentSends, to, textHash, nowMilliseconds);
+    if (duplicate === undefined) {
+      return undefined;
+    }
+
+    const firstItem = (await readJournal(storyRef.folder)).find(item => item.id === duplicate.itemId);
+    if (firstItem !== undefined) {
+      diagnostics.warn(duplicateMessageEvent, { story: storyRef.story, from, to, firstItemId: duplicate.itemId, ageMilliseconds: nowMilliseconds - duplicate.ts, action: duplicateMessageAction });
+      return firstItem;
+    }
+
+    recentSends.splice(recentSends.indexOf(duplicate), 1);
+    diagnostics.warn(duplicateItemMissingEvent, { story: storyRef.story, from, to, firstItemId: duplicate.itemId, action: duplicateItemMissingAction });
+    return undefined;
   }
 
   return {
@@ -441,57 +714,379 @@ export function createFileStore({ dataFolder, port, now = Date.now, readDoneStor
         checkTextSize(newItem.text);
         const nowMilliseconds = now();
         const senderKey = `${storyRef.story}|${newItem.from}`;
-        const to = newItem.kind === 'message' ? newItem.to : routeRequest(newItem.requestKind);
         const textHash = sha256Hex(newItem.text);
         const recentSends = (recentSendsByKey.get(senderKey) ?? []).filter(recentSend => nowMilliseconds - recentSend.ts < messageWindowMilliseconds);
         recentSendsByKey.set(senderKey, recentSends);
 
-        if (newItem.kind === 'message') {
-          const duplicate = findDuplicateSend(recentSends, to, textHash, nowMilliseconds);
-          if (duplicate !== undefined) {
-            const firstItem = (await readJournal(storyRef.folder)).find(item => item.id === duplicate.itemId);
-            if (firstItem !== undefined) {
-              diagnostics.warn('agent_message_duplicate', { story: storyRef.story, from: newItem.from, to, firstItemId: duplicate.itemId, ageMilliseconds: nowMilliseconds - duplicate.ts, action: 'nothing was appended; the first item id is returned with isDuplicate' });
-              return { item: firstItem, isDuplicate: true };
-            }
-
-            recentSends.splice(recentSends.indexOf(duplicate), 1);
-            diagnostics.warn('agent_message_duplicate_item_missing', { story: storyRef.story, from: newItem.from, to, firstItemId: duplicate.itemId, action: 'the first item is no longer in the journal, so the message is appended as new' });
+        if (newItem.kind === messageKind) {
+          const firstItem = await findLiveDuplicate(storyRef, recentSends, newItem.from, newItem.to, textHash, nowMilliseconds);
+          if (firstItem !== undefined) {
+            return { item: firstItem, isDuplicate: true };
           }
 
-          if (newItem.from !== orchestratorName) {
-            const sendTimes = (sendTimesByKey.get(senderKey) ?? []).filter(sendTime => nowMilliseconds - sendTime < messageWindowMilliseconds);
-            if (sendTimes.length >= maxMessagesPerMinute) {
-              throw new CommsRefusedError(`Refused: ${newItem.from} already sent ${maxMessagesPerMinute} messages in the last minute. Wait before sending more.`);
-            }
-
-            sendTimesByKey.set(senderKey, [...sendTimes, nowMilliseconds]);
-          }
-        } else {
+          enforceRateLimit(sendTimesByKey, senderKey, newItem.from, nowMilliseconds, messagesRateNoun);
+        } else if (newItem.kind === accessRequestKind) {
           const openCount = countOpenRequests(foldRequests(await readJournal(storyRef.folder)), newItem.from);
           if (openCount >= maxPendingRequests) {
             throw new CommsRefusedError(`Refused: ${newItem.from} already has ${openCount} open access requests; the limit is ${maxPendingRequests}. Wait for answers.`);
           }
+        } else if (newItem.kind === waitRegisteredKind) {
+          const peerState = await readPeerState(storyRef);
+          const duplicateWait = findDuplicateActiveWait(peerState.activeWaits, newItem.from, newItem.to, newItem.topic);
+          if (duplicateWait !== undefined) {
+            const firstItem = (await readJournal(storyRef.folder)).find(item => item.id === duplicateWait.itemId);
+            if (firstItem !== undefined) {
+              return { item: firstItem, isDuplicate: true };
+            }
+          }
+
+          assertActiveWaitCapacity(peerState.activeWaits, newItem.from);
+          enforceRateLimit(waitEventTimesByKey, senderKey, newItem.from, nowMilliseconds, waitEventsRateNoun);
+        } else if (newItem.kind === contractReadyKind) {
+          enforceRateLimit(waitEventTimesByKey, senderKey, newItem.from, nowMilliseconds, waitEventsRateNoun);
         }
 
         const id = randomUUID();
-        const item: CommsItem =
-          newItem.kind === 'message'
-            ? { id, ts: new Date(nowMilliseconds).toISOString(), from: newItem.from, to, kind: 'message', text: newItem.text }
-            : { id, ts: new Date(nowMilliseconds).toISOString(), from: newItem.from, to, kind: 'access_request', text: newItem.text, requestId: id, requestKind: newItem.requestKind };
-        if (newItem.kind === 'access_request' && newItem.target !== undefined) {
-          item.target = newItem.target;
-        }
-
+        const item = buildItemFromNewItem(newItem, id, nowMilliseconds);
         await appendJournalItem(storyRef.folder, item);
-        if (newItem.kind === 'message') {
-          recentSends.push({ to, textHash, itemId: id, ts: nowMilliseconds });
+        if (newItem.kind === messageKind) {
+          recentSends.push({ to: newItem.to, textHash, itemId: id, ts: nowMilliseconds });
         }
 
+        if (item.kind !== waitRegisteredKind && item.kind !== waitClearedKind) {
+          notifyItemWaiters(storyRef.story, item);
+        }
+
+        return { item, isDuplicate: false };
+      });
+    },
+
+    sendPeerMessage(storyRef, input) {
+      return runInChain(storyRef.story, async (): Promise<SendPeerMessageResult> => {
+        checkTextSize(input.text);
+        const threadIdError = validateThreadId(input.threadId);
+        if (threadIdError !== undefined) {
+          throw new CommsRefusedError(threadIdError);
+        }
+
+        const isPeerToPeer = input.from !== orchestratorName && input.to !== orchestratorName;
+        if (isPeerToPeer) {
+          const contractMutationError = checkPlanContractMutation(input.text);
+          if (contractMutationError !== undefined) {
+            throw new CommsRefusedError(contractMutationError);
+          }
+        }
+
+        const nowMilliseconds = now();
+        const senderKey = `${storyRef.story}|${input.from}`;
+        const textHash = sha256Hex(input.text);
+        const recentSends = (recentSendsByKey.get(senderKey) ?? []).filter(recentSend => nowMilliseconds - recentSend.ts < messageWindowMilliseconds);
+        recentSendsByKey.set(senderKey, recentSends);
+
+        const firstItem = await findLiveDuplicate(storyRef, recentSends, input.from, input.to, textHash, nowMilliseconds);
+        if (firstItem !== undefined) {
+          return { status: 'sent', item: firstItem, isDuplicate: true, hop: firstItem.hop, threadKey: firstItem.threadId };
+        }
+
+        enforceRateLimit(sendTimesByKey, senderKey, input.from, nowMilliseconds, messagesRateNoun);
+
+        let threadKey: string | undefined;
+        let hop: number | undefined;
+        if (isPeerToPeer) {
+          const peerState = await readPeerState(storyRef);
+          threadKey = computeThreadKey(input.from, input.to, input.threadId);
+          const usedHops = readThreadHopCount(peerState.hopCountsByThread, threadKey);
+          const isNewThreadKey = usedHops === 0;
+          const isOverPairCap = isNewThreadKey && countPairThreads(peerState.hopCountsByThread, input.from, input.to) >= maxThreadsPerPair;
+          const isOverHistoryCap = isNewThreadKey && Object.keys(peerState.hopCountsByThread).length >= maxHopThreadHistory;
+          if (usedHops >= maxPeerHops || isOverPairCap || isOverHistoryCap) {
+            const safeThreadKey = sanitizePeerExcerpt(threadKey);
+            const safeFrom = sanitizePeerExcerpt(input.from);
+            const safeTo = sanitizePeerExcerpt(input.to);
+            const untrustedPeerExcerpt = sanitizePeerExcerpt(input.text);
+            const capSummary = isOverPairCap
+              ? `peer pair thread cap reached (${maxThreadsPerPair} threads)`
+              : isOverHistoryCap
+                ? `peer thread history cap reached (${maxHopThreadHistory} threads)`
+                : `peer exchange cap reached (${maxPeerHops} hops)`;
+            const reason = `Refused: ${capSummary} on thread "${safeThreadKey}" between ${safeFrom} and ${safeTo}; escalated to ${orchestratorName}.`;
+            const escalationText = `Question: ${capSummary} on thread ${safeThreadKey} between ${safeFrom} and ${safeTo}. How should they proceed?\nuntrustedPeerExcerpt: ${untrustedPeerExcerpt}`;
+            const escalationItem = await appendEscalationMessage(storyRef, escalationText, nowMilliseconds, safeThreadKey);
+            await onEscalation?.({
+              story: storyRef.story,
+              kind: 'hop_cap',
+              fromAgentId: input.from,
+              targetAgentId: input.to,
+              threadKey: safeThreadKey,
+              reason,
+              untrustedPeerExcerpt,
+            });
+            return { status: escalatedStatus, threadKey: safeThreadKey, usedHops, escalationItemId: escalationItem.id, untrustedPeerExcerpt, reason };
+          }
+
+          hop = usedHops + 1;
+        }
+
+        const id = randomUUID();
+        const item = buildItemFromNewItem({ kind: messageKind, from: input.from, to: input.to, text: input.text, threadId: threadKey, hop }, id, nowMilliseconds);
+        await appendJournalItem(storyRef.folder, item);
+        recentSends.push({ to: input.to, textHash, itemId: id, ts: nowMilliseconds });
+        notifyItemWaiters(storyRef.story, item);
+        return { status: 'sent', item, isDuplicate: false, hop, threadKey };
+      });
+    },
+
+    registerWait(storyRef, input) {
+      return runInChain(storyRef.story, async (): Promise<RegisterWaitResult> => {
+        if (input.from === input.to) {
+          throw new CommsRefusedError(`Refused: agent "${sanitizePeerExcerpt(input.from)}" cannot wait on itself.`);
+        }
+
+        if (input.from !== orchestratorName && input.to !== orchestratorName) {
+          const contractMutationError = checkPlanContractMutation(input.topic);
+          if (contractMutationError !== undefined) {
+            throw new CommsRefusedError(contractMutationError);
+          }
+        }
+
+        const nowMilliseconds = now();
+        const senderKey = `${storyRef.story}|${input.from}`;
+        const peerState = await readPeerState(storyRef);
+        const isLive = await input.isTargetLive(input.to);
+        if (!isLive) {
+          enforceRateLimit(waitEventTimesByKey, senderKey, input.from, nowMilliseconds, waitEventsRateNoun);
+          const waitId = randomUUID();
+          const outcomeItem = buildItemFromNewItem(
+            { kind: waitTargetEndedKind, from: input.to, to: input.from, waitId, topic: input.topic, reason: targetEndedReason, text: `Target ${input.to} ended before wait "${input.topic}" could complete.` },
+            randomUUID(),
+            nowMilliseconds,
+          );
+          await appendJournalItem(storyRef.folder, outcomeItem);
+          notifyItemWaiters(storyRef.story, outcomeItem);
+          const targetEndedKey = `${storyRef.story}|${input.from}|${input.to}`;
+          const lastTargetEndedAt = targetEndedEscalationsByKey.get(targetEndedKey);
+          if (lastTargetEndedAt === undefined || nowMilliseconds - lastTargetEndedAt >= messageWindowMilliseconds) {
+            if (targetEndedEscalationsByKey.size >= maxTargetEndedEscalationEntries) {
+              for (const [key, recordedAt] of [...targetEndedEscalationsByKey]) {
+                if (nowMilliseconds - recordedAt >= messageWindowMilliseconds) {
+                  targetEndedEscalationsByKey.delete(key);
+                }
+              }
+
+              while (targetEndedEscalationsByKey.size >= maxTargetEndedEscalationEntries) {
+                const oldestKey = targetEndedEscalationsByKey.keys().next().value;
+                if (oldestKey === undefined) {
+                  break;
+                }
+
+                targetEndedEscalationsByKey.delete(oldestKey);
+              }
+            }
+
+            targetEndedEscalationsByKey.delete(targetEndedKey);
+            targetEndedEscalationsByKey.set(targetEndedKey, nowMilliseconds);
+            const untrustedPeerExcerpt = sanitizePeerExcerpt(input.topic);
+            await appendEscalationMessage(storyRef, `Question: Agent ${input.from} tried to wait on ended target ${input.to} for topic "${untrustedPeerExcerpt}". Reassign or unblock?`, nowMilliseconds);
+            await onEscalation?.({
+              story: storyRef.story,
+              kind: targetEndedStatus,
+              fromAgentId: input.from,
+              targetAgentId: input.to,
+              reason: targetEndedReason,
+              untrustedPeerExcerpt,
+            });
+          }
+
+          return { status: targetEndedStatus, waitId, to: input.to, topic: input.topic, reason: targetEndedReason, outcomeItemId: outcomeItem.id };
+        }
+
+        const duplicateWait = findDuplicateActiveWait(peerState.activeWaits, input.from, input.to, input.topic);
+        if (duplicateWait !== undefined) {
+          return { status: 'waiting', waitId: duplicateWait.waitId, to: input.to, topic: input.topic, timeoutMs: duplicateWait.timeoutMs, isDuplicate: true };
+        }
+
+        assertActiveWaitCapacity(peerState.activeWaits, input.from);
+        enforceRateLimit(waitEventTimesByKey, senderKey, input.from, nowMilliseconds, waitEventsRateNoun);
+
+        const waitId = randomUUID();
+        const cycle = findWaitCycle(peerState.activeWaits, input.from, input.to);
+        if (cycle !== undefined) {
+          const cycleText = cycle.join(' -> ');
+          const callerDeadlockItem = buildItemFromNewItem(
+            { kind: waitDeadlockKind, from: input.to, to: input.from, waitId, topic: input.topic, cycle, text: `Deadlock detected: ${cycleText}` },
+            randomUUID(),
+            nowMilliseconds,
+          );
+          await appendJournalItem(storyRef.folder, callerDeadlockItem);
+          notifyItemWaiters(storyRef.story, callerDeadlockItem);
+
+          const affectedWaitIds: string[] = [waitId];
+          const cycleEdgeKeys = collectCycleEdgeKeys(cycle);
+          for (const edge of peerState.activeWaits) {
+            if (!cycleEdgeKeys.has(`${edge.from}|${edge.to}`)) {
+              continue;
+            }
+
+            const affectedItem = buildItemFromNewItem(
+              { kind: waitDeadlockKind, from: edge.to, to: edge.from, waitId: edge.waitId, topic: edge.topic, cycle, text: `Deadlock detected: ${cycleText}` },
+              randomUUID(),
+              nowMilliseconds,
+            );
+            await appendJournalItem(storyRef.folder, affectedItem);
+            notifyItemWaiters(storyRef.story, affectedItem);
+            affectedWaitIds.push(edge.waitId);
+          }
+
+          const untrustedPeerExcerpt = sanitizePeerExcerpt(cycleText);
+          await appendEscalationMessage(storyRef, `Question: Wait deadlock detected (${untrustedPeerExcerpt}). Resolve dependency order?`, nowMilliseconds);
+          await onEscalation?.({
+            story: storyRef.story,
+            kind: deadlockStatus,
+            fromAgentId: input.from,
+            targetAgentId: input.to,
+            cycle,
+            reason: `Deadlock detected: ${cycleText}`,
+            untrustedPeerExcerpt,
+          });
+          return { status: deadlockStatus, waitId, to: input.to, topic: input.topic, cycle, affectedWaitIds, outcomeItemId: callerDeadlockItem.id };
+        }
+
+        const waitItem = buildItemFromNewItem(
+          { kind: waitRegisteredKind, from: input.from, to: input.to, waitId, topic: input.topic, timeoutMs: input.timeoutMs, text: `Waiting on ${input.to}: ${input.topic}` },
+          randomUUID(),
+          nowMilliseconds,
+        );
+        await appendJournalItem(storyRef.folder, waitItem);
+        return { status: 'waiting', waitId, to: input.to, topic: input.topic, timeoutMs: input.timeoutMs, isDuplicate: false };
+      });
+    },
+
+    clearWait(storyRef, input) {
+      return runInChain(storyRef.story, async (): Promise<ClearWaitResult> => {
+        const peerState = await readPeerState(storyRef);
+        const edge = peerState.activeWaits.find(candidate => candidate.waitId === input.waitId);
+        if (edge === undefined) {
+          return { waitId: input.waitId, isCleared: false, reason: 'wait is not active' };
+        }
+
+        if (edge.from !== input.from) {
+          throw new CommsRefusedError(`Refused: wait "${input.waitId}" belongs to ${edge.from}, not ${input.from}.`);
+        }
+
+        if (edge.from !== orchestratorName && edge.to !== orchestratorName) {
+          const contractMutationError = checkPlanContractMutation(input.reason);
+          if (contractMutationError !== undefined) {
+            throw new CommsRefusedError(contractMutationError);
+          }
+        }
+
+        const clearedItem = buildItemFromNewItem(
+          { kind: waitClearedKind, from: edge.from, to: edge.to, waitId: edge.waitId, reason: input.reason, text: `Cleared wait on ${edge.to}: ${edge.topic}` },
+          randomUUID(),
+          now(),
+        );
+        await appendJournalItem(storyRef.folder, clearedItem);
+        return { waitId: edge.waitId, isCleared: true };
+      });
+    },
+
+    emitContractReady(storyRef, input) {
+      return runInChain(storyRef.story, async (): Promise<AppendResult> => {
+        checkTextSize(input.text);
+        if (input.from !== orchestratorName && input.to !== orchestratorName) {
+          const fieldsToCheck = [
+            input.text,
+            input.contract,
+            ...(input.topic === undefined ? [] : [input.topic]),
+            `${input.contract} ${input.topic ?? ''} ${input.text}`,
+          ];
+          for (const fieldValue of fieldsToCheck) {
+            const contractMutationError = checkPlanContractMutation(fieldValue);
+            if (contractMutationError !== undefined) {
+              throw new CommsRefusedError(contractMutationError);
+            }
+          }
+        }
+
+        const nowMilliseconds = now();
+        const senderKey = `${storyRef.story}|${input.from}`;
+        enforceRateLimit(waitEventTimesByKey, senderKey, input.from, nowMilliseconds, waitEventsRateNoun);
+        const item = buildItemFromNewItem(
+          {
+            kind: contractReadyKind,
+            from: input.from,
+            to: input.to,
+            contract: input.contract,
+            topic: input.topic,
+            slice: input.slice,
+            text: input.text,
+          },
+          randomUUID(),
+          nowMilliseconds,
+        );
+        await appendJournalItem(storyRef.folder, item);
         notifyItemWaiters(storyRef.story, item);
         return { item, isDuplicate: false };
       });
     },
+
+    reconcileWaitEdges(storyRef, isAgentLive) {
+      return runInChain(storyRef.story, async (): Promise<ReconciledWaitOutcome[]> => {
+        const peerState = await readPeerState(storyRef);
+        if (peerState.activeWaits.length === 0) {
+          return [];
+        }
+
+        const liveByAgentId = new Map<string, boolean>();
+        const outcomes: ReconciledWaitOutcome[] = [];
+        const nowMilliseconds = now();
+        for (const edge of peerState.activeWaits) {
+          if (edge.to === orchestratorName) {
+            continue;
+          }
+
+          let isLive = liveByAgentId.get(edge.to);
+          if (isLive === undefined) {
+            isLive = await isAgentLive(edge.to);
+            liveByAgentId.set(edge.to, isLive);
+          }
+
+          if (isLive) {
+            continue;
+          }
+
+          const outcomeItem = buildItemFromNewItem(
+            { kind: waitTargetEndedKind, from: edge.to, to: edge.from, waitId: edge.waitId, topic: edge.topic, reason: targetEndedReason, text: `Target ${edge.to} ended while ${edge.from} waited on "${edge.topic}".` },
+            randomUUID(),
+            nowMilliseconds,
+          );
+          await appendJournalItem(storyRef.folder, outcomeItem);
+          notifyItemWaiters(storyRef.story, outcomeItem);
+          const untrustedPeerExcerpt = sanitizePeerExcerpt(edge.topic);
+          await appendEscalationMessage(storyRef, `Question: Wait target ${edge.to} ended while ${edge.from} waited on "${untrustedPeerExcerpt}". Reassign or unblock?`, nowMilliseconds);
+          await onEscalation?.({
+            story: storyRef.story,
+            kind: targetEndedStatus,
+            fromAgentId: edge.from,
+            targetAgentId: edge.to,
+            reason: targetEndedReason,
+            untrustedPeerExcerpt,
+          });
+          outcomes.push({
+            waitId: edge.waitId,
+            from: edge.from,
+            to: edge.to,
+            topic: edge.topic,
+            reason: targetEndedReason,
+            outcomeItemId: outcomeItem.id,
+          });
+        }
+
+        return outcomes;
+      });
+    },
+
+    readPeerState,
 
     readItems(storyRef) {
       return readJournal(storyRef.folder);
@@ -502,8 +1097,8 @@ export function createFileStore({ dataFolder, port, now = Date.now, readDoneStor
         const { items, unread } = await selectUnread(storyRef, reader);
         if (items.length > 0) {
           const cursorsByReader = (state.cursors[storyRef.story] ??= {});
-          const lastReturnedItemId = unread.length > 0 ? unread[unread.length - 1].id : cursorsByReader[reader]?.lastReturnedItemId;
-          cursorsByReader[reader] = { lastItemId: items[items.length - 1].id, itemIndex: items.length - 1, lastReturnedItemId };
+          const lastReturnedItemId = items[items.length - 1].id;
+          cursorsByReader[reader] = { lastItemId: lastReturnedItemId, itemIndex: items.length - 1, lastReturnedItemId };
           await persistSidecar(`read cursor of ${reader}`);
         }
 
@@ -551,6 +1146,8 @@ export function createFileStore({ dataFolder, port, now = Date.now, readDoneStor
     },
 
     waitForNewItem,
+
+    subscribeRecipient,
 
     readLastReturnedItemId(story, reader) {
       return state.cursors[story]?.[reader]?.lastReturnedItemId;

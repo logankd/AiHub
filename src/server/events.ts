@@ -4,7 +4,7 @@ import { clearRepeating, log, summaryWindowMilliseconds, warn, warnRepeating } f
 type TopicReader = () => Promise<unknown>;
 type ClientKind = 'desktop' | 'phone';
 
-const topicNames = ['stories', 'notifications', 'sessions', 'chats', 'focus', 'counts', 'hub', 'needs'] as const;
+const topicNames = ['stories', 'notifications', 'sessions', 'chats', 'focus', 'counts', 'hub', 'needs', 'factory'] as const;
 type TopicName = (typeof topicNames)[number];
 
 const clientIdPattern = /^[A-Za-z0-9-]{8,64}$/;

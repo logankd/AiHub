@@ -55,6 +55,22 @@ const maxHandoffRetries = 1;
 // is refused, so two concurrent calls cannot open two tabs. The entry is removed when finishHandoff ends.
 const handoffsInFlightByStory = new Map<string, { handoffId: string; startedAt: string; newPid: number | undefined }>();
 
+export function isHandoffInFlight(story: string | undefined, pid?: number): boolean {
+  if (story !== undefined && handoffsInFlightByStory.has(story)) {
+    return true;
+  }
+
+  if (pid !== undefined) {
+    for (const entry of handoffsInFlightByStory.values()) {
+      if (entry.newPid === pid) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
 export async function handoff(request: HandoffRequest): Promise<HandoffResult> {
   if (!isStoryId(request.story)) {
     throw new Error(`Story id "${request.story}" must match ^[a-z0-9][a-z0-9-]{0,63}$`);

@@ -4,6 +4,7 @@ import { listRecords } from './agents.ts';
 import * as config from './config.ts';
 import { readCost } from './cost.ts';
 import * as diagnostics from './diagnostics.ts';
+import { blockerEscalationKind, gateEscalationKind } from './foremanLog.ts';
 import { dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from './idleCaches.ts';
 import * as mcp from './mcp.ts';
 import * as notifier from './notifier.ts';
@@ -12,7 +13,7 @@ import type { RunEvent } from './runLog.ts';
 import { findAgentTranscriptPath, findTranscriptPath, listSessionsShared, readSubagentEndStatus } from './sources/claudeSource.ts';
 import type { SubagentEnd } from './sources/claudeSource.ts';
 import * as stories from './stories.ts';
-import { buildSessionLost, markSilenceAlert } from './storyAlerts.ts';
+import { buildSessionLost, markSilenceAlert, noGateValues } from './storyAlerts.ts';
 
 const tickMilliseconds = 5000;
 const runEndedKind = 'run_ended';
@@ -29,6 +30,8 @@ const stoppedEndStatuses = new Set(['killed', 'stopped', 'failed']);
 const missingSessionTicksByStory = new Map<string, { ticks: number; lastMissingAt: number }>();
 const endCheckParentMtimeByAgentId = new Map<string, number>();
 const silenceStartByAgentId = new Map<string, number>();
+const seenGateByStory = new Map<string, string>();
+let isInitialGateSnapshotDone = false;
 
 // After run_ended the story is skipped, so its count is never cleared; one not counted for an hour is dropped.
 registerIdleCachePruner('watcher.missingSessionTicksByStory', nowMilliseconds => dropIdleEntries(
@@ -50,6 +53,7 @@ let summaryMaxMilliseconds = 0;
 let summaryLoggedEventCount = 0;
 let summaryFailedCount = 0;
 const slowTickMilliseconds = 1000;
+const foremanReconcileFailedEvent = 'watcher_foreman_reconcile_failed';
 const tickPhases = ['stories', 'sessions', 'config', 'runEvents', 'endChecks', 'costReads', 'notifier'] as const;
 
 type TickPhase = typeof tickPhases[number];
@@ -111,6 +115,17 @@ async function tick(phaseTimings: TickPhaseTimings): Promise<number> {
   ]);
   const sessionsById = new Map(sessions.map(session => [session.sessionId, session]));
   const { config: currentConfig } = await timePhase(phaseTimings, 'config', () => config.readConfig());
+  let linkedChildSessions = new Set<string>();
+  let linkedChildStories = new Set<string>();
+  try {
+    await mcp.reconcileForemanLease(sessions);
+    const foremanSnapshot = await mcp.foremanLogStore.readSnapshot();
+    linkedChildSessions = new Set(foremanSnapshot.childLinks.map(link => link.childSessionId));
+    linkedChildStories = new Set(foremanSnapshot.childLinks.map(link => link.story).filter((storyId): storyId is string => storyId !== undefined));
+    diagnostics.clearRepeating(foremanReconcileFailedEvent);
+  } catch (error) {
+    diagnostics.warnRepeating(foremanReconcileFailedEvent, foremanReconcileFailedEvent, { reason: String(error) });
+  }
   const loggedKinds: string[] = [];
   const runningAgentIds = new Set<string>();
   const sessionLostInputs: notifier.SessionLostInput[] = [];
@@ -119,10 +134,38 @@ async function tick(phaseTimings: TickPhaseTimings): Promise<number> {
 
   for (const story of storyList) {
     if (story.isDone) {
+      seenGateByStory.delete(story.id);
       continue;
     }
 
+    if (noGateValues.has(story.gate)) {
+      seenGateByStory.delete(story.id);
+    } else if (seenGateByStory.get(story.id) !== story.gate) {
+      seenGateByStory.set(story.id, story.gate);
+      if (isInitialGateSnapshotDone && (linkedChildSessions.has(story.session) || linkedChildStories.has(story.id))) {
+        try {
+          await mcp.foremanLogStore.postEscalation({
+            kind: gateEscalationKind,
+            story: story.id,
+            fromAgentId: story.session,
+            reason: `Gate opened in story ${story.id}: ${story.gate}`,
+            untrustedPeerExcerpt: '',
+          });
+          diagnostics.clearRepeating(`watcher_gate_escalation_failed:${story.id}`);
+        } catch (error) {
+          diagnostics.warnRepeating(`watcher_gate_escalation_failed:${story.id}`, 'watcher_gate_escalation_failed', { story: story.id, reason: String(error) });
+        }
+      }
+    }
+
     const storyFolder = join(story.root, story.id);
+    try {
+      await mcp.reconcileStoryWaitEdges({ story: story.id, folder: storyFolder });
+      diagnostics.clearRepeating(`watcher_wait_reconcile_failed:${story.id}`);
+    } catch (error) {
+      diagnostics.warnRepeating(`watcher_wait_reconcile_failed:${story.id}`, 'watcher_wait_reconcile_failed', { story: story.id, storyFolder, reason: String(error) });
+    }
+
     let runId: string;
     try {
       runId = await timePhase(phaseTimings, 'runEvents', () => readRunId(storyFolder));
@@ -178,6 +221,13 @@ async function tick(phaseTimings: TickPhaseTimings): Promise<number> {
         if (sessionLost !== undefined) {
           const sessionLostDetails = { gate: sessionLost.gate, runningAgentIds: sessionLost.runningAgentIds, roles: sessionLost.roles };
           await logEvidence(storyFolder, story.id, sessionLostKind, sessionLostDetails, { ...sessionLostDetails, story: story.id, sessionId: story.session, reason: 'the session is gone while a gate is open or a registered agent is still running; logged once because run_ended makes the next ticks skip the story' });
+          await mcp.foremanLogStore.postEscalation({
+            kind: blockerEscalationKind,
+            story: story.id,
+            fromAgentId: story.session,
+            reason: `Session lost in story ${story.id} (gate: ${sessionLost.gate || '-'})`,
+            untrustedPeerExcerpt: '',
+          });
           loggedKinds.push(sessionLostKind);
           sessionLostInputs.push({ story: story.id, sessionId: story.session });
         }
@@ -375,6 +425,7 @@ async function tick(phaseTimings: TickPhaseTimings): Promise<number> {
     diagnostics.warnRepeating('notifier_pass_failed', 'notifier_pass_failed', { error: String(error), stack: error instanceof Error ? error.stack : undefined, action: 'no notification this tick; the next tick runs the pass again' });
   }
 
+  isInitialGateSnapshotDone = true;
   diagnostics.clearRepeating('watcher_tick_failed');
   return loggedKinds.length;
 }

@@ -42,6 +42,7 @@ export interface PhoneDataDeps {
   readTheme?: () => string;
   readTerminalDefaults?: () => Promise<TerminalDefaults>;
   createTerminal?: (input: CreateTerminalInput) => Promise<CreateTerminalResult>;
+  readFactorySummary?: () => Promise<unknown>;
 }
 
 interface PhoneApiDeps {
@@ -553,7 +554,16 @@ function mountDataRoutes(router: Router, deps: PhoneApiDeps, data: PhoneDataDeps
   });
 
   router.get('/api/events/snapshot', async (_request, response) => {
-    response.json({ generatedAt: new Date(deps.readNow()).toISOString(), stories: await data.listStories(), chats: await data.listChats() });
+    const snapshot: { generatedAt: string; stories: unknown; chats: unknown; factory?: unknown } = {
+      generatedAt: new Date(deps.readNow()).toISOString(),
+      stories: await data.listStories(),
+      chats: await data.listChats(),
+    };
+    if (data.readFactorySummary !== undefined) {
+      snapshot.factory = await data.readFactorySummary();
+    }
+
+    response.json(snapshot);
   });
 
   router.get('/api/events', (request, response, next) => {

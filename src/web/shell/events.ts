@@ -1,6 +1,7 @@
 import { applyLiveData, reloadRunningLoops, setStreamUp } from './poller.ts';
 import type { LiveData } from './poller.ts';
 import { setServerReachable } from './appBar.ts';
+import { applyFactoryOverview } from '../shared/factoryState.ts';
 import { applyNeeds, startNeedsPoll, stopNeedsPoll } from './needsBadge.ts';
 import type { Need } from '../../server/needs.ts';
 
@@ -58,9 +59,13 @@ function handleSnapshot(payload: SnapshotPayload): void {
   }
 
   applyLiveData(payload.topics, false);
-  const snapshotTopics = payload.topics as LiveData & { needs?: unknown };
+  const snapshotTopics = payload.topics as LiveData & { needs?: unknown; factory?: unknown };
   if (snapshotTopics.needs !== undefined) {
     applyNeedsTopic(snapshotTopics.needs, 'snapshot');
+  }
+
+  if (snapshotTopics.factory !== undefined) {
+    applyFactoryOverview(snapshotTopics.factory);
   }
 }
 
@@ -99,6 +104,9 @@ function connect(): void {
 
   stream.addEventListener('needs', event => {
     applyNeedsTopic(parseEvent<unknown>(event), 'needs event');
+  });
+  stream.addEventListener('factory', event => {
+    applyFactoryOverview(parseEvent<unknown>(event));
   });
   stream.addEventListener('error', () => {
     setStreamUp(false);

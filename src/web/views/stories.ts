@@ -2,6 +2,7 @@ import { fetchJson, fetchJsonIfAvailable } from '../shared/api.ts';
 import { appState, onChange } from '../shared/appState.ts';
 import { createElement } from '../shared/dom.ts';
 import { createEmptyState } from '../shared/emptyState.ts';
+import { getFactoryOverview, isFactoryAvailable, onFactoryChange, readFactorySignature, refreshFactoryOverview } from '../shared/factoryState.ts';
 import { createSkeleton, createSkeletonClock } from '../shared/skeleton.ts';
 import type { ConfigView, CostSummary, HostedChatRow, RunEvent, StoryRuns, StoryState, TokenTotals, View } from '../shared/types.ts';
 import { createPollLoop } from '../shell/poller.ts';
@@ -12,6 +13,7 @@ import { createLostChatButtons } from './agents/lostChats.ts';
 import { storyFieldClass, storyNameClass } from './agents/state.ts';
 import { createStepper } from './agents/stepper.ts';
 import { getStoryCostUsd } from './agents/storyCosts.ts';
+import { createQualityScorecardElement } from './qualityScorecard.ts';
 
 const pollIntervalMilliseconds = 3000;
 const openTimelineKeys = new Set<string>();
@@ -27,6 +29,8 @@ let timelineStoryId: string | undefined;
 let cursorStoryId: string | undefined;
 let timelineRuns: StoryRuns | undefined;
 let skeletonElement: HTMLElement | undefined;
+let scorecardDetailVersion = 0;
+let hasAttemptedFactoryFetch = false;
 const skeletonClock = createSkeletonClock('stories');
 
 function listLostChats(): HostedChatRow[] {
@@ -194,7 +198,8 @@ function renderStoriesList(): void {
   const lostChats = listLostChats();
   const visibleStories = listVisibleStories();
   const storyCosts = visibleStories.map(story => getStoryCostUsd(story.id));
-  const signature = JSON.stringify([hideDoneInputElement.checked, visibleStories, timelineStoryId, timelineRuns, lostChats, cursorStoryId, stories.length, storyRoots, storyCosts]);
+  const factoryOverview = getFactoryOverview();
+  const signature = JSON.stringify([hideDoneInputElement.checked, visibleStories, timelineStoryId, timelineRuns, lostChats, cursorStoryId, stories.length, storyRoots, storyCosts, readFactorySignature(), scorecardDetailVersion]);
   if (signature === storiesListSignature) {
     return;
   }
@@ -236,6 +241,16 @@ function renderStoriesList(): void {
     timelineButton.addEventListener('click', () => void toggleTimeline(story.id));
     rowElement.append(timelineButton);
     storiesListElement.append(rowElement);
+    const scorecardElement = createQualityScorecardElement(factoryOverview?.qualityGatesByStory[story.id], {
+      onDetailLoaded: () => {
+        scorecardDetailVersion += 1;
+        renderStoriesList();
+      },
+    });
+    if (scorecardElement !== undefined) {
+      storiesListElement.append(scorecardElement);
+    }
+
     if (story.id === timelineStoryId && timelineRuns !== undefined) {
       storiesListElement.append(createTimelineElement(timelineRuns));
     }
@@ -243,6 +258,11 @@ function renderStoriesList(): void {
 }
 
 async function refreshStories(): Promise<void> {
+  if (!isFactoryAvailable() && !hasAttemptedFactoryFetch) {
+    hasAttemptedFactoryFetch = true;
+    void refreshFactoryOverview();
+  }
+
   stories = await fetchJson<StoryState[]>('/api/stories');
   if (stories.length === 0) {
     storyRoots = (await fetchJsonIfAvailable<ConfigView>('/api/config'))?.storyRoots ?? storyRoots;
@@ -274,6 +294,11 @@ export const storiesView: View = {
     storiesListElement.append(skeletonElement);
     hideDoneInputElement.addEventListener('change', renderStoriesList);
     onChange(() => {
+      if (isActive) {
+        renderStoriesList();
+      }
+    });
+    onFactoryChange(() => {
       if (isActive) {
         renderStoriesList();
       }

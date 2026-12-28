@@ -1,3 +1,5 @@
+import { fetchJsonIfAvailable } from '../shared/api.ts';
+import { applyFactoryOverview, factoryOverviewPath } from '../shared/factoryState.ts';
 import { applyNeeds, refreshNeeds, startNeedsPoll, stopNeedsPoll } from '../shell/needsBadge.ts';
 import type { Need } from '../../server/needs.ts';
 import { isRemoteMode } from './remoteMode.ts';
@@ -19,6 +21,7 @@ interface PolledSnapshot {
   generatedAt: string;
   stories: unknown;
   chats: unknown;
+  factory?: unknown;
 }
 
 let clientId: string | undefined;
@@ -85,16 +88,30 @@ export async function loadFeeds(): Promise<void> {
       const body = await response.json() as PolledSnapshot;
       publishTopic('stories', body.stories);
       publishTopic('chats', { chats: body.chats });
+      if (body.factory !== undefined) {
+        publishTopic('factory', body.factory);
+        applyFactoryOverview(body.factory);
+      }
+
       return;
     }
 
-    const [storiesResponse, chatsResponse] = await Promise.all([fetch('/api/stories'), fetch('/api/hosted-chats')]);
+    const [storiesResponse, chatsResponse, factoryPayload] = await Promise.all([
+      fetch('/api/stories'),
+      fetch('/api/hosted-chats'),
+      fetchJsonIfAvailable<unknown>(factoryOverviewPath),
+    ]);
     if (storiesResponse.ok) {
       publishTopic('stories', await storiesResponse.json());
     }
 
     if (chatsResponse.ok) {
       publishTopic('chats', await chatsResponse.json());
+    }
+
+    if (factoryPayload !== undefined) {
+      publishTopic('factory', factoryPayload);
+      applyFactoryOverview(factoryPayload);
     }
   } catch (error) {
     console.info(`AiHub phone live: the feed load failed: ${String(error)}. The views keep their last data.`);
@@ -138,6 +155,11 @@ function handleSnapshot(payload: SnapshotPayload): void {
     applyNeedsPayload(payload.topics.needs, 'snapshot');
   }
 
+  if (payload.topics.factory !== undefined) {
+    publishTopic('factory', payload.topics.factory);
+    applyFactoryOverview(payload.topics.factory);
+  }
+
   for (const topic of feedTopicNames) {
     if (payload.topics[topic] !== undefined) {
       publishTopic(topic, payload.topics[topic]);
@@ -160,6 +182,10 @@ async function pollSnapshot(): Promise<void> {
     const body = await response.json() as PolledSnapshot;
     publishTopic('stories', body.stories);
     publishTopic('chats', { chats: body.chats });
+    if (body.factory !== undefined) {
+      publishTopic('factory', body.factory);
+      applyFactoryOverview(body.factory);
+    }
   } catch (error) {
     console.info(`AiHub phone live: the snapshot poll failed: ${String(error)}. The views keep their last data.`);
   }
@@ -223,6 +249,11 @@ function connect(): void {
 
   stream.addEventListener('needs', event => {
     applyNeedsPayload(parseEvent<unknown>(event), 'needs event');
+  });
+  stream.addEventListener('factory', event => {
+    const factoryPayload = parseEvent<unknown>(event);
+    publishTopic('factory', factoryPayload);
+    applyFactoryOverview(factoryPayload);
   });
   stream.addEventListener('error', () => {
     isStreamOpen = false;

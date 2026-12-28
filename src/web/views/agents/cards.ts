@@ -1,11 +1,14 @@
+import type { WaitEdge } from '../../../server/peerProtocol.ts';
 import { type CommsData, createMessagesThreadElement, createProgressElement, createRequestCardElements, describeCommsSignature } from '../../comms.ts';
 import { showAlert } from '../../shared/dialog.ts';
 import { createElement } from '../../shared/dom.ts';
 import { readErrorMessage } from '../../shared/api.ts';
+import { getFactoryOverview, readFactorySignature } from '../../shared/factoryState.ts';
 import { readStringSet, writeStringSet } from '../../shared/storage.ts';
 import type { AgentSummary, RunCard, RunDetail, SessionSummary, TranscriptView } from '../../shared/types.ts';
 import { getNeeds, markNeedSeen } from '../../shell/needsBadge.ts';
 import { agentsElement } from './elements.ts';
+import { createFactoryAlertsElement, createSessionHierarchyBadges, createWaitEdgesElement, groupSessionsByForeman, listStoryAlerts, listStoryWaitEdges } from './factoryBadges.ts';
 import { describeActivity, describeAgentCard, describeUsage, headlessCardId, hueFor, humanizeAgentType } from './format.ts';
 import { refresh } from './refresh.ts';
 import { describeRunRow, describeSubagentRow, findChatReviewNeedId, findRunReviewNeedId, rowGroupHeadings, rowGroupOrder } from './rowState.ts';
@@ -19,6 +22,7 @@ const agentActivityClass = 'agent-activity';
 const agentUsageClass = 'agent-usage';
 const summaryLabelClass = 'agent-summary-label';
 const summaryClass = 'agent-summary';
+const hierarchyDetailClass = 'factory-hierarchy-detail';
 
 async function rerunAgent(run: RunCard): Promise<void> {
   const response = await fetch(`/api/agents/${encodeURIComponent(run.agentId)}/rerun`, { method: 'POST' });
@@ -58,7 +62,7 @@ function createPanelElement(cardId: string, classNames: string[]): HTMLElement {
   return panelElement;
 }
 
-function createRunCardElement(sessionId: string, run: RunCard, detail: RunDetail | undefined): HTMLElement {
+function createRunCardElement(sessionId: string, run: RunCard, detail: RunDetail | undefined, waitEdges: WaitEdge[]): HTMLElement {
   const isRunning = run.state === 'running';
   const titleElement = createElement('div', 'agent-title');
   titleElement.append(
@@ -77,6 +81,11 @@ function createRunCardElement(sessionId: string, run: RunCard, detail: RunDetail
   }
 
   bodyElement.append(createElement('div', agentUsageClass, describeUsage(detail?.tokens ?? run.tokens, detail?.costUsd ?? run.costUsd)));
+  const runWaitElement = createWaitEdgesElement(waitEdges);
+  if (runWaitElement !== undefined) {
+    bodyElement.append(runWaitElement);
+  }
+
   const runProgressElement = createProgressElement(agentsState.commsByStory.get(run.story), run.agentId);
   if (!isRunning || runProgressElement === undefined) {
     bodyElement.append(createElement('div', summaryLabelClass, 'Summary'), createElement('div', summaryClass, run.summary));
@@ -110,7 +119,7 @@ function createRunCardElement(sessionId: string, run: RunCard, detail: RunDetail
   return panelElement;
 }
 
-function createSubagentCardElement(sessionId: string, agent: AgentSummary, transcript: TranscriptView, comms: CommsData | undefined): HTMLElement {
+function createSubagentCardElement(sessionId: string, agent: AgentSummary, transcript: TranscriptView, comms: CommsData | undefined, waitEdges: WaitEdge[]): HTMLElement {
   const cardNames = describeAgentCard(agent);
   const titleElement = createElement('div', 'agent-title');
   const roleElement = createElement('div', agentRoleClass, cardNames.title);
@@ -126,6 +135,11 @@ function createSubagentCardElement(sessionId: string, agent: AgentSummary, trans
   const bodyElement = createElement('div', 'agent-body');
   if (!agent.isFinished) {
     bodyElement.append(createElement('div', agentActivityClass, describeActivity(transcript)));
+  }
+
+  const agentWaitElement = createWaitEdgesElement(waitEdges);
+  if (agentWaitElement !== undefined) {
+    bodyElement.append(agentWaitElement);
   }
 
   const latestMessage = transcript.entries.findLast(entry => entry.role === 'assistant' && entry.kind === 'text');
@@ -199,11 +213,16 @@ export function renderAgents(session: SessionSummary, agentTranscripts: Map<stri
   markSelectedChatSeen(session);
   const sessionStory = agentsState.stories.find(candidate => candidate.session === session.sessionId);
   const comms = sessionStory === undefined ? undefined : agentsState.commsByStory.get(sessionStory.id);
+  const factoryOverview = getFactoryOverview();
+  const storyWaitEdges = listStoryWaitEdges(factoryOverview, sessionStory?.id);
+  const storyAlerts = listStoryAlerts(factoryOverview, sessionStory?.id);
+  const hierarchyEntry = groupSessionsByForeman([session], factoryOverview)[0];
   const needs = getNeeds();
   const runIds = new Set(visibleRuns.map(run => run.agentId));
   const plainAgents = visibleAgents.filter(agent => !runIds.has(agent.agentId));
   const signature = JSON.stringify([
     describeCommsSignature(comms),
+    readFactorySignature(),
     session.pid,
     agentsState.isShowingDismissed,
     agentsState.selectedCardId,
@@ -234,9 +253,31 @@ export function renderAgents(session: SessionSummary, agentTranscripts: Map<stri
   toolbarElement.append(toggleLabel);
   agentsElement.append(toolbarElement);
 
+  if (hierarchyEntry.isForeman || hierarchyEntry.isChild) {
+    const hierarchyRow = createElement('div', 'factory-hierarchy-bar');
+    hierarchyRow.append(...createSessionHierarchyBadges(hierarchyEntry));
+    if (hierarchyEntry.isForeman && factoryOverview !== undefined) {
+      const childCount = factoryOverview.childLinks.filter(link => link.parentSessionId === session.sessionId).length;
+      hierarchyRow.append(createElement('span', hierarchyDetailClass, `${childCount} child ${childCount === 1 ? 'session' : 'sessions'}`));
+    } else if (hierarchyEntry.parentSessionId !== undefined) {
+      hierarchyRow.append(createElement('span', hierarchyDetailClass, `parent ${hierarchyEntry.parentSessionId.slice(0, 8)}`));
+    }
+
+    agentsElement.append(hierarchyRow);
+  }
+
   if (sessionStory !== undefined) {
+    const alertsElement = createFactoryAlertsElement(storyAlerts);
+    if (alertsElement !== undefined) {
+      agentsElement.append(alertsElement);
+    }
+
     agentsElement.append(...createRequestCardElements(sessionStory.id, comms, () => void refresh()));
-    const threadElement = createMessagesThreadElement(comms);
+    const threadElement = createMessagesThreadElement(comms, {
+      storyId: sessionStory.id,
+      waitEdges: storyWaitEdges,
+      alerts: storyAlerts,
+    });
     if (threadElement !== undefined) {
       agentsElement.append(threadElement);
     }
@@ -249,11 +290,11 @@ export function renderAgents(session: SessionSummary, agentTranscripts: Map<stri
   const cardModels: AgentCardModel[] = [
     ...visibleRuns.map(run => ({
       group: describeRunRow(run, needs).group,
-      element: createRunCardElement(session.sessionId, run, runDetails.get(run.agentId)),
+      element: createRunCardElement(session.sessionId, run, runDetails.get(run.agentId), storyWaitEdges.filter(edge => edge.from === run.agentId)),
     })),
     ...plainAgents.map(agent => ({
       group: describeSubagentRow(agent).group,
-      element: createSubagentCardElement(session.sessionId, agent, agentTranscripts.get(agent.agentId)!, comms),
+      element: createSubagentCardElement(session.sessionId, agent, agentTranscripts.get(agent.agentId)!, comms, storyWaitEdges.filter(edge => edge.from === agent.agentId)),
     })),
   ];
   for (const group of rowGroupOrder) {

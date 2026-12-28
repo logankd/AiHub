@@ -1,16 +1,26 @@
 import { showConfirm } from '../../shared/dialog.ts';
 import { createElement } from '../../shared/dom.ts';
+import { getFactoryOverview, onFactoryChange, readFactorySignature } from '../../shared/factoryState.ts';
 import { readStringSet, writeStringSet } from '../../shared/storage.ts';
 import type { SessionView } from '../../shared/types.ts';
 import { readChatCostText, readChatCostTitle } from './chatExtras.ts';
 import { tabsElement } from './elements.ts';
+import { createForemanLaunchButton, createSessionHierarchyBadges, groupSessionsByForeman } from './factoryBadges.ts';
 import { describeChatStatus } from './format.ts';
 import { startNewChat } from './newChat.ts';
 import { refresh } from './refresh.ts';
-import { agentsState, closeSymbol, hiddenSessionsKey, waitingSuffix } from './state.ts';
+import { agentsState, closeSymbol, hiddenSessionsKey, lastFolderKey, lastToolKey, waitingSuffix } from './state.ts';
+
+onFactoryChange(() => {
+  if (agentsState.isActive) {
+    void refresh();
+  }
+});
 
 export function renderTabs(visibleSessions: SessionView[]): void {
-  const tabStatuses = visibleSessions.map(session => {
+  const groupedSessions = groupSessionsByForeman(visibleSessions, getFactoryOverview());
+  const orderedSessions = groupedSessions.map(entry => entry.session);
+  const tabStatuses = orderedSessions.map(session => {
     const story = agentsState.stories.find(candidate => candidate.session === session.sessionId);
     const chat = agentsState.hostedChatRows.find(candidate => candidate.sessionId === session.sessionId);
     return describeChatStatus(session, story, chat, agentsState.lostChats);
@@ -18,7 +28,7 @@ export function renderTabs(visibleSessions: SessionView[]): void {
   const attentionFlags = tabStatuses.map(status => status?.isAttention === true);
   const badges = tabStatuses.map(status => status?.badge);
   let unnamedCount = 0;
-  const tabLabels = visibleSessions.map(session => {
+  const tabLabels = orderedSessions.map(session => {
     let label = session.name;
     if (!label) {
       unnamedCount++;
@@ -27,14 +37,15 @@ export function renderTabs(visibleSessions: SessionView[]): void {
 
     return agentsState.pendingResumes.has(session.pid) ? `${label}${waitingSuffix}` : label;
   });
-  const costTexts = visibleSessions.map(session => readChatCostText(session.sessionId));
+  const costTexts = orderedSessions.map(session => readChatCostText(session.sessionId));
   const signature = JSON.stringify([
     agentsState.selectedPid,
     tabLabels,
-    visibleSessions.map(session => [session.pid, session.cwd, session.status, session.isHosted]),
+    orderedSessions.map(session => [session.pid, session.cwd, session.status, session.isHosted]),
     attentionFlags,
     badges,
     costTexts,
+    readFactorySignature(),
   ]);
   if (signature === agentsState.tabsSignature) {
     return;
@@ -46,7 +57,17 @@ export function renderTabs(visibleSessions: SessionView[]): void {
 
   const newChatButton = createElement('button', 'new-chat-button', '+ New chat');
   newChatButton.addEventListener('click', () => void startNewChat());
-  tabsElement.append(newChatButton);
+  const folderSuggestions = [...new Set(agentsState.hostedChatRows.map(chat => chat.cwd).filter(folder => folder !== ''))];
+  const foremanButton = createForemanLaunchButton({
+    defaultFolder: localStorage.getItem(lastFolderKey) ?? '',
+    defaultTool: localStorage.getItem(lastToolKey) === 'agy' ? 'agy' : 'claude',
+    folderSuggestions,
+    onLaunched: pid => {
+      agentsState.selectedPid = pid;
+      void refresh();
+    },
+  });
+  tabsElement.append(newChatButton, foremanButton);
 
   const tabListElement = createElement('div', 'tab-list');
   tabListElement.style.display = 'contents';
@@ -71,11 +92,29 @@ export function renderTabs(visibleSessions: SessionView[]): void {
   });
   tabsElement.append(tabListElement);
 
-  for (const [sessionIndex, session] of visibleSessions.entries()) {
+  for (const [sessionIndex, entry] of groupedSessions.entries()) {
+    const session = entry.session;
     const isSelected = session.pid === agentsState.selectedPid;
-    const tabElement = createElement('div', isSelected ? 'tab is-selected' : 'tab');
+    const tabClasses = ['tab'];
+    if (isSelected) {
+      tabClasses.push('is-selected');
+    }
+
     if (attentionFlags[sessionIndex]) {
-      tabElement.classList.add('is-attention');
+      tabClasses.push('is-attention');
+    }
+
+    if (entry.isForeman) {
+      tabClasses.push('is-foreman-session');
+    }
+
+    if (entry.isChild) {
+      tabClasses.push('is-child-session');
+    }
+
+    const tabElement = createElement('div', tabClasses.join(' '));
+    if (entry.parentSessionId !== undefined) {
+      tabElement.dataset.parentSessionId = entry.parentSessionId;
     }
 
     tabElement.title = session.cwd;
@@ -88,6 +127,7 @@ export function renderTabs(visibleSessions: SessionView[]): void {
     tabButton.append(
       createElement('span', `dot is-${session.status}`),
       createElement('span', 'tab-label', tabLabels[sessionIndex]),
+      ...createSessionHierarchyBadges(entry),
     );
     const costText = costTexts[sessionIndex];
     if (costText !== undefined) {

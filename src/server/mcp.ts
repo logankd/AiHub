@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { join } from 'node:path';
@@ -5,25 +6,34 @@ import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { bootReady, launchAgent, listAgentStatuses } from './agents.ts';
 import { launchModes, toolNames } from './agentProfiles.ts';
+import * as config from './config.ts';
 import * as diagnostics from './diagnostics.ts';
-import { handoff, handoffPurposes } from './handoff.ts';
-import { CommsRefusedError, applyProgressSummaries, orchestratorName } from './agentComms.ts';
+import { completedEscalationKind, createForemanLogStore, gateEscalationKind, questionEscalationKind } from './foremanLog.ts';
+import { buildClaudeStartArgs, createSessionInboxHandler, registerForemanTools } from './foremanTools.ts';
+import type { ForemanLaunchInput, ForemanLaunchResult } from './foremanTools.ts';
+import { handoff, handoffPurposes, isHandoffInFlight } from './handoff.ts';
+import * as hostedChats from './hostedChats.ts';
+import { CommsRefusedError, applyProgressSummaries, orchestratorName, panelName, waitTargetEndedKind } from './agentComms.ts';
 import type { StoryRef } from './agentComms.ts';
 import { createFileStore } from './agentCommsFile.ts';
-import { linkAgent, registerAgent } from './agentIdentity.ts';
-import { agentToolNames, createAgentMcpServer, createCachedStatusReader, logRefusal, registerAgentTools, resolveRecipient } from './mcpAgent.ts';
+import { checkLiveness, linkAgent, registerAgent } from './agentIdentity.ts';
+import { agentToolNames, createAgentInboxHandler, createAgentMcpServer, createCachedStatusReader, logRefusal, registerAgentTools, resolveRecipient } from './mcpAgent.ts';
 import type { AgentMcpDeps } from './mcpAgent.ts';
 import { agyRootConversationMetaKey, readMcpCaller, runTool } from './mcpTool.ts';
 import type { McpCallContext, McpCaller } from './mcpTool.ts';
 import { eventKinds, logRunEvent } from './runLog.ts';
+import { agySource, listAgySessionsShared, readAgyTurnState } from './sources/agySource.ts';
+import { claudeSource, listSessionsShared, readLastAssistantText } from './sources/claudeSource.ts';
+import type { SessionSummary } from './sources/sessionSource.ts';
 import { isStoryId, listStories } from './stories.ts';
 import { applyStoryRules, createRuleStore } from './storyRules.ts';
 import type { RuleDeps } from './storyRules.ts';
+import * as terminals from './terminals.ts';
 
 const serverVersion = '0.1.0';
 const startedAt = new Date().toISOString();
 const port = Number(process.env.AIHUB_PORT ?? 4317);
-const serverInstructions = 'Only for /run-story. These tools let the run-story orchestrator log run events, check that AiHub is up and read the state of the agents of a story and exchange messages and access requests with them. The agent tools (report_progress, send_message, read_messages, list_agents, request_access) are for run-story agents that hold a token in their brief. Do not call them for any other task.';
+const serverInstructions = 'Only for /run-story. These tools let the run-story orchestrator log run events, check that AiHub is up and read the state of the agents of a story and exchange messages and access requests with them. The Foreman tools (claim_foreman, release_foreman, list_sessions, start_session, send_to_session, read_session_summary, stop_session, read_foreman_inbox, read_session_inbox, answer_foreman_escalation) are desk-only on /mcp. The agent tools (report_progress, send_message, read_messages, list_agents, request_access, register_wait, clear_wait, emit_contract_ready) are for run-story agents that hold a token in their brief. Do not call them for any other task.';
 const storyIdError = 'must match ^[a-z0-9][a-z0-9-]{0,63}$';
 
 let webStatus: { mode: string; indexEtag: string | null } = { mode: 'unknown', indexEtag: null };
@@ -47,9 +57,19 @@ async function readDoneStoryIds(): Promise<Set<string>> {
 }
 
 const dataFolder = join(import.meta.dirname, '..', '..', 'data');
+const activeHandoffStories = new Set<string>();
 
-export const agentCommsStore = createFileStore({ dataFolder, port, readDoneStoryIds });
+export const foremanLogStore = createForemanLogStore({ dataFolder, port });
+export const agentCommsStore = createFileStore({
+  dataFolder,
+  port,
+  readDoneStoryIds,
+  onEscalation: async escalation => {
+    await foremanLogStore.postEscalation(escalation);
+  },
+});
 export const storyRuleStore = createRuleStore({ dataFolder, port, readDoneStoryIds });
+export const handleSessionInbox = createSessionInboxHandler({ foremanLog: foremanLogStore });
 
 const ruleDeps: RuleDeps = {
   store: agentCommsStore,
@@ -81,10 +101,95 @@ const agentMcpDeps: AgentMcpDeps = {
   readStoryFolder,
   logStoryEvent,
   applyStoryRules: (storyRef, item) => applyStoryRules(ruleDeps, storyRef, item.id, 'intake'),
+  onEscalation: async escalation => {
+    await foremanLogStore.postEscalation(escalation);
+  },
 };
 
 export function resolveLiveAgent(story: string, agentId: string): Promise<string> {
   return resolveRecipient(agentMcpDeps, story, agentId);
+}
+
+export const handleAgentInbox = createAgentInboxHandler({
+  store: agentCommsStore,
+  readStatuses: agentMcpDeps.readStatuses,
+  resolveStoryFolder: async story => {
+    const storyState = (await listStories()).find(candidate => candidate.id === story);
+    return storyState === undefined ? undefined : join(storyState.root, storyState.id);
+  },
+});
+
+export async function reconcileForemanLease(claudeSessions: SessionSummary[]): Promise<void> {
+  const snapshot = await foremanLogStore.readSnapshot();
+  if (snapshot.activeForeman !== undefined) {
+    const liveTerminalPids = new Set(terminals.list().map(terminal => terminal.pid));
+    if (snapshot.activeForeman.pid === undefined || !liveTerminalPids.has(snapshot.activeForeman.pid)) {
+      const liveSessionIds = new Set(claudeSessions.map(session => session.sessionId));
+      if (!liveSessionIds.has(snapshot.activeForeman.sessionId)) {
+        for (const agySession of await listAgySessionsShared()) {
+          liveSessionIds.add(agySession.sessionId);
+        }
+      }
+
+      await foremanLogStore.reconcileOwner(liveSessionIds, liveTerminalPids);
+    }
+  }
+
+  await foremanLogStore.evictEndedSessionInboxes();
+}
+
+async function listAllLiveSessions(): Promise<SessionSummary[]> {
+  const [claudeSessions, agySessions] = await Promise.all([listSessionsShared(), listAgySessionsShared()]);
+  return [...claudeSessions, ...agySessions];
+}
+
+async function readSessionSnippet(session: SessionSummary): Promise<string | undefined> {
+  if (session.tool === 'agy') {
+    const turn = await readAgyTurnState(session.sessionId);
+    return turn.lastAssistantText;
+  }
+
+  return await readLastAssistantText(session.sessionId);
+}
+
+async function launchForemanSession(input: ForemanLaunchInput): Promise<ForemanLaunchResult> {
+  const launchOptions = { ...hostedChats.launchOptions(), parentSessionId: input.parentSessionId };
+  if (input.tool === 'claude') {
+    const sessionId = randomUUID();
+    const claudeArgs = buildClaudeStartArgs(sessionId, input.prompt);
+    const terminal = await terminals.launch(claudeSource.newChatCommand(claudeArgs), input.cwd, 'claude', launchOptions);
+    await hostedChats.track(terminal, { sessionId, story: input.story, parentSessionId: input.parentSessionId, isForeman: false });
+    terminals.requestFocus(terminal.pid);
+    return { pid: terminal.pid, sessionId, tool: 'claude', cwd: input.cwd, terminal };
+  }
+
+  const agyArgs = input.prompt !== undefined && input.prompt !== '' ? ['-i', input.prompt] : [];
+  const terminal = await terminals.launch(agySource.newChatCommand(agyArgs), input.cwd, 'agy', launchOptions);
+  await hostedChats.track(terminal, { story: input.story, parentSessionId: input.parentSessionId, isForeman: false });
+  terminals.requestFocus(terminal.pid);
+  return { pid: terminal.pid, tool: 'agy', cwd: input.cwd, terminal };
+}
+
+export async function reconcileStoryWaitEdges(storyRef: StoryRef): Promise<void> {
+  const agents = await agentCommsStore.listAgents(storyRef.story);
+  const agentsById = new Map(agents.map(agent => [agent.agentId, agent]));
+  const outcomes = await agentCommsStore.reconcileWaitEdges(storyRef, async agentId => {
+    const agent = agentsById.get(agentId);
+    if (agent === undefined) {
+      return false;
+    }
+
+    return (await checkLiveness(agentCommsStore, agent, agentMcpDeps.readStatuses, Date.now())).isLive;
+  });
+  for (const outcome of outcomes) {
+    await logStoryEvent(storyRef.story, waitTargetEndedKind, {
+      waitId: outcome.waitId,
+      from: outcome.from,
+      to: outcome.to,
+      topic: outcome.topic,
+      reason: outcome.reason,
+    });
+  }
 }
 
 export async function withProgressSummaries<TStatus extends { story: string; agentId: string; state: string; summary: string }>(statuses: TStatus[]): Promise<TStatus[]> {
@@ -173,6 +278,23 @@ function createMcpServer(context: McpCallContext = {}): McpServer {
         }
 
         const { runId, path } = await logRunEvent(join(storyState.root, storyState.id), story, 'orchestrator', kind, fields);
+        if (isStorySession && kind === 'gate_asked') {
+          await foremanLogStore.postEscalation({
+            kind: gateEscalationKind,
+            story,
+            fromAgentId: sessionId,
+            reason: `Gate asked in story ${story}`,
+            untrustedPeerExcerpt: text,
+          });
+        } else if (isStorySession && kind === 'run_ended') {
+          await foremanLogStore.postEscalation({
+            kind: completedEscalationKind,
+            story,
+            fromAgentId: sessionId,
+            reason: `Run ended for story ${story}`,
+            untrustedPeerExcerpt: text,
+          });
+        }
         return { isLogged: true, runId, path, loggedSessionId: storyState.session, isCallerSessionMismatched: !isStorySession };
       }),
   );
@@ -227,7 +349,14 @@ function createMcpServer(context: McpCallContext = {}): McpServer {
         purpose: z.enum(handoffPurposes).describe('resume opens /run-story <id>; wrap-up opens a plain chat seeded with a summary request'),
       },
     },
-    ({ story, sessionId, cwd, purpose }) => runTool('handoff', { story, sessionId, cwd, purpose }, () => handoff({ story, sessionId, cwd, purpose })),
+    ({ story, sessionId, cwd, purpose }) => runTool('handoff', { story, sessionId, cwd, purpose }, async () => {
+      activeHandoffStories.add(story);
+      try {
+        return await handoff({ story, sessionId, cwd, purpose });
+      } finally {
+        activeHandoffStories.delete(story);
+      }
+    }),
   );
 
   server.registerTool(
@@ -239,16 +368,29 @@ function createMcpServer(context: McpCallContext = {}): McpServer {
         sessionId: z.string().describe('Session id of the calling orchestrator; must be the Session: line of state.md'),
         role: z.string().describe('Role of the agent, for example implementer'),
         label: z.string().describe('Label of the agent; the Agent tool description of its spawn must equal it'),
+        slice: z.number().int().positive().optional().describe('Optional slice number owned by this agent, used for peer routing'),
+        ownerAgentId: z.string().min(1).max(128).optional().describe('Optional owning implementer agentId for slice-tester, verifier or test-updater'),
       },
     },
-    ({ story, sessionId, role, label }) =>
+    ({ story, sessionId, role, label, slice, ownerAgentId }) =>
       runTool(
         'register_agent',
-        { story, sessionId, role, label },
+        { story, sessionId, role, label, ...(slice === undefined ? {} : { slice }), ...(ownerAgentId === undefined ? {} : { ownerAgentId }) },
         async () => {
           await readOrchestratorStory(story, sessionId, 'register agents');
           const registered = await registerAgent(agentCommsStore, { story, sessionId, kind: 'subagent', role, label }, story => listAgentStatuses(story));
-          await logStoryEvent(story, 'agent_registered', { agentId: registered.agentId, role, label });
+          if (slice !== undefined || ownerAgentId !== undefined) {
+            const identity = (await agentCommsStore.listAgents(story)).find(candidate => candidate.agentId === registered.agentId);
+            if (identity !== undefined) {
+              await agentCommsStore.registerAgent({
+                ...identity,
+                ...(slice === undefined ? {} : { slice }),
+                ...(ownerAgentId === undefined ? {} : { ownerAgentId }),
+              });
+            }
+          }
+
+          await logStoryEvent(story, 'agent_registered', { agentId: registered.agentId, role, label, ...(slice === undefined ? {} : { slice }), ...(ownerAgentId === undefined ? {} : { ownerAgentId }) });
           return registered;
         },
         result => ({ agentId: (result as { agentId: string }).agentId, token: '<redacted>' }),
@@ -276,6 +418,20 @@ function createMcpServer(context: McpCallContext = {}): McpServer {
   );
 
   registerAgentTools(server, agentMcpDeps, context);
+  registerForemanTools(server, {
+    foremanLog: foremanLogStore,
+    readStoryRoots: async () => (await config.readConfig()).config.storyRoots,
+    listStories: () => listStories(),
+    listSessions: listAllLiveSessions,
+    listHostedChats: () => hostedChats.listEntries(),
+    listTerminals: () => terminals.list(),
+    listAgentCommsRequests: storyRef => agentCommsStore.listRequests(storyRef),
+    decideAgentCommsRequest: (storyRef, decision) => agentCommsStore.decideRequest(storyRef, decision),
+    logStoryEvent,
+    launchSession: launchForemanSession,
+    readSessionSnippet,
+    isHandoffInFlight: (story, pid) => isHandoffInFlight(story, pid) || (story !== undefined && activeHandoffStories.has(story)),
+  });
 
   server.registerTool(
     'read_inbox',
@@ -343,6 +499,16 @@ function createMcpServer(context: McpCallContext = {}): McpServer {
         try {
           const answer = await agentCommsStore.decideRequest(storyRef, { requestId, decider: 'orchestrator', outcome, text, stagedPath });
           await logStoryEvent(story, 'access_answer', { itemId: answer.id, requestId, from: answer.from, to: answer.to, outcome, text, stagedPath });
+          if (outcome === 'escalated') {
+            await foremanLogStore.postEscalation({
+              kind: questionEscalationKind,
+              story,
+              fromAgentId: orchestratorName,
+              targetAgentId: panelName,
+              reason: `Escalated read-file request ${requestId} in story ${story}`,
+              untrustedPeerExcerpt: text,
+            });
+          }
           const autoDecision = outcome === 'escalated' ? await applyRulesAfterEscalation(storyRef, requestId) : undefined;
           return { id: answer.id, ...(autoDecision === undefined ? {} : { autoDecision }) };
         } catch (error) {

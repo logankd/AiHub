@@ -1,5 +1,24 @@
 import { appendFile, lstat, mkdir, open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, join, sep } from 'node:path';
+import {
+  contractReadyKind,
+  peerHopEscalatedEvent,
+  waitClearedKind,
+  waitDeadlockKind,
+  waitRegisteredKind,
+  waitTargetEndedKind,
+} from './agentComms.ts';
+import {
+  foremanChildLinkedKind,
+  foremanClaimedKind,
+  foremanDelegationChangedKind,
+  foremanEscalationKind,
+  foremanReleasedKind,
+  foremanSessionEvictedKind,
+  foremanSessionMessageKind,
+  foremanSnapshotKind,
+  foremanTakeoverKind,
+} from './foremanLog.ts';
 import { pathExists } from './asyncFs.ts';
 import * as diagnostics from './diagnostics.ts';
 import { dropIdleEntries, idleCacheMilliseconds, registerIdleCachePruner } from './idleCaches.ts';
@@ -63,6 +82,11 @@ export const eventKinds = [
   'security_fix_skipped',
   'security_model_chosen',
   'slice_close_snapshot',
+  waitRegisteredKind,
+  waitClearedKind,
+  contractReadyKind,
+  waitDeadlockKind,
+  waitTargetEndedKind,
 ] as const;
 
 export const aihubEventKinds = [
@@ -77,6 +101,16 @@ export const aihubEventKinds = [
   'chat_exited',
   'notification',
   'notification_slack',
+  peerHopEscalatedEvent,
+  foremanClaimedKind,
+  foremanReleasedKind,
+  foremanTakeoverKind,
+  foremanChildLinkedKind,
+  foremanSessionMessageKind,
+  foremanEscalationKind,
+  foremanDelegationChangedKind,
+  foremanSessionEvictedKind,
+  foremanSnapshotKind,
 ] as const;
 
 const maxRunLineBytes = 4096;

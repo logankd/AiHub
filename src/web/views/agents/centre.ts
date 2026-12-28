@@ -1,7 +1,9 @@
 import { showStatusToast } from '../../notifications.ts';
 import { createElement } from '../../shared/dom.ts';
+import { getFactoryOverview, readFactorySignature } from '../../shared/factoryState.ts';
 import type { RunDetail, SessionView, StoryStatus, TranscriptView } from '../../shared/types.ts';
 import { openTerminal } from '../../terminal.ts';
+import { createStoryStripScorecard } from '../qualityScorecard.ts';
 import { resumeInAiHub } from './actions.ts';
 import { centreElement, storyStripElement } from './elements.ts';
 import { createEntryElements, describeChatStatus, describeUsage } from './format.ts';
@@ -151,7 +153,8 @@ export function renderStoryStrip(session: SessionView | undefined): void {
   const status = session === undefined ? undefined : describeChatStatus(session, story, chat, agentsState.lostChats);
   const linkCount = story === undefined ? 0 : agentsState.linkCounts.get(story.id) ?? 0;
   const costUsd = story === undefined ? undefined : getStoryCostUsd(story.id);
-  const signature = JSON.stringify([session?.sessionId, session?.name, session?.status, session?.peerName, story, status, linkCount, costUsd]);
+  const qualitySummary = story === undefined ? undefined : getFactoryOverview()?.qualityGatesByStory[story.id];
+  const signature = JSON.stringify([session?.sessionId, session?.name, session?.status, session?.peerName, story, status, linkCount, costUsd, readFactorySignature()]);
   if (signature === agentsState.storyStripSignature) {
     return;
   }
@@ -199,6 +202,11 @@ export function renderStoryStrip(session: SessionView | undefined): void {
     findingsLink.href = `/api/stories/${story.id}/findings`;
     findingsLink.target = '_blank';
     storyStripElement.append(findingsLink);
+  }
+
+  const scorecardElement = createStoryStripScorecard(qualitySummary);
+  if (scorecardElement !== undefined) {
+    storyStripElement.append(scorecardElement);
   }
 }
 

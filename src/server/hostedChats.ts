@@ -30,6 +30,8 @@ export interface HostedChat {
   tool?: ToolName;
   sessionId?: string;
   story?: string;
+  parentSessionId?: string;
+  isForeman?: boolean;
   lostReason?: string;
 }
 
@@ -52,6 +54,8 @@ export interface HostedChatRow {
   pid: number;
   cwd: string;
   state: ChatState;
+  parentSessionId?: string;
+  isForeman?: boolean;
   lostReason?: string;
   lastLine?: LastLine;
   waitingText?: string;
@@ -90,6 +94,12 @@ let isBindingStarted = false;
 let writeChain: Promise<void> = Promise.resolve();
 const agyLastLineLogged = new Map<string, string>();
 const pendingExits = new Set<Promise<void>>();
+type SessionBoundListener = (entry: { pid: number; sessionId: string }) => void;
+const sessionBoundListeners: SessionBoundListener[] = [];
+
+export function onSessionBound(listener: SessionBoundListener): void {
+  sessionBoundListeners.push(listener);
+}
 
 export function classifyLastLine(text: string | undefined): LastLine | undefined {
   const lastLine = text?.split('\n').map(line => line.trim().replace(/^\*\*(DONE:|WAITING:)\*\*/, '$1')).findLast(line => line.length > 0);
@@ -224,6 +234,10 @@ export function filterLoadedChats(entries: HostedChat[]): { kept: HostedChat[]; 
       dropped.push({ entry, reason: 'the working folder is not a string' });
     } else if (entry.story !== undefined && !(typeof entry.story === 'string' && isStoryId(entry.story))) {
       dropped.push({ entry, reason: 'the story is not a valid story id' });
+    } else if (entry.parentSessionId !== undefined && !(typeof entry.parentSessionId === 'string' && sessionIdPattern.test(entry.parentSessionId))) {
+      dropped.push({ entry, reason: 'the parent session id is not a UUID' });
+    } else if (entry.isForeman !== undefined && typeof entry.isForeman !== 'boolean') {
+      dropped.push({ entry, reason: 'the isForeman flag is not a boolean' });
     } else {
       kept.push({ ...entry, tool: entry.tool ?? 'claude' });
     }
@@ -352,6 +366,8 @@ export function buildHostedChatRows(entries: HostedChat[], stories: RowStory[], 
       pid: entry.pid,
       cwd: entry.cwd,
       state: entry.state,
+      ...(entry.parentSessionId === undefined ? {} : { parentSessionId: entry.parentSessionId }),
+      ...(entry.isForeman === undefined ? {} : { isForeman: entry.isForeman }),
       lostReason: entry.lostReason,
       story: story === undefined ? undefined : { id: story.id, phase: story.phase, gate: story.gate },
       runningAgents,
@@ -437,10 +453,26 @@ export function launchOptions(): Pick<LaunchOptions, 'onExit'> {
   };
 }
 
-export function track(terminal: HostedTerminal, details: { sessionId?: string; story?: string }): Promise<void> {
+export function isHostedTerminalVisibleInSessions(terminal: { agentId?: string; parentSessionId?: string }, hostedChat: { parentSessionId?: string } | undefined): boolean {
+  const isForemanChildChat = terminal.agentId === undefined && hostedChat?.parentSessionId !== undefined;
+  return terminal.parentSessionId === undefined || isForemanChildChat;
+}
+
+export function track(terminal: HostedTerminal, details: { sessionId?: string; story?: string; parentSessionId?: string; isForeman?: boolean }): Promise<void> {
   const tool: ToolName = terminal.kind === 'agy' ? 'agy' : 'claude';
-  chats = addChat(chats, { pid: terminal.pid, cwd: terminal.cwd, startedAt: terminal.startedAt, state: 'live', tool, sessionId: details.sessionId, story: details.story });
-  diagnostics.log('hosted_chat_tracked', { pid: terminal.pid, tool, cwd: terminal.cwd, sessionId: details.sessionId, story: details.story, chatCount: chats.length });
+  const parentSessionId = details.parentSessionId ?? terminal.parentSessionId;
+  chats = addChat(chats, {
+    pid: terminal.pid,
+    cwd: terminal.cwd,
+    startedAt: terminal.startedAt,
+    state: 'live',
+    tool,
+    sessionId: details.sessionId,
+    story: details.story,
+    ...(parentSessionId === undefined ? {} : { parentSessionId }),
+    ...(details.isForeman === undefined ? {} : { isForeman: details.isForeman }),
+  });
+  diagnostics.log('hosted_chat_tracked', { pid: terminal.pid, tool, cwd: terminal.cwd, sessionId: details.sessionId, story: details.story, parentSessionId, isForeman: details.isForeman, chatCount: chats.length });
   return writeChats(`tracked pid ${terminal.pid}`);
 }
 
@@ -500,12 +532,20 @@ export async function bindNow(sessions?: SessionSummary[]): Promise<void> {
   const agyPairs = (await refreshAgyBindings())
     .filter(binding => binding.conversationId !== undefined)
     .map(binding => ({ pid: binding.ptyPid, sessionId: binding.conversationId as string }));
+  const previousSessionByPid = new Map(chats.map(chat => [chat.pid, chat.sessionId]));
   const bound = bindSessions(chats, [...claudeSessions, ...agyPairs]);
   if (!bound.isChanged) {
     return;
   }
 
   chats = bound.entries;
+  for (const chat of chats) {
+    if (chat.sessionId !== undefined && chat.sessionId !== previousSessionByPid.get(chat.pid)) {
+      for (const listener of sessionBoundListeners) {
+        listener({ pid: chat.pid, sessionId: chat.sessionId });
+      }
+    }
+  }
   diagnostics.detail('hosted_chats_bound', { agyPairCount: agyPairs.length, chats: chats.map(chat => ({ pid: chat.pid, tool: chat.tool ?? 'claude', sessionId: chat.sessionId, state: chat.state })) });
   await writeChats('bound session ids to pids');
 }

@@ -440,3 +440,76 @@
   color: var(--accent);
   font-size: 14px;
 }
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-chat-row.is-foreman-chat {
+  border-color: var(--st-run);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-chat-row.is-child-chat {
+  margin-left: var(--s3);
+  border-left: 3px solid var(--st-run);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-factory-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1);
+  margin-top: var(--s1);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-factory-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--s2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--fg-muted);
+  font-size: var(--t-xs);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-factory-badge.is-foreman {
+  border-color: var(--st-run);
+  color: var(--st-run);
+  font-weight: 600;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-factory-badge.is-wait {
+  border-color: var(--st-wait);
+  color: var(--st-wait);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-factory-badge.is-fail {
+  border-color: var(--st-fail);
+  color: var(--st-fail);
+  font-weight: 600;
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-story-gates {
+  display: inline-flex;
+  align-items: center;
+  margin-top: var(--s1);
+  padding: 1px var(--s2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-muted);
+  color: var(--fg-muted);
+  font-family: var(--font-mono);
+  font-size: var(--t-xs);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-story-gates.is-ok {
+  border-color: var(--st-ok);
+  color: var(--st-ok);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-story-gates.is-warn {
+  border-color: var(--st-wait);
+  color: var(--st-wait);
+}
+
+:is(:root[data-remote], :root[data-phone-preview]) .phone-story-gates.is-fail {
+  border-color: var(--st-fail);
+  color: var(--st-fail);
+  font-weight: 600;
+}

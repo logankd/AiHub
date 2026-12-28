@@ -1,7 +1,18 @@
 import type { CommsItem, ProgressRecord, RequestView } from '../server/agentComms.ts';
+import type { WaitEdge } from '../server/peerProtocol.ts';
 import { showAlert } from './shared/dialog.ts';
+import type { FactoryAlert } from './shared/types.ts';
+import { createFactoryAlertsElement, createWaitEdgesElement, filterDisplayCommsItems } from './views/agents/factoryBadges.ts';
 import { listPanelRequests } from './views/agents/rowState.ts';
 import { agentsState } from './views/agents/state.ts';
+
+const openCommsThreadKeys = new Set<string>();
+
+export interface CommsFactoryContext {
+  storyId?: string;
+  waitEdges?: WaitEdge[];
+  alerts?: FactoryAlert[];
+}
 
 export interface CommsData {
   items: CommsItem[];
@@ -36,7 +47,8 @@ export function describeCommsSignature(data: CommsData | undefined): string {
     return '';
   }
 
-  return JSON.stringify([data.items.length, data.items[data.items.length - 1]?.id, data.requests.map(request => [request.requestId, request.status]), data.progressByAgentId]);
+  const displayItems = filterDisplayCommsItems(data.items);
+  return JSON.stringify([displayItems.length, displayItems[displayItems.length - 1]?.id, data.requests.map(request => [request.requestId, request.status]), data.progressByAgentId]);
 }
 
 export function describeProgress(data: CommsData | undefined, agentId: string): string | undefined {
@@ -129,14 +141,43 @@ export function createRequestCardElements(storyId: string, data: CommsData | und
   });
 }
 
-export function createMessagesThreadElement(data: CommsData | undefined): HTMLElement | undefined {
-  if (data === undefined || data.items.length === 0) {
+export function createMessagesThreadElement(data: CommsData | undefined, factoryContext: CommsFactoryContext = {}): HTMLElement | undefined {
+  const displayItems = data === undefined ? [] : filterDisplayCommsItems(data.items);
+  const waitEdges = factoryContext.waitEdges ?? [];
+  const alerts = factoryContext.alerts ?? [];
+  if (displayItems.length === 0 && waitEdges.length === 0 && alerts.length === 0) {
     return undefined;
   }
 
-  const threadElement = createCommsElement('details', 'comms-thread');
-  threadElement.append(createCommsElement('summary', 'comms-summary', `Messages (${data.items.length})`));
-  for (const item of data.items) {
+  const threadElement = createCommsElement('details', 'comms-thread') as HTMLDetailsElement;
+  if (factoryContext.storyId !== undefined) {
+    const openKey = `comms:${factoryContext.storyId}`;
+    threadElement.open = openCommsThreadKeys.has(openKey);
+    threadElement.addEventListener('toggle', () => {
+      if (!threadElement.isConnected) {
+        return;
+      }
+
+      if (threadElement.open) {
+        openCommsThreadKeys.add(openKey);
+      } else {
+        openCommsThreadKeys.delete(openKey);
+      }
+    });
+  }
+
+  threadElement.append(createCommsElement('summary', 'comms-summary', `Messages (${displayItems.length})`));
+  const alertsElement = createFactoryAlertsElement(alerts);
+  if (alertsElement !== undefined) {
+    threadElement.append(alertsElement);
+  }
+
+  const waitEdgesElement = createWaitEdgesElement(waitEdges);
+  if (waitEdgesElement !== undefined) {
+    threadElement.append(waitEdgesElement);
+  }
+
+  for (const item of displayItems) {
     const itemElement = createCommsElement('div', `comms-item is-${item.kind}`);
     const outcomeText = item.outcome === undefined ? '' : ` · ${item.outcome}`;
     itemElement.append(

@@ -350,8 +350,8 @@ function findExecutable(name: string, cachedPath: string | undefined): string {
   return cachedPath;
 }
 
-function quoteForPowerShell(value: string): string {
-  return `'${value.replaceAll("'", "''")}'`;
+export function quoteForPowerShell(value: string): string {
+  return `'${value.replaceAll(/['\u2018\u2019\u201a\u201b]/g, '$&$&')}'`;
 }
 
 // agy run straight from its exe, so the terminal ends when agy exits. Visible run-story agents need this:

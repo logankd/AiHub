@@ -49,11 +49,12 @@ function callTool(name: string, args: Record<string, unknown>) {
   return client.callTool({ name, arguments: { token, ...args } }) as Promise<{ isError?: boolean; content: { text: string }[] }>;
 }
 
-test('listTools_AgentServer_ListsOnlyTheFiveAgentTools', async () => {
+test('listTools_AgentServer_ListsOnlyTheEightAgentTools', async () => {
   const { tools } = await client.listTools();
 
   const toolNames = tools.map(tool => tool.name).toSorted();
   assert.deepEqual(toolNames, agentToolNames.toSorted());
+  assert.equal(toolNames.length, 8);
   assert.deepEqual(
     toolNames.filter(name => orchestratorToolNames.includes(name)),
     [],
@@ -116,4 +117,53 @@ test('createCachedStatusReader_RejectedRead_IsNotCached', async () => {
   await assert.rejects(readStatuses('sample-story'), /sample failure/);
 
   assert.deepEqual(await readStatuses('sample-story'), [sampleStatus]);
+});
+
+test('sendMessage_InvalidThreadId_RefusedBySchema', async () => {
+  const pairPrefixResult = await callTool('send_message', { to: 'orchestrator', text: 'sample message', threadId: 'pair:other:target' });
+  const newlineResult = await callTool('send_message', { to: 'orchestrator', text: 'sample message', threadId: 'line1\nline2' });
+
+  assert.equal(pairPrefixResult.isError, true);
+  assert.equal(newlineResult.isError, true);
+});
+
+test('registerWait_OffLaneTargetOrSelfWait_RefusedWithRoutingHint', async () => {
+  const statuses: LiveStatus[] = [
+    { agentId: 'impl-1', kind: 'headless', sessionId: 'sample-session', role: 'implementer', state: 'running', summary: 'impl 1', startedAt: '2026-01-01T12:00:00Z' },
+    { agentId: 'rev-1', kind: 'headless', sessionId: 'sample-session', role: 'reviewer', state: 'running', summary: 'rev 1', startedAt: '2026-01-01T12:00:00Z' },
+  ];
+  const readStatuses = async () => statuses;
+  const registeredImpl = await registerAgent(store, { story: 'sample-story', sessionId: 'sample-session', kind: 'headless', role: 'implementer', label: 'implementer-1', agentId: 'impl-1' }, readStatuses);
+  const registeredReviewer = await registerAgent(store, { story: 'sample-story', sessionId: 'sample-session', kind: 'headless', role: 'reviewer', label: 'reviewer-1', agentId: 'rev-1' }, readStatuses);
+
+  const peerServer = createAgentMcpServer({
+    store,
+    readStatuses,
+    readStoryFolder: async () => tempStory.storyRef.folder,
+    logStoryEvent: async (_story, kind) => {
+      runEventKinds.push(kind);
+    },
+  });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await peerServer.connect(serverTransport);
+  const peerClient = new Client({ name: 'peer-test-client', version: '0.0.0' });
+  await peerClient.connect(clientTransport);
+  try {
+    const offLaneResult = await peerClient.callTool({
+      name: 'register_wait',
+      arguments: { token: registeredReviewer.token, to: 'impl-1', topic: 'off-lane wait' },
+    }) as { isError?: boolean; content: { text: string }[] };
+    assert.equal(offLaneResult.isError, true);
+    assert.match(offLaneResult.content[0].text, /Allowed targets:.*scout.*orchestrator/);
+
+    const selfWaitResult = await peerClient.callTool({
+      name: 'register_wait',
+      arguments: { token: registeredImpl.token, to: 'impl-1', topic: 'self wait' },
+    }) as { isError?: boolean; content: { text: string }[] };
+    assert.equal(selfWaitResult.isError, true);
+    assert.match(selfWaitResult.content[0].text, /cannot wait on itself/);
+    assert.equal((await store.readItems(tempStory.storyRef)).length, 0);
+  } finally {
+    await peerClient.close();
+  }
 });

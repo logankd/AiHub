@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import express from 'express';
 import { homedir } from 'node:os';
 import { mkdirSync } from 'node:fs';
@@ -26,6 +27,8 @@ import { calendarAdapter } from './calendarAdapter.ts';
 import * as config from './config.ts';
 import { connectorMaximumAttempts, connectorRun, connectorTimeoutMilliseconds, sweepStaleConnectorFolders } from './connectorRun.ts';
 import { isClientPresent, readClientLastSeenAt, registerEventRoutes, startLiveEvents } from './events.ts';
+import { registerFactoryRoutes, unknownToolError } from './factoryRoutes.ts';
+import { buildClaudeStartArgs } from './foremanTools.ts';
 import { createGmailAdapter } from './gmailAdapter.ts';
 import { createHubRefresh, defaultManualFloorMinutes } from './hubRefresh.ts';
 import { meetingHistoryAdapter } from './meetingHistoryAdapter.ts';
@@ -75,6 +78,7 @@ import * as diagnostics from './diagnostics.ts';
 import { isDirectoryPath, pathExists } from './asyncFs.ts';
 import { findDeskRefusal } from './deskGate.ts';
 import * as mcp from './mcp.ts';
+import { parseInboxWaitQuery } from './mcpAgent.ts';
 import * as notifier from './notifier.ts';
 import type { PushDelivery } from './notifier.ts';
 import { logRunEvent, readRunEvents } from './runLog.ts';
@@ -85,7 +89,7 @@ import * as terminals from './terminals.ts';
 import * as watcher from './watcher.ts';
 import type { SessionSource, SessionSummary, ToolName, TranscriptView } from './sources/sessionSource.ts';
 
-type SessionView = SessionSummary & { isHosted: boolean };
+type SessionView = SessionSummary & { isHosted: boolean; parentSessionId?: string };
 type RunCard = AgentStatus & { terminalPid?: number; tokens?: TokenTotals; costUsd?: number };
 
 interface RunDetail {
@@ -683,9 +687,6 @@ app.get('/api/stories/:story/findings', async (request, response) => {
   response.set('X-Content-Type-Options', 'nosniff').type('text/plain').send(findings);
 });
 
-const maxInboxWaitSeconds = 60;
-const inboxItemIdPattern = /^[A-Za-z0-9-]{1,128}$/;
-
 interface InboxSelection {
   items: CommsItem[];
   droppedByAfterCount: number;
@@ -697,19 +698,6 @@ interface StoryLiveness {
   liveAgentId: string | null;
   liveReason: string | null;
   endedIdentities: { agentId: string; label: string; reason: string }[];
-}
-
-function parseInboxWaitQuery(query: Record<string, unknown>): { afterItemId: string | undefined; waitSeconds: number } | { error: string } {
-  const { after, waitSeconds } = query;
-  if (after !== undefined && (typeof after !== 'string' || !inboxItemIdPattern.test(after))) {
-    return { error: 'after must be one item id (1 to 128 letters, digits or hyphens)' };
-  }
-
-  if (waitSeconds !== undefined && (typeof waitSeconds !== 'string' || !/^\d{1,6}$/.test(waitSeconds))) {
-    return { error: `waitSeconds must be a whole number of seconds; values over ${maxInboxWaitSeconds} are capped at ${maxInboxWaitSeconds}` };
-  }
-
-  return { afterItemId: after, waitSeconds: waitSeconds === undefined ? 0 : Math.min(Number(waitSeconds), maxInboxWaitSeconds) };
 }
 
 // The unread orchestrator items (from the read_inbox cursor), keeping only those after afterItemId in the journal.
@@ -731,22 +719,27 @@ async function selectInboxItems(storyRef: StoryRef, afterItemId: string | undefi
 }
 
 async function holdUntilInboxItems(storyRef: StoryRef, afterItemId: string | undefined, deadline: number, signal: AbortSignal): Promise<{ selection: InboxSelection; wakeCount: number }> {
-  let selection = await selectInboxItems(storyRef, afterItemId);
-  let wakeCount = 0;
-  while (selection.items.length === 0 && !signal.aborted) {
-    const remainingMilliseconds = deadline - performance.now();
-    if (remainingMilliseconds <= 0) {
-      break;
+  const subscription = mcp.agentCommsStore.subscribeRecipient(storyRef.story, orchestratorName);
+  try {
+    let selection = await selectInboxItems(storyRef, afterItemId);
+    let wakeCount = 0;
+    while (selection.items.length === 0 && !signal.aborted) {
+      const remainingMilliseconds = deadline - performance.now();
+      if (remainingMilliseconds <= 0) {
+        break;
+      }
+
+      const outcome = await subscription.wait(remainingMilliseconds, signal);
+      if (outcome === 'woken') {
+        wakeCount += 1;
+        selection = await selectInboxItems(storyRef, afterItemId);
+      }
     }
 
-    const outcome = await mcp.agentCommsStore.waitForNewItem(storyRef.story, remainingMilliseconds, signal);
-    if (outcome === 'item') {
-      wakeCount += 1;
-      selection = await selectInboxItems(storyRef, afterItemId);
-    }
+    return { selection, wakeCount };
+  } finally {
+    subscription.close();
   }
-
-  return { selection, wakeCount };
 }
 
 // Whether any agent of the story is live, by the /live-agents rule: a running agent_status row, or an identity that
@@ -832,6 +825,8 @@ app.get('/api/stories/:story/inbox', async (request, response) => {
   });
   response.json({ items: selection.items, ...liveness, afterItemId: afterItemId ?? null, afterSource, heldMilliseconds, waitSeconds: waitQuery.waitSeconds });
 });
+
+app.get('/api/stories/:story/agent-inbox', mcp.handleAgentInbox);
 
 app.get('/api/stories/:story/live-agents', async (request, response) => {
   if (!stories.isStoryId(request.params.story)) {
@@ -1029,20 +1024,30 @@ async function buildSessionsResponseFresh() {
       .filter(isChatTerminal)
       .map(terminal => [terminal.pid, terminal]),
   );
-  const sessionViews: SessionView[] = sessions.map(session => ({ ...session, isHosted: hostedTerminals.has(session.pid) }));
+  const hostedChatsByPid = new Map(hostedChats.listEntries().map(entry => [entry.pid, entry]));
+  const sessionViews: SessionView[] = sessions.map(session => {
+    const hostedChat = hostedChatsByPid.get(session.pid);
+    return {
+      ...session,
+      isHosted: hostedTerminals.has(session.pid),
+      ...(hostedChat?.parentSessionId === undefined ? {} : { parentSessionId: hostedChat.parentSessionId }),
+    };
+  });
   const sessionPids = new Set(sessions.map(session => session.pid));
   for (const terminal of hostedTerminals.values()) {
-    if (!sessionPids.has(terminal.pid) && terminal.parentSessionId === undefined) {
+    const hostedChat = hostedChatsByPid.get(terminal.pid);
+    if (!sessionPids.has(terminal.pid) && hostedChats.isHostedTerminalVisibleInSessions(terminal, hostedChat)) {
       sessionViews.push({
         tool: terminal.kind,
         pid: terminal.pid,
-        sessionId: '',
+        sessionId: hostedChat?.sessionId ?? '',
         name: `${terminal.kind} · ${basename(terminal.cwd)}`,
         cwd: terminal.cwd,
         startedAt: terminal.startedAt,
         status: 'idle',
         agents: [],
         isHosted: true,
+        ...(hostedChat?.parentSessionId === undefined ? {} : { parentSessionId: hostedChat.parentSessionId }),
       });
     }
   }
@@ -1122,6 +1127,8 @@ app.get('/api/sessions/resolve', async (request, response) => {
   });
   response.json({ query, matches });
 });
+
+app.get('/api/sessions/:sessionId/inbox', mcp.handleSessionInbox);
 
 app.get('/api/sessions/:sessionId/run', async (request, response) => {
   if (!isAgentId(request.params.sessionId)) {
@@ -1388,6 +1395,32 @@ app.get('/api/hosted-chats', async (_request, response) => {
   response.json({ chats: await hostedChats.listChats() });
 });
 
+const factoryController = registerFactoryRoutes(app, {
+  foremanLog: mcp.foremanLogStore,
+  agentComms: mcp.agentCommsStore,
+  listStories: () => listStoriesShared(),
+  isLocalRequest,
+  launchForeman: async ({ tool, cwd, prompt }) => {
+    const source = sources.find(candidate => candidate.tool === tool);
+    if (source === undefined) {
+      throw new Error(unknownToolError);
+    }
+
+    if (tool === 'claude') {
+      const sessionId = randomUUID();
+      const terminal = await terminals.launch(source.newChatCommand(buildClaudeStartArgs(sessionId, prompt)), cwd, 'claude', hostedChats.launchOptions());
+      await hostedChats.track(terminal, { sessionId, isForeman: true });
+      terminals.requestFocus(terminal.pid);
+      return { pid: terminal.pid, sessionId, tool: 'claude', cwd };
+    }
+
+    const terminal = await terminals.launch(source.newChatCommand(['-i', prompt]), cwd, 'agy', hostedChats.launchOptions());
+    await hostedChats.track(terminal, { isForeman: true });
+    terminals.requestFocus(terminal.pid);
+    return { pid: terminal.pid, tool: 'agy', cwd };
+  },
+});
+
 let lastUnreadFailure: string | undefined;
 startLiveEvents({
   startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(),
@@ -1423,6 +1456,7 @@ startLiveEvents({
       const { generatedAt: _generatedAt, ...stableNeeds } = await buildNeedsResponse();
       return stableNeeds;
     },
+    factory: () => factoryController.readFactoryOverview(),
   },
 });
 registerEventRoutes(app);
@@ -1688,7 +1722,15 @@ process.on('exit', exitCode => {
 diagnostics.start(port, config.configPath);
 diagnostics.log('web_mode', { webMode, isFromEnvironment: process.env.AIHUB_WEB !== undefined });
 const webClientReady = registerWebClient(app, { mode: webMode, webRoot: join(import.meta.dirname, '..', 'web'), distFolder: join(repoFolder, 'dist', 'web'), port, httpServer, repoFolder });
-await Promise.all([hostedChats.loadChats(), resolveClaudeExecutable('startup'), lookUpAgyExecutable('startup')]);
+terminals.onTerminalExit(exit => {
+  void mcp.foremanLogStore.handleTerminalExit(exit.pid, exit.cause);
+});
+hostedChats.onSessionBound(bound => {
+  mcp.foremanLogStore.reconcileChildLink(bound.pid, bound.sessionId).catch(error => {
+    diagnostics.warn('foreman_child_reconcile_failed', { pid: bound.pid, sessionId: bound.sessionId, reason: String(error), action: 'the pending-pid link was left unchanged' });
+  });
+});
+await Promise.all([hostedChats.loadChats(), mcp.foremanLogStore.load(), resolveClaudeExecutable('startup'), lookUpAgyExecutable('startup')]);
 if (hubStoreHolder.store !== undefined && hubRefresh !== undefined) {
   startHubScheduler({ port, store: hubStoreHolder.store, hubRefresh, readSettings: readHubSettingsNow, readClientLastSeenAt });
 }
@@ -1715,6 +1757,7 @@ const remoteListener = startRemoteListener({ config: remoteStartConfig, webMode,
   readTheme: () => needsStore.readTheme(),
   readTerminalDefaults,
   createTerminal: launchChatTerminal,
+  readFactorySummary: () => factoryController.readFactoryOverview(),
 }, pty: { attach: terminals.attach, isChatTerminal: terminals.isChatTerminal, readTerminalKind: terminals.readTerminalKind } });
 if (remoteListener === undefined && remoteSettings !== undefined && webMode === 'dist') {
   remoteListenerState.reason = 'not_started';

@@ -1,6 +1,25 @@
 import { createHash } from 'node:crypto';
 
-export type ItemKind = 'message' | 'access_request' | 'access_answer';
+export const accessRequestKind = 'access_request' as const;
+export const waitRegisteredKind = 'wait_registered' as const;
+export const waitClearedKind = 'wait_cleared' as const;
+export const contractReadyKind = 'contract_ready' as const;
+export const waitDeadlockKind = 'wait_deadlock' as const;
+export const waitTargetEndedKind = 'wait_target_ended' as const;
+export const deadlockStatus = 'deadlock' as const;
+export const targetEndedStatus = 'target_ended' as const;
+export const escalatedStatus = 'escalated' as const;
+export const peerHopEscalatedEvent = 'peer_hop_escalated' as const;
+
+export type ItemKind =
+  | 'message'
+  | typeof accessRequestKind
+  | 'access_answer'
+  | typeof waitRegisteredKind
+  | typeof waitClearedKind
+  | typeof contractReadyKind
+  | typeof waitDeadlockKind
+  | typeof waitTargetEndedKind;
 export type RequestKind = 'read-file' | 'other';
 export type DecisionOutcome = 'approved' | 'refused' | 'granted' | 'escalated';
 export type Decider = 'panel' | 'orchestrator';
@@ -17,6 +36,17 @@ export const maxMessagesPerMinute = 30;
 export const maxPendingRequests = 5;
 export const duplicateWindowMilliseconds = 60_000;
 export const messageWindowMilliseconds = 60_000;
+
+const waitBookkeepingKinds = new Set<ItemKind>([
+  waitRegisteredKind,
+  waitClearedKind,
+  waitDeadlockKind,
+  waitTargetEndedKind,
+]);
+
+export function isWaitBookkeepingKind(kind: ItemKind): boolean {
+  return waitBookkeepingKinds.has(kind);
+}
 
 export class CommsRefusedError extends Error {}
 
@@ -35,11 +65,25 @@ export interface CommsItem {
   scope?: DecisionScope;
   option?: number;
   ruleId?: string;
+  threadId?: string;
+  hop?: number;
+  waitId?: string;
+  topic?: string;
+  timeoutMs?: number;
+  cycle?: string[];
+  reason?: string;
+  contract?: string;
+  slice?: number;
 }
 
 export type NewItem =
-  | { kind: 'message'; from: string; to: string; text: string }
-  | { kind: 'access_request'; from: string; requestKind: RequestKind; text: string; target?: string };
+  | { kind: 'message'; from: string; to: string; text: string; threadId?: string; hop?: number }
+  | { kind: typeof accessRequestKind; from: string; requestKind: RequestKind; text: string; target?: string }
+  | { kind: typeof waitRegisteredKind; from: string; to: string; waitId: string; topic: string; timeoutMs: number; text: string }
+  | { kind: typeof waitClearedKind; from: string; to: string; waitId: string; reason: string; text: string }
+  | { kind: typeof contractReadyKind; from: string; to: string; contract: string; topic?: string; slice?: number; text: string }
+  | { kind: typeof waitDeadlockKind; from: string; to: string; waitId: string; topic: string; cycle: string[]; text: string }
+  | { kind: typeof waitTargetEndedKind; from: string; to: string; waitId: string; topic: string; reason: string; text: string };
 
 export interface AppendResult {
   item: CommsItem;
@@ -85,6 +129,8 @@ export interface AgentIdentity {
   previousTokenHashes?: string[];
   registeredAt: string;
   subagentId?: string;
+  slice?: number;
+  ownerAgentId?: string;
 }
 
 export interface ProgressRecord {
