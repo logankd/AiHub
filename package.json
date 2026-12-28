@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx src/server/main.ts",
+    "start": "npm run build && tsx src/server/main.ts",
     "build": "vite build src/web --outDir ../../dist/web --emptyOutDir",
     "test": "node --test \"tests/*.test.ts\"",
     "check": "tsc --noEmit"

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { useTempLogFolder } from './helpers/tempLogFolder.ts';
@@ -51,7 +52,7 @@ test('isConfig_InboxAliasWithUpperCase_ReturnsFalse', () => {
 });
 
 test('readHubInboxSettings_HubWithoutInbox_ReturnsDefaults', () => {
-  assert.deepEqual(readHubInboxSettings(defaultHubSettings), { accountAlias: 'd2d', addresses: [], trackerSenders: ['azuredevops@microsoft.com'], people: [] });
+  assert.deepEqual(readHubInboxSettings(defaultHubSettings), { accountAlias: 'default', addresses: [], trackerSenders: [], people: [] });
 });
 
 test('readHubSettings_HubWithoutBrief_ReturnsDefaultBrief', () => {
@@ -113,6 +114,26 @@ test('isConfig_ValidSlack_ReturnsTrue', () => {
 test('isConfig_SlackBadUserId_ReturnsFalse', () => {
   const hub = { ...defaultHubSettings, slack: { userId: 'sample-user' } };
   assert.equal(isConfig(buildConfig(hub)), false);
+});
+
+test('isConfig_HubSlackEmptyUserId_ReturnsTrue', () => {
+  const hub = { ...defaultHubSettings, slack: { workspaceAlias: 'default', userId: '', channels: [] } };
+  assert.equal(isConfig(buildConfig(hub)), true);
+});
+
+test('isConfig_SlackDisabledWithEmptyTarget_ReturnsTrue', () => {
+  const config = { storyRoots: ['C:\\Sample\\roots\\first'], prices: {}, slack: { isEnabled: false, target: '', delaySeconds: 120 } };
+  assert.equal(isConfig(config), true);
+});
+
+test('isConfig_SlackEnabledWithEmptyTarget_ReturnsFalse', () => {
+  const config = { storyRoots: ['C:\\Sample\\roots\\first'], prices: {}, slack: { isEnabled: true, target: '', delaySeconds: 120 } };
+  assert.equal(isConfig(config), false);
+});
+
+test('isConfig_ExampleConfigFile_ReturnsTrue', async () => {
+  const exampleText = await readFile(join(import.meta.dirname, '..', 'aihub.config.example.json'), 'utf8');
+  assert.equal(isConfig(JSON.parse(exampleText)), true);
 });
 
 test('isConfig_SlackChannelWithHashPrefix_ReturnsFalse', () => {

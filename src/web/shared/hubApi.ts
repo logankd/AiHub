@@ -16,7 +16,7 @@ export interface InboxConfig {
   hub?: { inbox?: { accountAlias?: string } };
 }
 
-const defaultInboxAccountAlias = 'd2d';
+const defaultInboxAccountAlias = 'default';
 const tasksLimit = 1000;
 const linksLimit = 1000;
 const mergedTasksLimit = 200;

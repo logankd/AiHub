@@ -200,7 +200,7 @@ function buildTwoSourceRefresh(name: string, nowHolder: { now: Date }, runConnec
     store,
     adapters: [calendarAdapter, createGmailAdapter('d2d', [])],
     runConnector,
-    readSettings: async () => defaultHubSettings,
+    readSettings: async () => ({ ...defaultHubSettings, inbox: { trackerSenders: ['azuredevops@microsoft.com'] } }),
     port: 4999,
     pid: process.pid,
     now: () => nowHolder.now,

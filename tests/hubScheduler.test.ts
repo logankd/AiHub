@@ -10,7 +10,7 @@ import { openHubStore } from '../src/server/hubStore.ts';
 import { useTempLogFolder } from './helpers/tempLogFolder.ts';
 import type { TempLogFolder } from './helpers/tempLogFolder.ts';
 
-const insideWorkHours = new Date('2026-12-14T08:30:00Z');
+const insideWorkHours = new Date('2026-12-14T10:30:00Z');
 const outsideWorkHours = new Date('2026-12-14T21:00:00Z');
 
 let tempLogFolder: TempLogFolder;
@@ -180,7 +180,7 @@ function countLogLines(pattern: RegExp): number {
 
 test('tick_ClientAbsentOver60Minutes_SkipsRefreshAndLogsSkipOnce', async () => {
   const skippedBefore = countLogLines(/"event":"hub_timer_skipped".*absent_over_60_min/);
-  const { store, triggers, scheduler } = buildPresenceScheduler('presence-absent', () => new Date('2026-12-14T07:29:00.000Z'));
+  const { store, triggers, scheduler } = buildPresenceScheduler('presence-absent', () => new Date('2026-12-14T09:29:00.000Z'));
   await waitForStartupTick();
 
   await scheduler.tick();
@@ -204,7 +204,7 @@ test('tick_NoClientEverSeen_SkipsRefreshWithNoClientSeenReason', async () => {
 
 test('tick_ClientPresent_RefreshesWithoutSkipLog', async () => {
   const skippedBefore = countLogLines(/"event":"hub_timer_skipped"/);
-  const { store, triggers } = buildPresenceScheduler('presence-present', () => new Date('2026-12-14T08:20:00.000Z'));
+  const { store, triggers } = buildPresenceScheduler('presence-present', () => new Date('2026-12-14T10:20:00.000Z'));
 
   await waitForStartupTick();
 
@@ -215,7 +215,7 @@ test('tick_ClientPresent_RefreshesWithoutSkipLog', async () => {
 
 test('tick_ClientAbsentThenPresent_RefreshesWithCatchUpLog', async () => {
   const catchUpBefore = countLogLines(/"event":"hub_timer_catch_up".*"skippedTicks":3/);
-  const lastSeen = { at: new Date('2026-12-14T07:00:00.000Z') as Date | undefined };
+  const lastSeen = { at: new Date('2026-12-14T09:00:00.000Z') as Date | undefined };
   const { store, triggers, scheduler } = buildPresenceScheduler('presence-catch-up', () => lastSeen.at);
   await waitForStartupTick();
   await scheduler.tick();

@@ -1,0 +1,75 @@
+{
+  "storyRoots": [
+    "C:\\path\\to\\workspace\\.scratch"
+  ],
+  "prices": {
+    "claude-opus-4-6": {
+      "input": 5,
+      "output": 25,
+      "cacheWrite5m": 6.25,
+      "cacheWrite1h": 10,
+      "cacheRead": 0.5
+    },
+    "claude-sonnet-4-6": {
+      "input": 3,
+      "output": 15,
+      "cacheWrite5m": 3.75,
+      "cacheWrite1h": 6,
+      "cacheRead": 0.3
+    },
+    "claude-haiku-4-5": {
+      "input": 1,
+      "output": 5,
+      "cacheWrite5m": 1.25,
+      "cacheWrite1h": 2,
+      "cacheRead": 0.1
+    }
+  },
+  "slack": {
+    "isEnabled": false,
+    "target": "",
+    "delaySeconds": 120
+  },
+  "hub": {
+    "isEnabled": false,
+    "intervalMinutes": 20,
+    "retentionDays": 30,
+    "workHours": {
+      "days": [
+        "Mon",
+        "Tue",
+        "Wed",
+        "Thu",
+        "Fri"
+      ],
+      "start": "09:00",
+      "end": "17:00",
+      "timeZone": "UTC"
+    },
+    "inbox": {
+      "accountAlias": "default",
+      "addresses": [
+        "you@example.com"
+      ],
+      "trackerSenders": [],
+      "people": []
+    },
+    "slack": {
+      "workspaceAlias": "default",
+      "userId": "",
+      "channels": []
+    },
+    "brief": {
+      "isEnabled": false,
+      "time": "09:00",
+      "days": [
+        "Mon",
+        "Tue",
+        "Wed",
+        "Thu",
+        "Fri"
+      ]
+    }
+  },
+  "defaultChatTool": "claude"
+}

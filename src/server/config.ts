@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { readFile, rename, stat, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join, win32 } from 'node:path';
 import * as diagnostics from './diagnostics.ts';
 import type { ToolName } from './sources/sessionSource.ts';
@@ -95,7 +94,7 @@ const reservedModelIds = ['__proto__', 'constructor', 'prototype'];
 
 const slackTargetPattern = /^[UCD][A-Z0-9]{6,}$/;
 const maximumSlackDelaySeconds = 3600;
-const defaultSlackSettings: SlackSettings = { isEnabled: false, target: 'U0C5CEC1H1C', delaySeconds: 120 };
+const defaultSlackSettings: SlackSettings = { isEnabled: false, target: '', delaySeconds: 120 };
 
 const hubWeekdays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const hubTimePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -104,7 +103,7 @@ export const defaultHubSettings: HubSettings = {
   isEnabled: false,
   intervalMinutes: 20,
   retentionDays: 30,
-  workHours: { days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], start: '10:00', end: '22:30', timeZone: 'Africa/Johannesburg' },
+  workHours: { days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], start: '09:00', end: '17:00', timeZone: 'UTC' },
 };
 
 const defaultHubBrief: HubBrief = { isEnabled: false, time: '10:00', days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'] };
@@ -113,9 +112,9 @@ const hubInboxAliasPattern = /^[a-z0-9]{1,16}$/;
 const maximumHubInboxListLength = 200;
 
 const defaultHubInboxSettings: HubInboxSettings = {
-  accountAlias: 'd2d',
+  accountAlias: 'default',
   addresses: [],
-  trackerSenders: ['azuredevops@microsoft.com'],
+  trackerSenders: [],
   people: [],
 };
 
@@ -127,9 +126,9 @@ const quantifiedGroupPattern = /(?:^|[^\\])(?:\\\\)*\)[*+{]/;
 const maximumLedgerFolderLength = 1000;
 
 export const defaultHubSlackSettings: HubSlackSettings = {
-  workspaceAlias: 'd2d',
-  userId: 'U0C5CEC1H1C',
-  channels: ['mcg-internal-discussion', 'digital2dna_mcg_collaboration'],
+  workspaceAlias: 'default',
+  userId: '',
+  channels: [],
 };
 
 export const configPath = process.env.AIHUB_CONFIG ?? join(import.meta.dirname, '..', '..', 'aihub.config.json');
@@ -154,7 +153,7 @@ function geminiPrice(input: number, output: number, cacheRead: number): ModelPri
 }
 
 const defaultConfig: AiHubConfig = {
-  storyRoots: [join(homedir(), 'Repos', 'AiHub', '.scratch'), join(homedir(), 'Repos', 'Mcg.Ai', '.scratch')],
+  storyRoots: [join(import.meta.dirname, '..', '..', '.scratch')],
   prices: {
     'claude-fable-5-2': modelPrice(8, 40, 0.2),
     'claude-mythos-5-2': modelPrice(8, 40, 0.2),
@@ -242,7 +241,7 @@ function isHubSlackSettings(value: unknown): boolean {
 
   return (
     (value.workspaceAlias === undefined || (typeof value.workspaceAlias === 'string' && hubInboxAliasPattern.test(value.workspaceAlias))) &&
-    (value.userId === undefined || (typeof value.userId === 'string' && hubSlackUserIdPattern.test(value.userId))) &&
+    (value.userId === undefined || value.userId === '' || (typeof value.userId === 'string' && hubSlackUserIdPattern.test(value.userId))) &&
     (value.channels === undefined ||
       (Array.isArray(value.channels) &&
         value.channels.length <= maximumHubSlackChannels &&
@@ -338,7 +337,7 @@ export function isConfig(value: unknown): value is AiHubConfig {
       isRecord(slack) &&
       typeof slack.isEnabled === 'boolean' &&
       typeof slack.target === 'string' &&
-      slackTargetPattern.test(slack.target) &&
+      (slack.target === '' ? !slack.isEnabled : slackTargetPattern.test(slack.target)) &&
       typeof slack.delaySeconds === 'number' &&
       Number.isFinite(slack.delaySeconds) &&
       slack.delaySeconds >= 0 &&

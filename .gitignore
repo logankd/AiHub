@@ -2,3 +2,14 @@ node_modules/
 dist/
 data/
 logs/
+.scratch/
+aihub.config.json
+apps/
+.claude/
+.agents/
+AGENTS.md
+docs/agents/
+tests/clerkScripts.test.ts
+tests/qualityGates.test.ts
+tests/worktree.test.ts
+tests/skillSyncDrift.test.ts

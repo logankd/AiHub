@@ -7,7 +7,7 @@ import type { HubItemRow } from '../src/server/hubStore.ts';
 const userAddress = 'sample.user@example.com';
 const sampleTimeZone = 'UTC';
 const gmailAdapter = createGmailAdapter('sample', [userAddress]);
-const sampleSettings = { ...defaultHubSettings, inbox: { addresses: [userAddress] } };
+const sampleSettings = { ...defaultHubSettings, inbox: { addresses: [userAddress], trackerSenders: ['azuredevops@microsoft.com'] } };
 
 test('toItems_TwoThreads_ReturnsOneItemPerThreadFromNewestMessage', () => {
   const rawResult = JSON.stringify({
